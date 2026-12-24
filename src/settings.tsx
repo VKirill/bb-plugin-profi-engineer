@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   experimental_ProviderModelPicker as ProviderModelPicker,
   experimental_useProviders,
@@ -36,11 +36,19 @@ export function ProfiSettingsSection() {
   });
 
   const [manualKey, setManualKey] = useState("");
+  const [userProfileDraft, setUserProfileDraft] = useState("");
+  const [profileDirty, setProfileDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
   const prefs = prefsQuery.data ?? DEFAULT_PREFS;
   const setup = setupQuery.data;
+
+  useEffect(() => {
+    if (!profileDirty && prefsQuery.data !== undefined) {
+      setUserProfileDraft(prefsQuery.data.userProfile ?? "");
+    }
+  }, [prefsQuery.data, profileDirty]);
 
   // Live BB default model from the active composer (synced automatically with BB).
   const bbDefaultSelection = useMemo(() => {
@@ -135,9 +143,9 @@ export function ProfiSettingsSection() {
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">2. Быстрый составитель словаря (асинхронно)</div>
+        <div className="pe-settings-h">2. Быстрая фоновая модель (бриф роли + словарь)</div>
         <p className="pe-settings-hint">
-          Отдельная быстрая модель (например, Gemini 4 Hydrogen на низком уровне) в фоне добирает все специфичные термины после ответа основного помощника, не создаёт дублей между областями и выносит повторения ниже новых слов.
+          Отдельная быстрая модель (например, Gemini 4 Hydrogen на низком уровне) работает в двух контурах: заранее собирает паспорт роли (критерии качества, красные флаги, срез чата) при открытии панели и после ответа добирает словарь без дублей.
         </p>
 
         <div className="pe-picker-row">
@@ -179,7 +187,53 @@ export function ProfiSettingsSection() {
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">3. Живой звонок и озвучка (Google Gemini Live + 3.8 TTS)</div>
+        <div className="pe-settings-h">3. Мой профиль (для всех чатов и областей)</div>
+        <p className="pe-settings-hint">
+          Кратко опишите, кто вы, как с вами говорить и что критично — этот блок подклеивается в каждую сессию вместе с картой вашего уровня из «📚 Словаря».
+        </p>
+        <textarea
+          className="pe-textarea"
+          rows={3}
+          maxLength={600}
+          placeholder="Например: Предприниматель, не программист. Сначала суть и риски, потом варианты. Только проверенные факты без воды и угадываний."
+          value={userProfileDraft}
+          onChange={(e) => {
+            setUserProfileDraft(e.target.value);
+            setProfileDirty(true);
+          }}
+        />
+        <div className="pe-profile-actions">
+          <button
+            type="button"
+            className="pe-btn-primary"
+            disabled={saving || !profileDirty}
+            onClick={() => {
+              const clean = userProfileDraft.trim();
+              setProfileDirty(false);
+              void savePatch({ userProfile: clean });
+            }}
+          >
+            Сохранить профиль
+          </button>
+          {!userProfileDraft.trim() && (
+            <button
+              type="button"
+              className="pe-link-btn"
+              onClick={() => {
+                setUserProfileDraft(
+                  "Предприниматель, не программист. Объясняй простыми словами: сначала суть и риски, затем 2–3 понятных варианта. Опирайся только на проверенные факты, без воды и лишнего жаргона.",
+                );
+                setProfileDirty(true);
+              }}
+            >
+              Подставить шаблон
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="pe-settings-block">
+        <div className="pe-settings-h">4. Живой звонок и озвучка (Google Gemini Live + 3.8 TTS)</div>
         <p className="pe-settings-hint">
           Для звонка сервер выдаёт одноразовый токен — сам API-ключ никогда не передаётся в браузер.
         </p>
@@ -280,7 +334,7 @@ export function ProfiSettingsSection() {
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">4. Поведение и контекст</div>
+        <div className="pe-settings-h">5. Поведение и контекст</div>
 
         <label className="pe-check-row">
           <input

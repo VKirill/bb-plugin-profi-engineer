@@ -1,25 +1,30 @@
-import type { PersonaLens } from "./types";
-
-function escapeTag(text: string, tag: string): string {
-  return text.replace(new RegExp(`</\\s*(${tag})\\s*>`, "gi"), "<\\/$1>");
-}
+import { formatDynamicContextTail } from "./modules/session-brief/server/services/scout-prompt-service.ts";
+import type { DomainMasterySummary } from "./modules/session-brief/models/types.ts";
+import type { PersonaLens } from "./types.ts";
 
 /**
  * Compact, token-efficient English system instructions for Профи Инженер companion threads.
- * Static prefix first (prompt-cache friendly); dynamic <scope> and <active_persona> at the end.
+ * Static prefix first (prompt-cache friendly); dynamic <scope>, <user_profile>, <domain_mastery>,
+ * and <active_persona> rubric blocks cleanly appended at the tail.
  */
 export function buildCompanionInstructions(
   mainThreadId: string | null,
   activePersona?: PersonaLens | null,
   asyncGlossaryEnabled = false,
+  extra?: {
+    userProfile?: string | null;
+    mastery?: DomainMasterySummary | null;
+  },
 ): string {
   const scopeBlock = mainThreadId
     ? `<scope>\nLinked main thread: ${mainThreadId}.\n</scope>`
     : `<scope>\nLinked main thread: none (New Thread screen).\n</scope>`;
 
-  const personaBlock = activePersona?.role
-    ? `\n\n<active_persona mode="${activePersona.mode}">\nRole: ${escapeTag(activePersona.role, "active_persona")}\nDomain: ${escapeTag(activePersona.domain || activePersona.role, "active_persona")}\nVocabulary focus: ${escapeTag(activePersona.vocabularyFocus || activePersona.role, "active_persona")}\n</active_persona>`
-    : "";
+  const dynamicTail = formatDynamicContextTail({
+    userProfile: extra?.userProfile,
+    mastery: extra?.mastery,
+    persona: activePersona,
+  });
 
   const glossaryRule = asyncGlossaryEnabled
     ? "- Glossary delegation: a dedicated background glossary agent extracts and explains terms automatically—pass only role and domain on profi_emit_card and leave glossaryJson empty. Without a card, call profi_set_persona when switching domain."
@@ -75,5 +80,5 @@ Call profi_read_main_thread once when referring to the latest reply, progress, d
 - Emit only a ::profi-card{id="..."} returned by a successful tool call, once, on its own line, with no quotes or backticks.
 </output_invariants>
 
-${scopeBlock}${personaBlock}`;
+${scopeBlock}${dynamicTail}`;
 }

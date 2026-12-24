@@ -77,6 +77,13 @@ export function ProfiGlossaryTab(props: {
     [rpc],
   );
 
+  const handleToggleMastered = useCallback(
+    async (item: StoredGlossaryItem) => {
+      await rpc.call("toggleGlossaryMastered", { id: item.id, mastered: !item.mastered });
+    },
+    [rpc],
+  );
+
   return (
     <div className="pe-glossary-page">
       <div className="pe-glossary-controls">
@@ -140,13 +147,27 @@ export function ProfiGlossaryTab(props: {
               <div className="pe-glossary-meaning">{item.meaning}</div>
               {item.action && <div className="pe-glossary-action">→ {item.action}</div>}
               <div className="pe-glossary-foot">
-                <button
-                  type="button"
-                  className="pe-glossary-use-btn"
-                  onClick={() => void handleInsertTerm(item)}
-                >
-                  → В промпт слева
-                </button>
+                <div className="pe-glossary-foot-left">
+                  <button
+                    type="button"
+                    className="pe-glossary-use-btn"
+                    onClick={() => void handleInsertTerm(item)}
+                  >
+                    → В промпт слева
+                  </button>
+                  <button
+                    type="button"
+                    className={`pe-glossary-know-btn ${item.mastered ? "known" : ""}`}
+                    title={
+                      item.mastered
+                        ? "Вы знаете этот термин — помощник не будет его разжёвывать"
+                        : "Отметить, что вы уже уверенно знаете этот термин"
+                    }
+                    onClick={() => void handleToggleMastered(item)}
+                  >
+                    {item.mastered ? "✓ Знаю" : "○ Изучаю"}
+                  </button>
+                </div>
                 <button
                   type="button"
                   className="pe-glossary-del-btn"

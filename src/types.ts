@@ -21,6 +21,8 @@ export interface ProfiPrefs {
   glossaryModel: string;
   /** Reasoning level for the async glossary extractor (defaults to "low" when enabled). */
   glossaryReasoningLevel: string;
+  /** Persistent user profile injected into every session (who you are, preferred explanation style, non-negotiables). */
+  userProfile: string;
   /** Env Catalog secret name for Gemini API key (used for Live Voice + TTS). */
   geminiKeyCatalog: string;
   /** Whether a manual fallback key is stored in plugin secrets (never sent raw to UI). */
@@ -44,6 +46,7 @@ export const DEFAULT_PREFS: ProfiPrefs = {
   glossaryProviderId: "",
   glossaryModel: "",
   glossaryReasoningLevel: "low",
+  userProfile: "",
   geminiKeyCatalog: "GEMINI_API_KEY_AISTUDIO",
   hasManualGeminiKey: false,
   liveModel: "gemini-3.8-live",
@@ -85,6 +88,8 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
     typeof src.glossaryReasoningLevel === "string" && src.glossaryReasoningLevel.trim()
       ? src.glossaryReasoningLevel.trim()
       : DEFAULT_PREFS.glossaryReasoningLevel;
+  const userProfile =
+    typeof src.userProfile === "string" ? src.userProfile.trim().slice(0, 600) : DEFAULT_PREFS.userProfile;
   const geminiKeyCatalog =
     typeof src.geminiKeyCatalog === "string" ? src.geminiKeyCatalog.trim() : DEFAULT_PREFS.geminiKeyCatalog;
   const liveModel =
@@ -111,6 +116,7 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
     glossaryProviderId,
     glossaryModel,
     glossaryReasoningLevel,
+    userProfile,
     geminiKeyCatalog,
     hasManualGeminiKey: hasManualKey,
     liveModel,
@@ -122,7 +128,7 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
 }
 
 export interface PersonaLens {
-  /** "auto" = chosen dynamically by the agent; "manual" = pinned by the user. */
+  /** "auto" = chosen dynamically by the agent or Pre-Flight Scout; "manual" = pinned by the user. */
   mode: "auto" | "manual";
   /** Human-readable specialist title (e.g. "Архитектор систем", "Прораб отделочных работ"). */
   role: string;
@@ -130,6 +136,18 @@ export interface PersonaLens {
   domain: string;
   /** 1-2 line craft vocabulary & standards focus injected into the companion's lens. */
   vocabularyFocus: string;
+  /** Concrete observable criteria of "done well" in this craft (replaces theatrical role-play). */
+  qualityCriteria?: string[];
+  /** Common traps, risks, or sloppy shortcuts this specialist must catch. */
+  redFlags?: string[];
+  /** Anchor craft terms that steer high-quality prompts in this domain. */
+  craftTerms?: string[];
+  /** Compact 2-3 line summary of the left thread compiled by the Pre-Flight Scout. */
+  contextSnapshot?: string;
+  /** Model label that compiled this operational rubric (e.g. "gemini-4-hydrogen"). */
+  compiledBy?: string;
+  /** Background rubric compilation status. */
+  status?: "loading" | "ready" | "error";
   updatedAt: number;
 }
 
@@ -149,6 +167,8 @@ export interface StoredGlossaryItem extends CardGlossaryEntry {
   domain: string;
   role: string;
   usedCount: number;
+  /** User-confirmed mastery flag ("✓ Знаю") used by Explainable User Modeling (ExUM). */
+  mastered?: boolean;
   createdAt: number;
   updatedAt: number;
 }

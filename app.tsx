@@ -26,6 +26,7 @@ import {
 import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
+import { PersonaPassportPopover } from "./src/modules/session-brief/ui/PersonaPassportPopover";
 import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-call";
 import {
   applyAiDraftToComposer,
@@ -140,9 +141,6 @@ function ProfiEngineerSidebar(props: {
   const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
   const [activeTab, setActiveTab] = useState<"chat" | "glossary">("chat");
   const [personaOpen, setPersonaOpen] = useState(false);
-  const [customRoleInput, setCustomRoleInput] = useState("");
-  const [customDomainInput, setCustomDomainInput] = useState("");
-  const [savingPersona, setSavingPersona] = useState(false);
   const [starting, setStarting] = useState(false);
   const [pulling, setPulling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
@@ -205,6 +203,23 @@ function ProfiEngineerSidebar(props: {
     () => buildSmartPullAction({ mainThreadId: props.mainThreadId, mainDraftText }),
     [props.mainThreadId, mainDraftText],
   );
+
+  // Silent background Pre-Flight Scout warm-up on sidebar open (0ms latency when user clicks Send)
+  const warmedScopesRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!props.mainThreadId || !prefs?.glossaryProviderId || !prefs?.glossaryModel) return;
+    if (warmedScopesRef.current.has(scopeKey)) return;
+    warmedScopesRef.current.add(scopeKey);
+    void rpc
+      .call("prepareSessionBrief", {
+        scopeKey,
+        mainThreadId: props.mainThreadId,
+        projectId: props.projectId,
+        companionThreadId: companionId,
+        mainDraftText: mainComposerRef.current?.text ?? "",
+      })
+      .catch(() => undefined);
+  }, [companionId, prefs?.glossaryModel, prefs?.glossaryProviderId, props.mainThreadId, props.projectId, rpc, scopeKey]);
   useEffect(() => {
     const reconciled = reconcileDraftStateWithComposer(liveDraftStateRef.current, mainDraftText);
     if (reconciled !== liveDraftStateRef.current) {
@@ -328,44 +343,6 @@ function ProfiEngineerSidebar(props: {
     },
     [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey],
   );
-
-  const handleSaveCustomPersona = useCallback(async () => {
-    const cleanRole = customRoleInput.trim();
-    if (!cleanRole || savingPersona) return;
-    setSavingPersona(true);
-    setStartError(null);
-    try {
-      await rpc.call("setPersona", {
-        scopeKey,
-        companionThreadId: companionId,
-        mode: "manual",
-        role: cleanRole,
-        domain: customDomainInput.trim() || cleanRole,
-      });
-      setCustomRoleInput("");
-      setCustomDomainInput("");
-      setPersonaOpen(false);
-    } catch (err) {
-      setStartError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingPersona(false);
-    }
-  }, [companionId, customDomainInput, customRoleInput, rpc, savingPersona, scopeKey]);
-
-  const handleResetPersonaToAuto = useCallback(async () => {
-    if (savingPersona) return;
-    setSavingPersona(true);
-    try {
-      await rpc.call("setPersona", {
-        scopeKey,
-        companionThreadId: companionId,
-        mode: "auto",
-      });
-      setPersonaOpen(false);
-    } finally {
-      setSavingPersona(false);
-    }
-  }, [companionId, rpc, savingPersona, scopeKey]);
 
   const handlePullLatest = useCallback(async () => {
     const draftText = mainComposerRef.current?.text ?? "";
@@ -977,81 +954,31 @@ function ProfiEngineerSidebar(props: {
               <button
                 type="button"
                 className={`pe-q-btn ${activePersona?.mode === "manual" ? "pe-q-pinned" : ""}`}
-                title="Амплуа и словарный фокус помощника (можно задать любую профессию)"
+                title="Паспорт амплуа, критерии качества, уровень знаний и профиль"
                 onClick={() => setPersonaOpen((v) => !v)}
               >
-                🎭 {activePersona ? `${activePersona.mode === "manual" ? "Закреплено: " : "Авто: "}${activePersona.role}` : "Амплуа: Авто"} ▾
+                🎭{" "}
+                {activePersona
+                  ? `${activePersona.mode === "manual" ? "Закреплено: " : "Авто: "}${activePersona.role}`
+                  : "Амплуа: Авто"}
+                {activePersona?.status === "loading" ? " ✨" : ""} ▾
               </button>
               {personaOpen && (
-                <div className="pe-persona-popover">
-                  <div className="pe-persona-pop-head">
-                    <span>Амплуа и словарный фокус</span>
-                    <button type="button" className="pe-link-btn" onClick={() => setPersonaOpen(false)}>
-                      ✕
-                    </button>
-                  </div>
-                  {activePersona ? (
-                    <div className="pe-persona-current">
-                      <div>
-                        <strong>{activePersona.role}</strong>{" "}
-                        <span className="pe-domain-chip">{activePersona.domain}</span>
-                      </div>
-                      <div className="pe-persona-focus">{activePersona.vocabularyFocus}</div>
-                    </div>
-                  ) : (
-                    <div className="pe-persona-hint">
-                      Сейчас включён автоподбор — агент сам выберет нужную профессию по первому сообщению.
-                    </div>
-                  )}
-                  <div className="pe-persona-form">
-                    <input
-                      type="text"
-                      className="pe-input"
-                      placeholder="Любая профессия (прораб, юрист, гаффер…)"
-                      value={customRoleInput}
-                      onChange={(e) => setCustomRoleInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void handleSaveCustomPersona();
-                        }
-                      }}
-                    />
-                    <input
-                      type="text"
-                      className="pe-input"
-                      placeholder="Полка словаря (необязательно, например: Ремонт)"
-                      value={customDomainInput}
-                      onChange={(e) => setCustomDomainInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void handleSaveCustomPersona();
-                        }
-                      }}
-                    />
-                    <div className="pe-persona-actions">
-                      <button
-                        type="button"
-                        className="pe-btn-primary"
-                        disabled={!customRoleInput.trim() || savingPersona}
-                        onClick={() => void handleSaveCustomPersona()}
-                      >
-                        Закрепить роль
-                      </button>
-                      {activePersona && (
-                        <button
-                          type="button"
-                          className="pe-btn-secondary"
-                          disabled={savingPersona}
-                          onClick={() => void handleResetPersonaToAuto()}
-                        >
-                          Вернуть Авто
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
+                <PersonaPassportPopover
+                  scopeKey={scopeKey}
+                  mainThreadId={props.mainThreadId}
+                  projectId={props.projectId}
+                  companionId={companionId}
+                  activePersona={activePersona}
+                  userProfile={prefs?.userProfile ?? ""}
+                  mainDraftText={mainDraftText}
+                  fastModelLabel={
+                    prefs?.glossaryProviderId && prefs?.glossaryModel ? prefs.glossaryModel : null
+                  }
+                  onClose={() => setPersonaOpen(false)}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  onError={(msg) => setStartError(msg)}
+                />
               )}
             </div>
           </div>

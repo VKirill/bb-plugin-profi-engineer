@@ -1,0 +1,26 @@
+export type MasteryLevel = "novice" | "learning" | "confident";
+
+export interface DomainMasterySummary {
+  domain: string;
+  level: MasteryLevel;
+  levelLabel: string;
+  totalTerms: number;
+  masteredCount: number;
+  usedTotal: number;
+  /** Up to 8 mastered / frequently-used terms the model does not need to over-explain. */
+  knownTerms: string[];
+  /** Up to 8 fresh / unmastered terms the model should keep explaining in plain words. */
+  learningTerms: string[];
+  /** 1-line guidance injected into <domain_mastery> for the main companion. */
+  guidance: string;
+}
+
+export interface CompiledRubricResult {
+  role: string;
+  domain: string;
+  vocabularyFocus: string;
+  qualityCriteria: string[];
+  redFlags: string[];
+  craftTerms: string[];
+  contextSnapshot?: string;
+}

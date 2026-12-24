@@ -11,7 +11,25 @@ const personaLensSchema = z.object({
   role: z.string(),
   domain: z.string(),
   vocabularyFocus: z.string(),
+  qualityCriteria: z.array(z.string()).optional(),
+  redFlags: z.array(z.string()).optional(),
+  craftTerms: z.array(z.string()).optional(),
+  contextSnapshot: z.string().optional(),
+  compiledBy: z.string().optional(),
+  status: z.enum(["loading", "ready", "error"]).optional(),
   updatedAt: z.number(),
+});
+
+const domainMasterySchema = z.object({
+  domain: z.string(),
+  level: z.enum(["novice", "learning", "confident"]),
+  levelLabel: z.string(),
+  totalTerms: z.number(),
+  masteredCount: z.number(),
+  usedTotal: z.number(),
+  knownTerms: z.array(z.string()),
+  learningTerms: z.array(z.string()),
+  guidance: z.string(),
 });
 
 const cardGlossaryEntrySchema = z.object({
@@ -27,6 +45,7 @@ const storedGlossaryItemSchema = cardGlossaryEntrySchema.extend({
   domain: z.string(),
   role: z.string(),
   usedCount: z.number(),
+  mastered: z.boolean().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -38,6 +57,7 @@ const prefsSchema = z.object({
   glossaryProviderId: z.string(),
   glossaryModel: z.string(),
   glossaryReasoningLevel: z.string(),
+  userProfile: z.string(),
   geminiKeyCatalog: z.string(),
   hasManualGeminiKey: z.boolean(),
   liveModel: z.enum([
@@ -147,6 +167,7 @@ export const rpcContract = defineRpcContract({
       glossaryProviderId: z.string().optional(),
       glossaryModel: z.string().optional(),
       glossaryReasoningLevel: z.string().optional(),
+      userProfile: z.string().optional(),
       geminiKeyCatalog: z.string().optional(),
       manualGeminiKey: z.string().optional(),
       clearManualGeminiKey: z.boolean().optional(),
@@ -296,10 +317,37 @@ export const rpcContract = defineRpcContract({
       role: z.string().optional(),
       domain: z.string().optional(),
       vocabularyFocus: z.string().optional(),
+      qualityCriteria: z.array(z.string()).optional(),
+      redFlags: z.array(z.string()).optional(),
+      craftTerms: z.array(z.string()).optional(),
+      compileRubric: z.boolean().optional(),
     }),
     output: z.object({
       persona: personaLensSchema.nullable(),
     }),
+  },
+  prepareSessionBrief: {
+    input: z.object({
+      scopeKey: z.string(),
+      mainThreadId: z.string().nullable(),
+      projectId: z.string().nullable().optional(),
+      companionThreadId: z.string().nullable().optional(),
+      mainDraftText: z.string().optional(),
+      force: z.boolean().optional(),
+    }),
+    output: z.object({
+      status: z.enum(["loading", "ready", "skipped"]),
+      persona: personaLensSchema.nullable(),
+    }),
+  },
+  getDomainMastery: {
+    input: z.object({
+      domain: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      mastery: domainMasterySchema,
+    }),
+    tags: () => ["glossary"],
   },
   listGlossary: {
     input: z.object({}),
@@ -307,6 +355,13 @@ export const rpcContract = defineRpcContract({
       items: z.array(storedGlossaryItemSchema),
     }),
     tags: () => ["glossary"],
+  },
+  toggleGlossaryMastered: {
+    input: z.object({
+      id: z.string().min(1),
+      mastered: z.boolean(),
+    }),
+    output: z.object({ ok: z.boolean() }),
   },
   deleteGlossaryTerm: {
     input: z.object({

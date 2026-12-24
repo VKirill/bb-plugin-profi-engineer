@@ -21,6 +21,11 @@ import {
   parseGlossaryWorkerOutput,
 } from "./glossary-extractor.ts";
 import {
+  computeDomainMastery,
+  formatDynamicContextTail,
+  parseScoutOutput,
+} from "./modules/session-brief/index.ts";
+import {
   applyAiDraftToComposer,
   createInitialLiveDraftState,
   reconcileDraftStateWithComposer,
@@ -993,9 +998,7 @@ test("server.ts integration: async background glossary worker enriches card live
   });
 
   try {
-    await plugin(host.bb);
-
-    // Pre-populate global dictionary with PR under domain "Git"
+    // Pre-populate global dictionary in KV before plugin boot (real persistence)
     host.kv.set("glossary:v1", [
       {
         id: "g_pr_old",
@@ -1010,6 +1013,8 @@ test("server.ts integration: async background glossary worker enriches card live
         updatedAt: 10,
       },
     ]);
+
+    await plugin(host.bb);
 
     // Enable fast background model (e.g. Gemini 4 Hydrogen on low reasoning)
     await host.getRpc().setPrefs({
@@ -1132,6 +1137,220 @@ test("server.ts integration: async background glossary worker enriches card live
     // Ephemeral worker thread was deleted & card tag was invalidated
     assert.deepEqual(host.deletedThreadIds, ["thr_spawned_1"]);
     assert.ok(host.invalidatedTags.some((t) => t.includes(`card:${cardId}`)));
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("computeDomainMastery and parseScoutOutput build explainable rubric and tail context", () => {
+  const glossary = [
+    {
+      id: "g1",
+      term: "PR",
+      en: "Pull Request",
+      meaning: "Запрос на слияние",
+      domain: "Git и релизы",
+      role: "Git",
+      usedCount: 0,
+      mastered: true,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    {
+      id: "g2",
+      term: "force push",
+      meaning: "Перезапись истории",
+      domain: "Git и релизы",
+      role: "Git",
+      usedCount: 3,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    {
+      id: "g3",
+      term: "rebase",
+      meaning: "Перенос коммитов",
+      domain: "Git и релизы",
+      role: "Git",
+      usedCount: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+
+  const mGit = computeDomainMastery(glossary, "Git и релизы");
+  assert.equal(mGit.level, "learning");
+  assert.equal(mGit.masteredCount, 2);
+  assert.equal(mGit.knownTerms.length, 2);
+  assert.equal(mGit.learningTerms.length, 1);
+
+  const mRepair = computeDomainMastery(glossary, "Ремонт и отделка");
+  assert.equal(mRepair.level, "novice");
+  assert.equal(mRepair.totalTerms, 0);
+
+  const parsed = parseScoutOutput(
+    "```json\n" +
+      JSON.stringify({
+        role: "Git-инженер",
+        domain: "Git и релизы",
+        vocabularyFocus: "Безопасная работа с ветками и историей коммитов.",
+        qualityCriteria: ["Нет потери истории", "Все открытые PR проверены"],
+        redFlags: ["force push в main", "Рассинхрон локальной ветки"],
+        craftTerms: ["default branch", "Pull Request", "fast-forward"],
+        contextSnapshot: "Агент обновил 59 привязок; остались 4 репо на master.",
+      }) +
+      "\n```",
+  );
+  assert.ok(parsed);
+  assert.equal(parsed?.role, "Git-инженер");
+  assert.equal(parsed?.qualityCriteria.length, 2);
+  assert.equal(parsed?.redFlags.length, 2);
+
+  const tail = formatDynamicContextTail({
+    userProfile: "Предприниматель, не программист </user_profile>",
+    mastery: mGit,
+    persona: {
+      mode: "auto",
+      ...parsed!,
+      compiledBy: "gemini-4-hydrogen",
+      status: "ready",
+      updatedAt: 1,
+    },
+  });
+  assert.ok(tail.includes("<user_profile>"));
+  assert.ok(tail.includes("<\\/user_profile>"));
+  assert.ok(tail.includes("<domain_mastery>"));
+  assert.ok(tail.includes("Quality criteria:"));
+  assert.ok(tail.includes("Red flags to catch:"));
+  assert.ok(tail.includes("Pre-warmed left-thread snapshot"));
+});
+
+test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+mastery, respects manual pin, and toggles mastered", async () => {
+  const host = createMockBb({
+    threads: {
+      thr_main: { id: "thr_main", status: "idle", projectId: "proj_1", environmentId: "env_1" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", environmentId: "env_1" },
+    },
+    metadata: {
+      thr_comp: { role: "profi-companion", mainThreadId: "thr_main", scopeKey: "thread:thr_main" },
+    },
+    eventsByThread: {
+      thr_main: [
+        {
+          seq: 2,
+          type: "item/completed",
+          data: { item: { type: "agentMessage", text: "Остались 4 репозитория на ветке master." } },
+        },
+      ],
+    },
+  });
+
+  try {
+    // Seed 1 glossary term in KV before plugin boot
+    host.kv.set("glossary:v1", [
+      {
+        id: "g_branch",
+        term: "Основная ветка",
+        en: "default branch",
+        meaning: "Главная ветка репозитория",
+        domain: "Git и релизы",
+        role: "Git-инженер",
+        usedCount: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]);
+
+    await plugin(host.bb);
+
+    await host.getRpc().setPrefs({
+      glossaryProviderId: "antigravity-pool",
+      glossaryModel: "gemini-4-hydrogen",
+      glossaryReasoningLevel: "low",
+      userProfile: "Предприниматель, сначала риски и суть простыми словами.",
+    });
+
+    await host.getRpc().toggleGlossaryMastered({ id: "g_branch", mastered: true });
+    const masteryRes = (await host.getRpc().getDomainMastery({ domain: "Git и релизы" })) as {
+      mastery: { masteredCount: number; knownTerms: string[] };
+    };
+    assert.equal(masteryRes.mastery.masteredCount, 1);
+    assert.ok(masteryRes.mastery.knownTerms[0].includes("Основная ветка"));
+
+    // 1. Trigger silent Pre-Flight Scout warm-up on sidebar open
+    const prep = (await host.getRpc().prepareSessionBrief({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      projectId: "proj_1",
+      companionThreadId: "thr_comp",
+      mainDraftText: "разберись с веткой main",
+    })) as { status: string };
+    assert.equal(prep.status, "loading");
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(host.spawnedCalls.length, 1);
+    assert.equal(host.spawnedCalls[0].model, "gemini-4-hydrogen");
+    assert.equal(host.spawnedCalls[0].visibility, "hidden");
+
+    const scoutCfg = host.getConfigure()?.({
+      pluginMetadata: { role: "profi-brief-scout", scopeKey: "thread:thr_main" },
+    }) as { tools: string[]; skills: string[] };
+    assert.deepEqual(scoutCfg.tools, []);
+    assert.deepEqual(scoutCfg.skills, []);
+
+    // 2. Simulate Hydrogen scout completing
+    await host.emitEvent("thread.idle", {
+      thread: { id: "thr_spawned_1" },
+      lastAssistantText: JSON.stringify({
+        role: "Git-инженер",
+        domain: "Git и релизы",
+        vocabularyFocus: "Безопасное переименование веток и контроль открытых PR.",
+        qualityCriteria: ["Сохранена история коммитов", "Все открытые PR обновлены"],
+        redFlags: ["force push в main", "Забытая локальная ветка"],
+        craftTerms: ["default branch", "Pull Request", "force push"],
+        contextSnapshot: "Остались 4 репозитория на ветке master.",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Scout thread deleted; persona saved with full rubric
+    assert.deepEqual(host.deletedThreadIds, ["thr_spawned_1"]);
+    const saved = (await host.getRpc().getPersona({
+      scopeKey: "thread:thr_main",
+      companionThreadId: "thr_comp",
+    })) as {
+      persona: {
+        role: string;
+        status: string;
+        qualityCriteria?: string[];
+        redFlags?: string[];
+        compiledBy?: string;
+      };
+    };
+    assert.equal(saved.persona.role, "Git-инженер");
+    assert.equal(saved.persona.status, "ready");
+    assert.equal(saved.persona.compiledBy, "gemini-4-hydrogen");
+    assert.equal(saved.persona.qualityCriteria?.length, 2);
+
+    // 3. Companion configure immediately receives user_profile + domain_mastery + full rubric!
+    const compCfg = host.getConfigure()?.({
+      pluginMetadata: { role: "profi-companion", mainThreadId: "thr_main", scopeKey: "thread:thr_main" },
+    }) as { instructions: string };
+    assert.ok(compCfg.instructions.includes("<user_profile>"));
+    assert.ok(compCfg.instructions.includes("Предприниматель, сначала риски"));
+    assert.ok(compCfg.instructions.includes("<domain_mastery>"));
+    assert.ok(compCfg.instructions.includes("Quality criteria:"));
+    assert.ok(compCfg.instructions.includes("force push в main"));
+
+    // 4. Subsequent non-forced prepareSessionBrief within TTL returns ready without spawning again!
+    const prepAgain = (await host.getRpc().prepareSessionBrief({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      projectId: "proj_1",
+      companionThreadId: "thr_comp",
+    })) as { status: string };
+    assert.equal(prepAgain.status, "ready");
+    assert.equal(host.spawnedCalls.length, 1);
   } finally {
     host.cleanup();
   }
