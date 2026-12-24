@@ -357,18 +357,24 @@
 
 /* Keep the right-side native BB composer clean: hide other plugins' action buttons and
    AI Factory banners/badges ("Предложенные команды", "Контекст задачи"), while preserving
-   native BB voice dictation, attachments, model picker, and submit. */
-:root .pe-shell .pe-chat-body [data-plugin-composer-action],
-:root .pe-shell .pe-chat-body [data-plugin-composer-action-plugin],
-:root .pe-shell .pe-chat-body [data-plugin-composer-action-overflow],
-:root .pe-shell .pe-chat-body button[aria-label="More plugin actions"],
-:root .pe-shell .pe-chat-body button[aria-label="Другие действия плагина"],
-:root .pe-shell .pe-chat-body [data-app-composer] [data-bb-plugin="aif-chat"],
-:root .pe-shell .pe-chat-body [data-app-composer] .aif-suggestions,
-:root .pe-shell .pe-chat-body [data-app-composer] section:has([data-bb-plugin="aif-chat"]),
-:root .pe-shell .pe-chat-body [data-app-composer] section[aria-label="Контекст треда перед отправкой"],
-:root .pe-shell .pe-chat-body [data-app-composer] > div:has(> section:has([data-bb-plugin="aif-chat"])):not(:has(> :not(section:has([data-bb-plugin="aif-chat"])))),
-:root .pe-shell .pe-chat-body [data-app-composer] > div:has(> [data-bb-plugin="aif-chat"]):not(:has(> :not([data-bb-plugin="aif-chat"]))) {
+   native BB voice dictation, attachments, model picker, and submit.
+   NOTE: Never nest :has() inside :has() — keep rules separate so browsers never drop a selector list. */
+.pe-shell .pe-chat-body [data-plugin-composer-action],
+.pe-shell .pe-chat-body [data-plugin-composer-action-plugin],
+.pe-shell .pe-chat-body [data-plugin-composer-action-overflow],
+.pe-shell .pe-chat-body button[aria-label="More plugin actions"],
+.pe-shell .pe-chat-body button[aria-label="Другие действия плагина"] {
+  display: none !important;
+}
+
+.pe-shell .pe-chat-body [data-app-composer] [data-bb-plugin="aif-chat"],
+.pe-shell .pe-chat-body [data-app-composer] .aif-suggestions,
+.pe-shell .pe-chat-body [data-app-composer] section[aria-label="Контекст треда перед отправкой"],
+.pe-shell .pe-chat-body [data-app-composer] section[aria-label="Thread context before sending"] {
+  display: none !important;
+}
+
+.pe-shell .pe-chat-body [data-app-composer] section:has([data-bb-plugin="aif-chat"]) {
   display: none !important;
 }
 
