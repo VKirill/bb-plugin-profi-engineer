@@ -20,6 +20,7 @@ import {
   restoreOriginalUserDraft,
   selectMainComposer,
   submitLivePrompt,
+  wrapMockupHtml,
   type LiveComposerLike,
 } from "./live-draft.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
@@ -178,12 +179,26 @@ test("matchBuiltinSvgKey recognizes design, video, and code terms", () => {
   }
 });
 
-test("isRelevantWikiTitle blocks unrelated Wikipedia articles like national flags for UI color queries", () => {
+test("isRelevantWikiTitle blocks unrelated Wikipedia articles like national flags and UI design queries", () => {
   assert.equal(isRelevantWikiTitle("cobalt blue accent color UI", "List of national flags of sovereign states"), false);
+  assert.equal(isRelevantWikiTitle("editorial typography landing page design", "El Tiempo (Colombia)"), false);
+  assert.equal(isRelevantWikiTitle("single accent color website design", "ColorBrewer"), false);
   assert.equal(isRelevantWikiTitle("clean minimal blue button", "Blue"), false);
   assert.equal(isRelevantWikiTitle("cobalt accent", "Cobalt"), true);
   assert.equal(isRelevantWikiTitle("chiaroscuro lighting", "Chiaroscuro"), true);
   assert.equal(isRelevantWikiTitle("bokeh photography", "Bokeh"), true);
+});
+
+test("wrapMockupHtml injects edge-to-edge reset CSS and strips script tags", () => {
+  const frag = wrapMockupHtml("<div style='background:#fff'>Hi</div><script>alert(1)</script>");
+  assert.ok(frag.startsWith("<!doctype html>"));
+  assert.ok(frag.includes("margin:0;padding:0;width:100%;height:100%;overflow:hidden"));
+  assert.ok(!frag.includes("<script>"));
+  assert.ok(frag.includes("Hi"));
+
+  const fullDoc = wrapMockupHtml("<!doctype html><html><head><title>x</title></head><body><p>Ok</p></body></html>");
+  assert.ok(fullDoc.includes("overflow:hidden"));
+  assert.ok(fullDoc.includes("<p>Ok</p>"));
 });
 
 test("buildLiveSystemInstruction enforces safety, escapes tags with spaces, handles empty partial, and hides send tool in draft mode", () => {

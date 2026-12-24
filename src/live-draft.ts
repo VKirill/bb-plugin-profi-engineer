@@ -50,6 +50,23 @@ export function selectMainComposer<T extends ComposerSlotLike>(
   return null;
 }
 
+/**
+ * Wraps agent-generated mockupHtml in a clean edge-to-edge HTML reset document
+ * (zero 8px browser body margin, zero scrollbars, stripped <script> tags).
+ */
+export function wrapMockupHtml(raw: string): string {
+  const clean = raw.replace(/<script\b[\s\S]*?<\/script>/gi, "").trim();
+  const resetCss =
+    "<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;}*,*::before,*::after{box-sizing:border-box;}</style>";
+  if (/^<!doctype\s+html/i.test(clean) || /^<html[\s>]/i.test(clean)) {
+    if (/<head[\s>]/i.test(clean)) {
+      return clean.replace(/<head([^>]*)>/i, `<head$1>${resetCss}`);
+    }
+    return clean.replace(/<body([^>]*)>/i, `<head>${resetCss}</head><body$1>`);
+  }
+  return `<!doctype html><html><head><meta charset="utf-8">${resetCss}</head><body>${clean}</body></html>`;
+}
+
 export interface LiveComposerLike {
   text?: string | null;
   replace: (text: string) => void;

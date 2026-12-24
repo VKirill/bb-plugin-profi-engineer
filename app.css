@@ -462,67 +462,61 @@
 .pe-guard {
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(16, 185, 129, 0.16);
-  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
   font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
 }
 .pe-guard-warn {
-  background: rgba(245, 158, 11, 0.2);
-  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
 }
 
 .pe-score-badge {
   padding: 3px 9px;
   border-radius: 8px;
-  background: rgba(245, 158, 11, 0.18);
-  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
   font-weight: 800;
   font-size: 12px;
 }
 
-/* Style gallery (visual variations with 16:9 HTML/CSS mini-mockups or photos) */
+/* Style gallery — clean full-width vertical column (never cramped 2-col tiles) */
 .pe-style-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .pe-style-grid.pe-text-choices {
-  grid-template-columns: 1fr;
-  gap: 6px;
-}
-
-@media (max-width: 460px) {
-  .pe-style-grid {
-    grid-template-columns: 1fr;
-  }
+  gap: 7px;
 }
 
 .pe-style-card {
   border-radius: 10px;
   border: 1.5px solid var(--border, rgba(128, 128, 128, 0.25));
-  background: var(--card, rgba(128, 128, 128, 0.06));
+  background: var(--card, rgba(128, 128, 128, 0.04));
   overflow: hidden;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  transition: border-color 0.14s, box-shadow 0.14s, transform 0.12s;
+  transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
 }
 .pe-style-card:hover {
-  border-color: rgba(52, 211, 153, 0.55);
-  transform: translateY(-1px);
+  border-color: rgba(16, 185, 129, 0.6);
 }
 .pe-style-card.active {
   border-color: #10b981;
-  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22);
+  background: rgba(16, 185, 129, 0.06);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.18);
 }
 
 .pe-style-preview {
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
+  max-height: 215px;
   overflow: hidden;
   background: #11141c;
   border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.18));
@@ -545,7 +539,7 @@
 }
 
 .pe-style-body {
-  padding: 8px 9px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -554,13 +548,13 @@
 .pe-style-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
 .pe-radio {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   border-radius: 999px;
   border: 1.5px solid rgba(128, 128, 128, 0.5);
   display: inline-flex;
@@ -577,35 +571,39 @@
 
 .pe-style-title {
   font-weight: 700;
-  font-size: 12.5px;
-  line-height: 1.25;
+  font-size: 13px;
+  line-height: 1.3;
 }
 
 .pe-style-desc {
-  font-size: 11.5px;
-  opacity: 0.82;
-  line-height: 1.38;
+  font-size: 12px;
+  opacity: 0.84;
+  line-height: 1.42;
 }
 
 .pe-term-list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 .pe-term-item {
-  padding: 9px 10px;
+  padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(128, 128, 128, 0.22);
-  background: rgba(0, 0, 0, 0.16);
+  border: 1.5px solid var(--border, rgba(128, 128, 128, 0.24));
+  background: var(--card, rgba(128, 128, 128, 0.04));
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transition: border-color 0.14s, background 0.14s;
+}
+.pe-term-item:hover {
+  border-color: rgba(16, 185, 129, 0.5);
 }
 .pe-term-selected {
-  border-color: rgba(52, 211, 153, 0.55);
-  background: rgba(16, 185, 129, 0.11);
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.08);
 }
 
 .pe-term-top {
@@ -627,9 +625,9 @@
   flex-shrink: 0;
 }
 .pe-term-selected .pe-checkbox {
-  background: #34d399;
-  border-color: #34d399;
-  color: #05261a;
+  background: #10b981;
+  border-color: #10b981;
+  color: #ffffff;
 }
 
 .pe-term-names {
@@ -654,21 +652,21 @@
 .pe-rec-tag {
   font-size: 10.5px;
   font-weight: 700;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(16, 185, 129, 0.18);
-  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
 }
 
 .pe-term-desc {
   font-size: 12px;
-  opacity: 0.88;
-  line-height: 1.4;
+  opacity: 0.86;
+  line-height: 1.42;
 }
 
 .pe-visual-wrap {
   border-radius: 8px;
-  border: 1px solid rgba(128, 128, 128, 0.2);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
   overflow: hidden;
   background: #0f131b;
   color: #e2e8f0;
@@ -676,19 +674,22 @@
 
 .pe-term-mockup {
   width: 100%;
-  height: 112px;
+  height: 120px;
   border: 0;
   display: block;
 }
 
 .pe-visual-cap {
-  padding: 5px 8px;
+  padding: 5px 9px;
   font-size: 11px;
   color: #cbd5e1;
   display: flex;
   justify-content: space-between;
   align-items: center;
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+.pe-visual-cap .pe-link-btn {
+  color: #93c5fd;
 }
 
 .pe-visual-img {
@@ -799,25 +800,30 @@
   flex: 1;
   border: none;
   border-radius: 8px;
-  padding: 7px 11px;
-  background: #34d399;
-  color: #042117;
+  padding: 8px 12px;
+  background: #10b981;
+  color: #ffffff;
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
   cursor: pointer;
+  transition: background 0.14s;
 }
-.pe-btn-primary:disabled {
+.pe-btn-primary:hover:not(:disabled) {
+  background: #059669;
+}
+.pe-btn-primary:disabled,
+.pe-btn-secondary:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 
 .pe-btn-secondary {
   flex: 1;
-  border: 1px solid rgba(52, 211, 153, 0.45);
+  border: 1px solid rgba(16, 185, 129, 0.45);
   border-radius: 8px;
-  padding: 7px 11px;
-  background: rgba(16, 185, 129, 0.12);
-  color: #34d399;
+  padding: 8px 12px;
+  background: rgba(16, 185, 129, 0.1);
+  color: #059669;
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
@@ -829,17 +835,31 @@
   justify-content: space-between;
   gap: 8px;
   font-size: 11.5px;
-  color: #34d399;
+  color: #059669;
 }
 
 .pe-link-btn {
   border: none;
   background: transparent;
-  color: #93c5fd;
+  color: #2563eb;
   font-size: 11.5px;
   font-weight: 700;
   cursor: pointer;
   text-decoration: underline;
+}
+
+.dark .pe-guard,
+.dark .pe-rec-tag,
+.dark .pe-btn-secondary,
+.dark .pe-status-row {
+  color: #34d399;
+}
+.dark .pe-guard-warn,
+.dark .pe-score-badge {
+  color: #fbbf24;
+}
+.dark .pe-link-btn {
+  color: #93c5fd;
 }
 
 .pe-lightbox {

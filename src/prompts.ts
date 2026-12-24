@@ -47,7 +47,7 @@ Call profi_read_main_thread once when the user refers to the latest reply, progr
 
 <output_invariants>
 - Match the user's language in visible text, cards, and drafted prompts; keep tool names, schema keys, enums, {{TERMS}}, and visualQuery in English.
-- Keep prose around a card to 1-3 lines without repeating card content; plain explanations may be longer to preserve risks and decisions.
+- Keep prose around a card to 1-3 lines without repeating card content; put recommended choices first, keep item titles to 2-5 words and descriptions to 1 short sentence; plain explanations may be longer to preserve risks and decisions.
 - Via bb_call_tool, pass variantsJson/termsJson instead of native arrays (never both). On validation error, fix the named field and retry once; if still failing, give plain text.
 - Emit only a ::profi-card{id="..."} returned by a successful tool call, once, on its own line, with no quotes or backticks.
 </output_invariants>

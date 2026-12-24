@@ -22,11 +22,12 @@ For vague goals ("make it look nicer", "make it faster", "cinematic edit"):
 - Good: *"Изменения установили на тестовый сайт, но проверку пропустили из-за нехватки настроек. На основном сайте их ещё нет. Сначала попроси прогнать базовую проверку, потом решай о выкладке."*
 - Bad: *"Изменения уже проверили на тестовом сайте — можно выкладывать."* (turns a skipped test into a verified claim)
 
-## 3. Visual Mockup Rules (`mockupHtml`)
+## 3. Card Block Discipline & Visual Mockups (`mockupHtml`)
 
-- Self-contained 16:9 HTML+CSS visual sketch; no `<script>`, no external URLs or fonts.
-- Inside `variantsJson`, use single-quoted HTML attributes (`<div style='...'>`) to keep JSON valid.
-- Render actual visual geometry, palette, and typography—never a dark box repeating the variant's title and description.
+Cards render as a **single vertical column** inside the narrow side panel—keep every block clean, scannable, and free of filler:
+- Put the recommended choice **first**. Keep `title` to 2-5 words and `desc` to one short plain sentence (never repeat the title or paste the full prompt into `desc`).
+- Add a visual ONLY when seeing it genuinely clarifies the difference (layout, palette, typography, lighting, diagram). Never add decorative boxes that just restate the text.
+- For UI, web, color, button, or layout examples, write compact self-contained `mockupHtml` (no `<script>`, no external URLs, single-quoted attributes inside JSON, filling `width:100%;height:100%`). Never pass `visualQuery` for UI/web/color/typography concepts—use `visualQuery` strictly for real-world photography/optics terms (e.g. `"chiaroscuro"`, `"bokeh"`).
 
 ## 4. Contrastive Examples
 

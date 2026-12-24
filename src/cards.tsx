@@ -8,7 +8,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
-import { PROFI_DRAFT_KEY_PREFIX, selectMainComposer } from "./live-draft";
+import { PROFI_DRAFT_KEY_PREFIX, selectMainComposer, wrapMockupHtml } from "./live-draft";
 import { BUILTIN_SVGS } from "./visuals";
 
 export { PROFI_DRAFT_KEY_PREFIX };
@@ -53,8 +53,6 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
   const [selectedTerms, setSelectedTerms] = useState<Record<number, boolean>>({});
   const [selectedVariantIdx, setSelectedVariantIdx] = useState<number>(0);
-  const [loadedImages, setLoadedImages] = useState<Record<number, { url: string; caption: string }>>({});
-  const [loadingImageIdx, setLoadingImageIdx] = useState<number | null>(null);
   const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [prevDraft, setPrevDraft] = useState<string | null>(null);
@@ -150,24 +148,6 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
     setStatusMsg("↩ Вернули прежний черновик слева");
   }, [mainComposer, prevDraft]);
 
-  const handleLoadTermImage = useCallback(
-    async (idx: number, query: string) => {
-      setLoadingImageIdx(idx);
-      try {
-        const res = await rpc.call("searchTermImage", { query });
-        if (res.imageUrl) {
-          setLoadedImages((prev) => ({
-            ...prev,
-            [idx]: { url: res.imageUrl!, caption: res.caption ?? query },
-          }));
-        }
-      } finally {
-        setLoadingImageIdx(null);
-      }
-    },
-    [rpc],
-  );
-
   const handlePlayTts = useCallback(async () => {
     if (!card?.speechText) return;
     if (ttsState === "playing" && audioRef.current) {
@@ -221,7 +201,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         )}
       </div>
 
-      {/* STYLE GALLERY (visual 2x2 grid when variants carry visuals; clean 1-col radio choices otherwise) */}
+      {/* STYLE GALLERY (clean full-width vertical column for both visual mockups and text-only choices) */}
       {card.kind === "style-gallery" && card.variants && card.variants.length > 0 && (() => {
         const hasVisuals = card.variants.some((v) => Boolean(v.mockupHtml || v.svgKey || v.imageUrl));
         return (
@@ -249,7 +229,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                         className="pe-style-frame"
                         sandbox=""
                         title={v.title}
-                        srcDoc={v.mockupHtml}
+                        srcDoc={wrapMockupHtml(v.mockupHtml)}
                       />
                     </div>
                   ) : svg ? (
@@ -278,7 +258,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         );
       })()}
 
-      {/* TERM PICKER */}
+      {/* TERM PICKER (vertical column list with optional inline mockupHtml / verified diagram / relevant photo) */}
       {card.kind === "term-picker" && card.terms && (
         <div className="pe-term-list">
           {card.terms.map((t, idx) => {
@@ -286,7 +266,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
             const svg = t.svgKey ? BUILTIN_SVGS[t.svgKey] : undefined;
             const img = t.imageUrl
               ? { url: t.imageUrl, caption: t.imageCaption ?? t.name }
-              : loadedImages[idx];
+              : undefined;
             return (
               <div
                 key={`${t.name}-${idx}`}
@@ -308,7 +288,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                       className="pe-term-mockup"
                       sandbox=""
                       title={t.name}
-                      srcDoc={t.mockupHtml}
+                      srcDoc={wrapMockupHtml(t.mockupHtml)}
                     />
                   </div>
                 )}
@@ -332,19 +312,6 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                     </div>
                     <img className="pe-visual-img" src={img.url} alt={t.name} loading="lazy" />
                   </div>
-                )}
-                {!t.mockupHtml && !svg && !img && t.visualQuery && (
-                  <button
-                    type="button"
-                    className="pe-find-img-btn"
-                    disabled={loadingImageIdx === idx}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleLoadTermImage(idx, t.visualQuery!);
-                    }}
-                  >
-                    {loadingImageIdx === idx ? "Ищу фото…" : "Показать фото-пример"}
-                  </button>
                 )}
               </div>
             );
@@ -399,7 +366,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
               className="pe-mockup-frame"
               sandbox=""
               title={card.title}
-              srcDoc={card.mockupHtml}
+              srcDoc={wrapMockupHtml(card.mockupHtml)}
             />
           )}
         </div>

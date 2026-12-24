@@ -102,6 +102,9 @@ export function matchBuiltinSvgKey(text: string): string | undefined {
   return undefined;
 }
 
+const UI_DESIGN_QUERY_RE =
+  /\b(ui|ux|landing|website|webpage|web\s+design|homepage|hero\s+section|typography|editorial|button|cta|accent\s+color|color\s+palette|palette|dark\s+mode|light\s+mode|glassmorphism|neumorphism|bento|dashboard|sidebar|navbar|modal|card\s+layout|wireframe|mockup|saas|scroll\s+storytelling|node\s+graph)\b/i;
+
 const STOP_WORDS = new Set([
   "the", "and", "for", "with", "from", "into", "that", "this", "your",
   "color", "colour", "blue", "white", "black", "red", "green", "warm", "cool", "dark", "light", "lighting",
@@ -122,10 +125,11 @@ function tokenizeSpecific(text: string): string[] {
 }
 
 /**
- * Rejects encyclopedic noise (e.g. "List of national flags of sovereign states" returned
- * for "cobalt blue accent UI") by requiring specific keyword overlap with the page/file title.
+ * Rejects UI/web design queries (Wikipedia lacks UI screenshots and returns random newspapers,
+ * GIS charts, or national flags) and requires specific keyword overlap with the article/file title.
  */
 export function isRelevantWikiTitle(query: string, title: string): boolean {
+  if (UI_DESIGN_QUERY_RE.test(query)) return false;
   const cleanTitle = title.trim();
   if (!cleanTitle || REJECT_TITLE_RE.test(cleanTitle)) return false;
 
@@ -143,10 +147,10 @@ export function isRelevantWikiTitle(query: string, title: string): boolean {
 
 const imageCache = new Map<string, { imageUrl: string | null; caption: string | null }>();
 
-/** Fast, license-safe Wikipedia pageimages + Wikimedia Commons lookup with strict title relevance filtering. */
+/** Fast, license-safe Wikipedia pageimages + Wikimedia Commons lookup with strict relevance filtering. */
 export async function searchWikimediaImage(query: string): Promise<{ imageUrl: string | null; caption: string | null }> {
   const q = query.trim();
-  if (!q) return { imageUrl: null, caption: null };
+  if (!q || UI_DESIGN_QUERY_RE.test(q)) return { imageUrl: null, caption: null };
   const cached = imageCache.get(q.toLowerCase());
   if (cached) return cached;
 
