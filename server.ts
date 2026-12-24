@@ -36,10 +36,15 @@ import {
   type ExtractedGlossaryCandidate,
 } from "./src/glossary-extractor.ts";
 import {
-  buildScoutInstructions,
-  buildScoutPrompt,
+  buildClassifierInstructions,
+  buildClassifierPrompt,
+  buildRubricInstructions,
+  buildRubricPrompt,
   computeDomainMastery,
-  parseScoutOutput,
+  normalizeRoleCacheKey,
+  parseClassifierOutput,
+  parseRubricOutput,
+  type IndependentRubricPayload,
 } from "./src/modules/session-brief/index.ts";
 import { buildCompanionInstructions } from "./src/prompts.ts";
 import { formatCompanionTitle } from "./src/smart-actions.ts";
@@ -70,6 +75,8 @@ const MAX_EVENT_PAGES = 5;
 const EVENT_PAGE_SIZE = 100;
 const GLOSSARY_WORKER_TITLE_PREFIX = "📚 Словарь · ";
 const BRIEF_SCOUT_TITLE_PREFIX = "🧭 Бриф · ";
+const RUBRIC_SCOUT_TITLE_PREFIX = "📐 Рубрика · ";
+const RUBRIC_CACHE_PREFIX = "rubric:";
 const GLOSSARY_WORKER_TIMEOUT_MS = 45_000;
 const BRIEF_FRESH_TTL_MS = 10 * 60_000;
 
@@ -85,14 +92,31 @@ interface PendingGlossaryJob {
   timeoutId: ReturnType<typeof setTimeout>;
 }
 
-interface PendingBriefJob {
+interface PendingClassifierJob {
+  scopeKey: string;
+  companionThreadId: string | null;
+  projectId: string;
+  environment: { type: "reuse"; environmentId: string } | { type: "project-default" };
+  mode: "auto" | "manual";
+  forceRubric: boolean;
+  prefs: ProfiPrefs;
+  timeoutId: ReturnType<typeof setTimeout>;
+}
+
+interface PendingRubricJob {
   scopeKey: string;
   companionThreadId: string | null;
   mode: "auto" | "manual";
-  requestedRole?: string;
-  requestedDomain?: string;
+  role: string;
+  domain: string;
+  contextSnapshot?: string;
   modelLabel: string;
   timeoutId: ReturnType<typeof setTimeout>;
+}
+
+interface CachedRubricEntry extends IndependentRubricPayload {
+  compiledBy: string;
+  updatedAt: number;
 }
 
 interface StoredHistoryEntry {
@@ -125,7 +149,11 @@ function extractFirstTextFromInput(input?: unknown[]): string {
 
 function isProfiThreadRow(row: Record<string, unknown>): boolean {
   const title = typeof row.title === "string" ? row.title : "";
-  if (title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX) || title.startsWith(BRIEF_SCOUT_TITLE_PREFIX)) {
+  if (
+    title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX) ||
+    title.startsWith(BRIEF_SCOUT_TITLE_PREFIX) ||
+    title.startsWith(RUBRIC_SCOUT_TITLE_PREFIX)
+  ) {
     return false;
   }
   if (row.originPluginId === "profi-engineer") return true;
@@ -212,7 +240,8 @@ export default async function plugin(bb: BbPluginApi) {
   const personaCache = new Map<string, PersonaLens | null>();
   const pendingLiveRelays = new Map<string, PendingLiveRelay>();
   const pendingGlossaryJobs = new Map<string, PendingGlossaryJob>();
-  const pendingBriefJobs = new Map<string, PendingBriefJob>();
+  const pendingClassifierJobs = new Map<string, PendingClassifierJob>();
+  const pendingRubricJobs = new Map<string, PendingRubricJob>();
   const inFlightBriefScopes = new Set<string>();
 
   bb.onDispose(() => {
@@ -220,10 +249,14 @@ export default async function plugin(bb: BbPluginApi) {
       clearTimeout(job.timeoutId);
     }
     pendingGlossaryJobs.clear();
-    for (const job of pendingBriefJobs.values()) {
+    for (const job of pendingClassifierJobs.values()) {
       clearTimeout(job.timeoutId);
     }
-    pendingBriefJobs.clear();
+    pendingClassifierJobs.clear();
+    for (const job of pendingRubricJobs.values()) {
+      clearTimeout(job.timeoutId);
+    }
+    pendingRubricJobs.clear();
     inFlightBriefScopes.clear();
   });
 
@@ -387,20 +420,94 @@ export default async function plugin(bb: BbPluginApi) {
     }
   };
 
-  const finalizeBriefScout = async (
+  const readCachedRubric = async (role: string): Promise<CachedRubricEntry | null> => {
+    const key = normalizeRoleCacheKey(role);
+    if (!key) return null;
+    const raw = await bb.storage.kv.get<CachedRubricEntry>(`${RUBRIC_CACHE_PREFIX}${key}`);
+    if (raw && typeof raw === "object" && Array.isArray(raw.qualityCriteria) && raw.qualityCriteria.length > 0) {
+      return raw;
+    }
+    return null;
+  };
+
+  const writeCachedRubric = async (role: string, entry: CachedRubricEntry): Promise<void> => {
+    const key = normalizeRoleCacheKey(role);
+    if (!key) return;
+    await bb.storage.kv.set(`${RUBRIC_CACHE_PREFIX}${key}`, stripUndefined(entry));
+  };
+
+  const spawnBlindRubricWorker = async (opts: {
+    scopeKey: string;
+    companionThreadId: string | null;
+    projectId: string;
+    environment: { type: "reuse"; environmentId: string } | { type: "project-default" };
+    mode: "auto" | "manual";
+    role: string;
+    domain: string;
+    contextSnapshot?: string;
+    prefs: ProfiPrefs;
+  }): Promise<void> => {
+    try {
+      // STRICT INFORMATION BARRIER: only { role, domain } enters Stage 2—zero chat history!
+      const prompt = buildRubricPrompt({ role: opts.role, domain: opts.domain });
+      const spawned = await bb.sdk.threads.spawn({
+        projectId: opts.projectId,
+        environment: opts.environment,
+        providerId: opts.prefs.glossaryProviderId,
+        model: opts.prefs.glossaryModel,
+        reasoningLevel: (opts.prefs.glossaryReasoningLevel || "low") as never,
+        title: `${RUBRIC_SCOUT_TITLE_PREFIX}${opts.role.slice(0, 28)}`,
+        visibility: "hidden",
+        pluginMetadata: {
+          role: "profi-brief-rubric",
+          scopeKey: opts.scopeKey,
+        },
+        prompt,
+      });
+
+      const timeoutId = setTimeout(() => {
+        void finalizeRubricScout(spawned.id, null, true);
+      }, GLOSSARY_WORKER_TIMEOUT_MS);
+
+      pendingRubricJobs.set(spawned.id, {
+        scopeKey: opts.scopeKey,
+        companionThreadId: opts.companionThreadId,
+        mode: opts.mode,
+        role: opts.role,
+        domain: opts.domain,
+        contextSnapshot: opts.contextSnapshot,
+        modelLabel: opts.prefs.glossaryModel,
+        timeoutId,
+      });
+    } catch (err) {
+      inFlightBriefScopes.delete(opts.scopeKey);
+      bb.log.warn(
+        `rubric scout spawn failed (scope=${opts.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      const current = await readPersona(opts.scopeKey, opts.companionThreadId);
+      if (current && current.status === "loading") {
+        await persistPersona(
+          opts.scopeKey,
+          opts.companionThreadId,
+          stripUndefined({ ...current, status: "error", updatedAt: Date.now() }),
+        );
+      }
+    }
+  };
+
+  const finalizeRubricScout = async (
     workerThreadId: string,
     rawReplyText: string | null,
     failed: boolean,
   ): Promise<void> => {
-    const job = pendingBriefJobs.get(workerThreadId);
+    const job = pendingRubricJobs.get(workerThreadId);
     if (!job) return;
-    pendingBriefJobs.delete(workerThreadId);
+    pendingRubricJobs.delete(workerThreadId);
     inFlightBriefScopes.delete(job.scopeKey);
     clearTimeout(job.timeoutId);
 
     try {
       const latest = await readPersona(job.scopeKey, job.companionThreadId);
-      // Never overwrite a user's manual pin when an auto-scout finishes later
       if (job.mode === "auto" && latest?.mode === "manual") {
         return;
       }
@@ -416,11 +523,7 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
-      const parsed = parseScoutOutput(rawReplyText, {
-        role: job.requestedRole ?? latest?.role,
-        domain: job.requestedDomain ?? latest?.domain,
-      });
-
+      const parsed = parseRubricOutput(rawReplyText, job.role);
       if (!parsed) {
         if (latest && latest.status === "loading") {
           await persistPersona(
@@ -432,15 +535,21 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
+      await writeCachedRubric(job.role, {
+        ...parsed,
+        compiledBy: job.modelLabel,
+        updatedAt: Date.now(),
+      });
+
       const nextLens: PersonaLens = stripUndefined({
         mode: job.mode,
-        role: job.mode === "manual" && job.requestedRole ? job.requestedRole : parsed.role,
-        domain: job.mode === "manual" && job.requestedDomain ? job.requestedDomain : parsed.domain,
+        role: job.role,
+        domain: job.domain,
         vocabularyFocus: parsed.vocabularyFocus,
-        qualityCriteria: parsed.qualityCriteria.length > 0 ? parsed.qualityCriteria : latest?.qualityCriteria,
-        redFlags: parsed.redFlags.length > 0 ? parsed.redFlags : latest?.redFlags,
-        craftTerms: parsed.craftTerms.length > 0 ? parsed.craftTerms : latest?.craftTerms,
-        contextSnapshot: parsed.contextSnapshot ?? latest?.contextSnapshot,
+        qualityCriteria: parsed.qualityCriteria,
+        redFlags: parsed.redFlags,
+        craftTerms: parsed.craftTerms,
+        contextSnapshot: job.contextSnapshot ?? latest?.contextSnapshot,
         compiledBy: job.modelLabel,
         status: "ready",
         updatedAt: Date.now(),
@@ -448,9 +557,114 @@ export default async function plugin(bb: BbPluginApi) {
       await persistPersona(job.scopeKey, job.companionThreadId, nextLens);
     } catch (err) {
       bb.log.warn(
-        `brief scout finalize failed (scope=${job.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
+        `rubric scout finalize failed (scope=${job.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
+      bb.sdk.threads
+        .delete({ threadId: workerThreadId, childThreadsConfirmed: true })
+        .catch(() => undefined);
+    }
+  };
+
+  const finalizeClassifierScout = async (
+    workerThreadId: string,
+    rawReplyText: string | null,
+    failed: boolean,
+  ): Promise<void> => {
+    const job = pendingClassifierJobs.get(workerThreadId);
+    if (!job) return;
+    pendingClassifierJobs.delete(workerThreadId);
+    clearTimeout(job.timeoutId);
+
+    let handoffToStage2 = false;
+    try {
+      const latest = await readPersona(job.scopeKey, job.companionThreadId);
+      if (job.mode === "auto" && latest?.mode === "manual") {
+        return;
+      }
+
+      if (failed) {
+        if (latest && latest.status === "loading") {
+          await persistPersona(
+            job.scopeKey,
+            job.companionThreadId,
+            stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
+          );
+        }
+        return;
+      }
+
+      const classified = parseClassifierOutput(rawReplyText, {
+        role: latest?.role,
+        domain: latest?.domain,
+      });
+      if (!classified) {
+        if (latest && latest.status === "loading") {
+          await persistPersona(
+            job.scopeKey,
+            job.companionThreadId,
+            stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
+          );
+        }
+        return;
+      }
+
+      // Check pure craft rubric cache first (0ms hit when this profession was already compiled!)
+      const cachedRubric = job.forceRubric ? null : await readCachedRubric(classified.role);
+      if (cachedRubric) {
+        const readyLens: PersonaLens = stripUndefined({
+          mode: job.mode,
+          role: classified.role,
+          domain: classified.domain,
+          vocabularyFocus: cachedRubric.vocabularyFocus,
+          qualityCriteria: cachedRubric.qualityCriteria,
+          redFlags: cachedRubric.redFlags,
+          craftTerms: cachedRubric.craftTerms,
+          contextSnapshot: classified.contextSnapshot,
+          compiledBy: cachedRubric.compiledBy,
+          status: "ready",
+          updatedAt: Date.now(),
+        });
+        await persistPersona(job.scopeKey, job.companionThreadId, readyLens);
+        return;
+      }
+
+      // Save Stage 1 classification + snapshot immediately, then hand off to chat-blind Stage 2!
+      const intermediateLens: PersonaLens = stripUndefined({
+        mode: job.mode,
+        role: classified.role,
+        domain: classified.domain,
+        vocabularyFocus: latest?.role === classified.role ? latest.vocabularyFocus : classified.role,
+        qualityCriteria: latest?.role === classified.role ? latest.qualityCriteria : undefined,
+        redFlags: latest?.role === classified.role ? latest.redFlags : undefined,
+        craftTerms: latest?.role === classified.role ? latest.craftTerms : undefined,
+        contextSnapshot: classified.contextSnapshot,
+        compiledBy: job.prefs.glossaryModel,
+        status: "loading",
+        updatedAt: Date.now(),
+      });
+      await persistPersona(job.scopeKey, job.companionThreadId, intermediateLens);
+
+      handoffToStage2 = true;
+      await spawnBlindRubricWorker({
+        scopeKey: job.scopeKey,
+        companionThreadId: job.companionThreadId,
+        projectId: job.projectId,
+        environment: job.environment,
+        mode: job.mode,
+        role: classified.role,
+        domain: classified.domain,
+        contextSnapshot: classified.contextSnapshot,
+        prefs: job.prefs,
+      });
+    } catch (err) {
+      bb.log.warn(
+        `classifier scout finalize failed (scope=${job.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      if (!handoffToStage2) {
+        inFlightBriefScopes.delete(job.scopeKey);
+      }
       bb.sdk.threads
         .delete({ threadId: workerThreadId, childThreadsConfirmed: true })
         .catch(() => undefined);
@@ -463,8 +677,12 @@ export default async function plugin(bb: BbPluginApi) {
         void finalizeGlossaryWorker(payload.thread.id, payload.lastAssistantText, false);
         return;
       }
-      if (pendingBriefJobs.has(payload.thread.id)) {
-        void finalizeBriefScout(payload.thread.id, payload.lastAssistantText, false);
+      if (pendingClassifierJobs.has(payload.thread.id)) {
+        void finalizeClassifierScout(payload.thread.id, payload.lastAssistantText, false);
+        return;
+      }
+      if (pendingRubricJobs.has(payload.thread.id)) {
+        void finalizeRubricScout(payload.thread.id, payload.lastAssistantText, false);
       }
     });
     bb.events.on("thread.failed", (payload) => {
@@ -472,8 +690,12 @@ export default async function plugin(bb: BbPluginApi) {
         void finalizeGlossaryWorker(payload.thread.id, null, true);
         return;
       }
-      if (pendingBriefJobs.has(payload.thread.id)) {
-        void finalizeBriefScout(payload.thread.id, null, true);
+      if (pendingClassifierJobs.has(payload.thread.id)) {
+        void finalizeClassifierScout(payload.thread.id, null, true);
+        return;
+      }
+      if (pendingRubricJobs.has(payload.thread.id)) {
+        void finalizeRubricScout(payload.thread.id, null, true);
       }
     });
   }
@@ -487,6 +709,7 @@ export default async function plugin(bb: BbPluginApi) {
     requestedRole?: string;
     requestedDomain?: string;
     mainDraftText?: string;
+    forceRubric?: boolean;
     prefs: ProfiPrefs;
   }): void => {
     if (inFlightBriefScopes.has(opts.scopeKey)) return;
@@ -494,36 +717,74 @@ export default async function plugin(bb: BbPluginApi) {
 
     void (async () => {
       try {
-        const [mainCtx, glossary, parentCtx] = await Promise.all([
-          opts.mainThreadId ? readMainThreadContext(opts.mainThreadId, 6) : Promise.resolve(null),
-          readGlossary(),
-          opts.mainThreadId
-            ? resolveMainThreadContext(opts.mainThreadId)
-            : Promise.resolve({ projectId: opts.projectId, sectionId: null, environmentId: null }),
-        ]);
-
-        const mainSummary =
-          mainCtx && mainCtx.messages.length > 0 ? formatMessagesForContext(mainCtx.messages) : "";
-
-        // Nothing to analyze yet on an empty New Thread with no role and no draft -> skip quietly
-        if (!mainSummary && !opts.requestedRole?.trim() && !opts.mainDraftText?.trim()) {
-          inFlightBriefScopes.delete(opts.scopeKey);
-          return;
-        }
-
-        const existingDomains = [...new Set(glossary.map((g) => g.domain).filter(Boolean))];
+        const parentCtx = opts.mainThreadId
+          ? await resolveMainThreadContext(opts.mainThreadId)
+          : { projectId: opts.projectId, sectionId: null, environmentId: null };
         const resolvedProjectId =
           parentCtx.projectId ?? (await resolveFallbackProjectId(opts.projectId));
         const environment = parentCtx.environmentId
           ? ({ type: "reuse", environmentId: parentCtx.environmentId } as const)
           : ({ type: "project-default" } as const);
 
-        const workerPrompt = buildScoutPrompt({
+        // Manual role pin -> bypass Stage 1 completely and compile/load pure chat-blind rubric directly!
+        if (opts.mode === "manual" && opts.requestedRole?.trim()) {
+          const cleanRole = opts.requestedRole.trim();
+          const cleanDomain = opts.requestedDomain?.trim() || cleanRole;
+          const cachedRubric = opts.forceRubric ? null : await readCachedRubric(cleanRole);
+          if (cachedRubric) {
+            const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
+            await persistPersona(
+              opts.scopeKey,
+              opts.companionThreadId,
+              stripUndefined({
+                mode: "manual",
+                role: cleanRole,
+                domain: cleanDomain,
+                vocabularyFocus: cachedRubric.vocabularyFocus,
+                qualityCriteria: cachedRubric.qualityCriteria,
+                redFlags: cachedRubric.redFlags,
+                craftTerms: cachedRubric.craftTerms,
+                contextSnapshot: latest?.contextSnapshot,
+                compiledBy: cachedRubric.compiledBy,
+                status: "ready",
+                updatedAt: Date.now(),
+              }),
+            );
+            inFlightBriefScopes.delete(opts.scopeKey);
+            return;
+          }
+
+          await spawnBlindRubricWorker({
+            scopeKey: opts.scopeKey,
+            companionThreadId: opts.companionThreadId,
+            projectId: resolvedProjectId,
+            environment,
+            mode: "manual",
+            role: cleanRole,
+            domain: cleanDomain,
+            prefs: opts.prefs,
+          });
+          return;
+        }
+
+        // Auto mode -> Stage 1 reads chat ONLY for { role, domain, contextSnapshot }
+        const [mainCtx, glossary] = await Promise.all([
+          opts.mainThreadId ? readMainThreadContext(opts.mainThreadId, 6) : Promise.resolve(null),
+          readGlossary(),
+        ]);
+
+        const mainSummary =
+          mainCtx && mainCtx.messages.length > 0 ? formatMessagesForContext(mainCtx.messages) : "";
+
+        if (!mainSummary && !opts.mainDraftText?.trim()) {
+          inFlightBriefScopes.delete(opts.scopeKey);
+          return;
+        }
+
+        const existingDomains = [...new Set(glossary.map((g) => g.domain).filter(Boolean))];
+        const workerPrompt = buildClassifierPrompt({
           mainThreadSummary: mainSummary,
           mainDraftText: opts.mainDraftText,
-          requestedRole: opts.requestedRole,
-          requestedDomain: opts.requestedDomain,
-          userProfile: opts.prefs.userProfile,
           existingDomains,
         });
 
@@ -536,23 +797,24 @@ export default async function plugin(bb: BbPluginApi) {
           title: `${BRIEF_SCOUT_TITLE_PREFIX}${opts.scopeKey.slice(-16)}`,
           visibility: "hidden",
           pluginMetadata: {
-            role: "profi-brief-scout",
+            role: "profi-brief-classifier",
             scopeKey: opts.scopeKey,
           },
           prompt: workerPrompt,
         });
 
         const timeoutId = setTimeout(() => {
-          void finalizeBriefScout(spawned.id, null, true);
+          void finalizeClassifierScout(spawned.id, null, true);
         }, GLOSSARY_WORKER_TIMEOUT_MS);
 
-        pendingBriefJobs.set(spawned.id, {
+        pendingClassifierJobs.set(spawned.id, {
           scopeKey: opts.scopeKey,
           companionThreadId: opts.companionThreadId,
+          projectId: resolvedProjectId,
+          environment,
           mode: opts.mode,
-          requestedRole: opts.requestedRole,
-          requestedDomain: opts.requestedDomain,
-          modelLabel: opts.prefs.glossaryModel,
+          forceRubric: Boolean(opts.forceRubric),
+          prefs: opts.prefs,
           timeoutId,
         });
       } catch (err) {
@@ -1543,11 +1805,18 @@ export default async function plugin(bb: BbPluginApi) {
         instructions: buildGlossaryWorkerInstructions(),
       };
     }
-    if (ctx.pluginMetadata?.role === "profi-brief-scout") {
+    if (ctx.pluginMetadata?.role === "profi-brief-classifier") {
       return {
         tools: [],
         skills: [],
-        instructions: buildScoutInstructions(),
+        instructions: buildClassifierInstructions(),
+      };
+    }
+    if (ctx.pluginMetadata?.role === "profi-brief-rubric") {
+      return {
+        tools: [],
+        skills: [],
+        instructions: buildRubricInstructions(),
       };
     }
     const isCompanion =
@@ -2099,6 +2368,7 @@ export default async function plugin(bb: BbPluginApi) {
         requestedRole: mode === "manual" ? existing?.role : undefined,
         requestedDomain: mode === "manual" ? existing?.domain : undefined,
         mainDraftText,
+        forceRubric: Boolean(force),
         prefs,
       });
 

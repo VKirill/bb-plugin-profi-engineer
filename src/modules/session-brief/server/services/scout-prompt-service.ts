@@ -2,62 +2,56 @@ import { escapeBoundaryTag } from "../../../../event-parser.ts";
 import type { PersonaLens } from "../../../../types.ts";
 import type { CompiledRubricResult, DomainMasterySummary } from "../../models/types.ts";
 
+export interface ClassifiedSessionResult {
+  role: string;
+  domain: string;
+  contextSnapshot?: string;
+}
+
+export interface IndependentRubricPayload {
+  vocabularyFocus: string;
+  qualityCriteria: string[];
+  redFlags: string[];
+  craftTerms: string[];
+}
+
+export function normalizeRoleCacheKey(role: string): string {
+  return role
+    .toLowerCase()
+    .replace(/[^a-zа-яё0-9]+/gi, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+}
+
 /**
- * Minimal, zero-tool system instruction for the fast Pre-Flight Scout worker (e.g. Gemini 4 Hydrogen).
- * Produces an operational decision rubric (quality criteria, red flags, craft terms, context snapshot)
- * instead of theatrical role-play fluff (which empirical 2024-2026 research shows hurts accuracy).
+ * STAGE 1 (Chat-Aware): Reads the conversation ONLY to pick the right profession/domain
+ * and summarize the current thread state. NEVER generates craft criteria or red flags.
  */
-export function buildScoutInstructions(): string {
+export function buildClassifierInstructions(): string {
   return [
-    "You are a fast context compiler building an independent, industry-standard professional rubric for a specialist companion.",
+    "You are a fast topic classifier and thread summarizer.",
     "You have NO tools. Reply with ONLY a valid raw JSON object (no prose, no markdown fences).",
-    "Never write theatrical role-play ('You are a 10x genius'). Output concrete, measurable craft standards instead.",
-    "CRITICAL SEPARATION OF LAYERS:",
-    "- Use <conversation_context> and <user_draft> ONLY to (1) choose the right profession/domain and (2) write contextSnapshot.",
-    "- Write vocabularyFocus, qualityCriteria, redFlags, and craftTerms STRICTLY as independent, universal industry standards of that profession—what a seasoned specialist brings to ANY client before hearing chat preferences. Do NOT copy or echo chat-specific numbers, user preferences, or one-off thread agreements into qualityCriteria or redFlags (those belong ONLY in contextSnapshot).",
-    "Match the user's language in <conversation_context> or <requested_role> (default Russian).",
+    "Read <conversation_context> and <user_draft>, pick the most fitting specialist profession and broad dictionary shelf, and write a concise 2-3 sentence summary of the current chat state.",
+    "Match the user's language (default Russian).",
     "Required JSON shape:",
-    '{',
-    '  "role": "Exact specialist title for this discipline (2-4 words, e.g. Режиссёр видеомонтажа, Архитектор систем, Прораб отделочных работ)",',
-    '  "domain": "Broad domain shelf for dictionary grouping (1-3 words, e.g. Видео и монтаж, Архитектура, Ремонт и отделка)",',
-    '  "vocabularyFocus": "1 concise sentence describing this profession\'s independent craft standards and mental model",',
-    '  "qualityCriteria": ["3-4 universal industry criteria of professional quality in this craft (NOT chat-specific rules, max 12 words each)"],',
-    '  "redFlags": ["3-4 classic professional mistakes, anti-patterns, or defects in this craft (NOT chat quotes, max 12 words each)"],',
-    '  "craftTerms": ["4-6 canonical craft terms that anchor high-quality work in this profession"],',
-    '  "contextSnapshot": "Optional 2-3 short lines summarizing current facts, user preferences, and open decision in THIS specific chat (omit or empty string if no conversation context)"',
-    '}',
+    "{",
+    '  "role": "Exact specialist title for this discipline (2-4 words, e.g. Режиссёр видеомонтажа, Инженер надёжности систем, Прораб отделочных работ)",',
+    '  "domain": "Broad domain shelf for dictionary grouping (1-3 words, e.g. Видео и монтаж, Разработка, Архитектура, Ремонт и отделка)",',
+    '  "contextSnapshot": "2-3 short lines summarizing what is happening in THIS chat, current state, and the open decision (empty string if no conversation context)"',
+    "}",
   ].join("\n");
 }
 
-export function buildScoutPrompt(input: {
+export function buildClassifierPrompt(input: {
   mainThreadSummary?: string;
   mainDraftText?: string;
-  requestedRole?: string;
-  requestedDomain?: string;
-  userProfile?: string;
   existingDomains?: readonly string[];
 }): string {
   const blocks: string[] = [];
 
-  if (input.requestedRole?.trim()) {
-    blocks.push(
-      `Pinned specialist role requested by user: ${escapeBoundaryTag(input.requestedRole.trim(), "requested_role")}` +
-        (input.requestedDomain?.trim()
-          ? ` | Preferred domain shelf: ${escapeBoundaryTag(input.requestedDomain.trim(), "requested_role")}`
-          : "") +
-        "\nPreserve this exact role title and build its operational qualityCriteria, redFlags, craftTerms, and vocabularyFocus.",
-    );
-  }
-
   if (input.existingDomains && input.existingDomains.length > 0) {
     blocks.push(
       `Existing dictionary shelves (reuse an existing shelf name if it fits): ${input.existingDomains.slice(0, 20).join(", ")}`,
-    );
-  }
-
-  if (input.userProfile?.trim()) {
-    blocks.push(
-      `<user_profile>\n${escapeBoundaryTag(input.userProfile.trim().slice(0, 600), "user_profile")}\n</user_profile>`,
     );
   }
 
@@ -77,6 +71,38 @@ export function buildScoutPrompt(input: {
   return blocks.join("\n\n");
 }
 
+/**
+ * STAGE 2 (STRICTLY CHAT-BLIND): Receives ONLY { role, domain }—ZERO chat history,
+ * ZERO user draft, ZERO project details—making it structurally impossible to leak
+ * chat-specific preferences or one-off bugs into professional craft standards.
+ */
+export function buildRubricInstructions(): string {
+  return [
+    "You are an independent senior craft standards compiler.",
+    "You have NO tools. Reply with ONLY a valid raw JSON object (no prose, no markdown fences).",
+    "Never write theatrical role-play ('You are a 10x genius'). Output timeless, universal, industry-standard professional criteria for the given profession—what a seasoned practitioner applies to ANY client or project.",
+    "Match the language of the given role title (default Russian).",
+    "Required JSON shape:",
+    "{",
+    '  "vocabularyFocus": "1 concise sentence describing this profession\'s core mental model and timeless standards",',
+    '  "qualityCriteria": ["3-4 universal industry criteria of professional quality in this craft (max 12 words each)"],',
+    '  "redFlags": ["3-4 classic professional mistakes, structural defects, or anti-patterns in this craft (max 12 words each)"],',
+    '  "craftTerms": ["4-6 canonical professional terms that anchor high-quality work in this discipline"]',
+    "}",
+  ].join("\n");
+}
+
+/** Intentionally accepts ONLY role & domain—structural information barrier against chat leakage. */
+export function buildRubricPrompt(input: { role: string; domain: string }): string {
+  return [
+    `Profession: ${escapeBoundaryTag(input.role.trim(), "profession")}`,
+    `Domain shelf: ${escapeBoundaryTag(input.domain.trim(), "profession")}`,
+    "",
+    "Compile the independent, industry-standard professional rubric for this profession.",
+    "Return ONLY the raw JSON object now.",
+  ].join("\n");
+}
+
 function cleanStringList(raw: unknown, maxItems: number, maxLen = 140): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
@@ -94,11 +120,7 @@ function cleanStringList(raw: unknown, maxItems: number, maxLen = 140): string[]
   return out;
 }
 
-/** Robustly parses the JSON object returned by the fast Pre-Flight Scout worker. */
-export function parseScoutOutput(
-  rawText: string | null | undefined,
-  fallback?: { role?: string; domain?: string },
-): CompiledRubricResult | null {
+function extractJsonObject(rawText: string | null | undefined): Record<string, unknown> | null {
   if (!rawText || !rawText.trim()) return null;
   let cleaned = rawText.trim();
 
@@ -109,14 +131,21 @@ export function parseScoutOutput(
   const end = cleaned.lastIndexOf("}");
   if (start < 0 || end <= start) return null;
 
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(cleaned.slice(start, end + 1));
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
+}
+
+export function parseClassifierOutput(
+  rawText: string | null | undefined,
+  fallback?: { role?: string; domain?: string },
+): ClassifiedSessionResult | null {
+  const obj = extractJsonObject(rawText);
+  if (!obj) return null;
 
   const role =
     (typeof obj.role === "string" && obj.role.trim()) ||
@@ -129,14 +158,6 @@ export function parseScoutOutput(
     fallback?.domain?.trim() ||
     role;
 
-  const qualityCriteria = cleanStringList(obj.qualityCriteria, 4);
-  const redFlags = cleanStringList(obj.redFlags, 4);
-  const craftTerms = cleanStringList(obj.craftTerms, 6, 80);
-
-  const vocabularyFocus =
-    (typeof obj.vocabularyFocus === "string" && obj.vocabularyFocus.trim()) ||
-    (craftTerms.length > 0 ? craftTerms.join(", ") : role);
-
   const contextSnapshot =
     typeof obj.contextSnapshot === "string" && obj.contextSnapshot.trim()
       ? obj.contextSnapshot.trim().slice(0, 800)
@@ -145,11 +166,53 @@ export function parseScoutOutput(
   return {
     role,
     domain,
+    ...(contextSnapshot ? { contextSnapshot } : {}),
+  };
+}
+
+export function parseRubricOutput(
+  rawText: string | null | undefined,
+  fallbackRole?: string,
+): IndependentRubricPayload | null {
+  const obj = extractJsonObject(rawText);
+  if (!obj) return null;
+
+  const qualityCriteria = cleanStringList(obj.qualityCriteria, 4);
+  const redFlags = cleanStringList(obj.redFlags, 4);
+  const craftTerms = cleanStringList(obj.craftTerms, 6, 80);
+
+  if (qualityCriteria.length === 0 && redFlags.length === 0 && craftTerms.length === 0) {
+    return null;
+  }
+
+  const vocabularyFocus =
+    (typeof obj.vocabularyFocus === "string" && obj.vocabularyFocus.trim()) ||
+    (craftTerms.length > 0 ? craftTerms.join(", ") : fallbackRole?.trim() || "");
+
+  return {
     vocabularyFocus,
     qualityCriteria,
     redFlags,
     craftTerms,
-    ...(contextSnapshot ? { contextSnapshot } : {}),
+  };
+}
+
+/** Legacy single-shot parser kept for backwards compatibility with older snapshots/tests. */
+export function parseScoutOutput(
+  rawText: string | null | undefined,
+  fallback?: { role?: string; domain?: string },
+): CompiledRubricResult | null {
+  const classified = parseClassifierOutput(rawText, fallback);
+  if (!classified) return null;
+  const rubric = parseRubricOutput(rawText, classified.role);
+  return {
+    role: classified.role,
+    domain: classified.domain,
+    vocabularyFocus: rubric?.vocabularyFocus || classified.role,
+    qualityCriteria: rubric?.qualityCriteria ?? [],
+    redFlags: rubric?.redFlags ?? [],
+    craftTerms: rubric?.craftTerms ?? [],
+    ...(classified.contextSnapshot ? { contextSnapshot: classified.contextSnapshot } : {}),
   };
 }
 

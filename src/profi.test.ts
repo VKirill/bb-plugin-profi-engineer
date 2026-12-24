@@ -21,9 +21,13 @@ import {
   parseGlossaryWorkerOutput,
 } from "./glossary-extractor.ts";
 import {
-  buildScoutInstructions,
+  buildClassifierInstructions,
+  buildRubricInstructions,
+  buildRubricPrompt,
   computeDomainMastery,
   formatDynamicContextTail,
+  parseClassifierOutput,
+  parseRubricOutput,
   parseScoutOutput,
 } from "./modules/session-brief/index.ts";
 import {
@@ -1200,9 +1204,21 @@ test("computeDomainMastery and parseScoutOutput build explainable rubric and tai
   assert.equal(mRepair.level, "novice");
   assert.equal(mRepair.totalTerms, 0);
 
-  const scoutInstr = buildScoutInstructions();
-  assert.ok(scoutInstr.includes("CRITICAL SEPARATION OF LAYERS"));
-  assert.ok(scoutInstr.includes("independent, universal industry standards"));
+  // Structural information barrier: Stage 2 prompt accepts ONLY { role, domain } (never chat text!)
+  assert.ok(buildClassifierInstructions().includes("contextSnapshot"));
+  assert.ok(buildRubricInstructions().includes("timeless, universal, industry-standard"));
+  const blindPrompt = buildRubricPrompt({ role: "Инженер надёжности систем", domain: "Разработка" });
+  assert.ok(blindPrompt.includes("Инженер надёжности систем"));
+  assert.ok(!blindPrompt.includes("<conversation_context>"));
+
+  const cls = parseClassifierOutput(
+    '{"role":"Инженер надёжности систем","domain":"Разработка","contextSnapshot":"Замена таймаута в engine.ts"}',
+  );
+  assert.equal(cls?.role, "Инженер надёжности систем");
+  const rub = parseRubricOutput(
+    '{"vocabularyFocus":"Отказоустойчивость сервисов","qualityCriteria":["Идемпотентность операций"],"redFlags":["Скрытые точки отказа"],"craftTerms":["идемпотентность","наблюдаемость"]}',
+  );
+  assert.equal(rub?.qualityCriteria.length, 1);
 
   const parsed = parseScoutOutput(
     "```json\n" +
@@ -1293,7 +1309,7 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
     assert.equal(masteryRes.mastery.masteredCount, 1);
     assert.ok(masteryRes.mastery.knownTerms[0].includes("Основная ветка"));
 
-    // 1. Trigger silent Pre-Flight Scout warm-up on sidebar open
+    // 1. Trigger silent Pre-Flight Scout warm-up on sidebar open -> spawns Stage 1 (classifier)
     const prep = (await host.getRpc().prepareSessionBrief({
       scopeKey: "thread:thr_main",
       mainThreadId: "thr_main",
@@ -1307,30 +1323,58 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
     assert.equal(host.spawnedCalls.length, 1);
     assert.equal(host.spawnedCalls[0].model, "gemini-4-hydrogen");
     assert.equal(host.spawnedCalls[0].visibility, "hidden");
+    assert.equal(
+      (host.spawnedCalls[0].pluginMetadata as Record<string, unknown>).role,
+      "profi-brief-classifier",
+    );
 
-    const scoutCfg = host.getConfigure()?.({
-      pluginMetadata: { role: "profi-brief-scout", scopeKey: "thread:thr_main" },
+    const classifierCfg = host.getConfigure()?.({
+      pluginMetadata: { role: "profi-brief-classifier", scopeKey: "thread:thr_main" },
     }) as { tools: string[]; skills: string[] };
-    assert.deepEqual(scoutCfg.tools, []);
-    assert.deepEqual(scoutCfg.skills, []);
+    assert.deepEqual(classifierCfg.tools, []);
+    assert.deepEqual(classifierCfg.skills, []);
 
-    // 2. Simulate Hydrogen scout completing
+    // 2. Simulate Stage 1 finishing -> hands off to chat-blind Stage 2 (profi-brief-rubric)!
     await host.emitEvent("thread.idle", {
       thread: { id: "thr_spawned_1" },
       lastAssistantText: JSON.stringify({
         role: "Git-инженер",
         domain: "Git и релизы",
-        vocabularyFocus: "Безопасное переименование веток и контроль открытых PR.",
-        qualityCriteria: ["Сохранена история коммитов", "Все открытые PR обновлены"],
-        redFlags: ["force push в main", "Забытая локальная ветка"],
-        craftTerms: ["default branch", "Pull Request", "force push"],
         contextSnapshot: "Остались 4 репозитория на ветке master.",
       }),
     });
     await new Promise((r) => setTimeout(r, 20));
 
-    // Scout thread deleted; persona saved with full rubric
-    assert.deepEqual(host.deletedThreadIds, ["thr_spawned_1"]);
+    // Verify Stage 2 spawned WITHOUT any chat history (structural information barrier!)
+    assert.equal(host.spawnedCalls.length, 2);
+    const stage2Call = host.spawnedCalls[1];
+    assert.equal((stage2Call.pluginMetadata as Record<string, unknown>).role, "profi-brief-rubric");
+    assert.ok(String(stage2Call.prompt).includes("Git-инженер"));
+    assert.ok(
+      !String(stage2Call.prompt).includes("4 репозитория на ветке master"),
+      "Stage 2 rubric compiler MUST NOT see conversation history!",
+    );
+
+    const rubricCfg = host.getConfigure()?.({
+      pluginMetadata: { role: "profi-brief-rubric", scopeKey: "thread:thr_main" },
+    }) as { tools: string[]; skills: string[] };
+    assert.deepEqual(rubricCfg.tools, []);
+    assert.deepEqual(rubricCfg.skills, []);
+
+    // 3. Simulate chat-blind Stage 2 finishing -> saves pure craft rubric + caches it by role!
+    await host.emitEvent("thread.idle", {
+      thread: { id: "thr_spawned_2" },
+      lastAssistantText: JSON.stringify({
+        vocabularyFocus: "Безопасное управление ветками, релизами и историей коммитов.",
+        qualityCriteria: ["Линейная читаемая история", "Защита основной ветки"],
+        redFlags: ["force push в общие ветки", "Коммит секретов в историю"],
+        craftTerms: ["default branch", "Pull Request", "fast-forward"],
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Both ephemeral worker threads deleted; persona saved with pure rubric + Stage 1 snapshot!
+    assert.deepEqual(host.deletedThreadIds, ["thr_spawned_1", "thr_spawned_2"]);
     const saved = (await host.getRpc().getPersona({
       scopeKey: "thread:thr_main",
       companionThreadId: "thr_comp",
@@ -1340,6 +1384,7 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
         status: string;
         qualityCriteria?: string[];
         redFlags?: string[];
+        contextSnapshot?: string;
         compiledBy?: string;
       };
     };
@@ -1347,8 +1392,9 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
     assert.equal(saved.persona.status, "ready");
     assert.equal(saved.persona.compiledBy, "gemini-4-hydrogen");
     assert.equal(saved.persona.qualityCriteria?.length, 2);
+    assert.equal(saved.persona.contextSnapshot, "Остались 4 репозитория на ветке master.");
 
-    // 3. Companion configure immediately receives user_profile + domain_mastery + full rubric!
+    // 4. Companion configure immediately receives user_profile + domain_mastery + pure rubric!
     const compCfg = host.getConfigure()?.({
       pluginMetadata: { role: "profi-companion", mainThreadId: "thr_main", scopeKey: "thread:thr_main" },
     }) as { instructions: string };
@@ -1356,9 +1402,9 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
     assert.ok(compCfg.instructions.includes("Предприниматель, сначала риски"));
     assert.ok(compCfg.instructions.includes("<domain_mastery>"));
     assert.ok(compCfg.instructions.includes("Quality criteria:"));
-    assert.ok(compCfg.instructions.includes("force push в main"));
+    assert.ok(compCfg.instructions.includes("force push в общие ветки"));
 
-    // 4. Subsequent non-forced prepareSessionBrief within TTL returns ready without spawning again!
+    // 5. Subsequent non-forced prepareSessionBrief within TTL returns ready without spawning again!
     const prepAgain = (await host.getRpc().prepareSessionBrief({
       scopeKey: "thread:thr_main",
       mainThreadId: "thr_main",
@@ -1366,7 +1412,23 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
       companionThreadId: "thr_comp",
     })) as { status: string };
     assert.equal(prepAgain.status, "ready");
-    assert.equal(host.spawnedCalls.length, 1);
+    assert.equal(host.spawnedCalls.length, 2);
+
+    // 6. Another scope pinning the same role hits the KV rubric cache -> 0 extra LLM spawns!
+    await host.getRpc().setPersona({
+      scopeKey: "thread:thr_other",
+      companionThreadId: null,
+      mode: "manual",
+      role: "Git-инженер",
+      domain: "Git и релизы",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(host.spawnedCalls.length, 2, "cached rubric must resolve without spawning Stage 2 again");
+    const cachedOther = (await host.getRpc().getPersona({
+      scopeKey: "thread:thr_other",
+    })) as { persona: { qualityCriteria?: string[]; status?: string } };
+    assert.equal(cachedOther.persona.status, "ready");
+    assert.equal(cachedOther.persona.qualityCriteria?.length, 2);
   } finally {
     host.cleanup();
   }
