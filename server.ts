@@ -835,7 +835,7 @@ export default async function plugin(bb: BbPluginApi) {
         .string()
         .optional()
         .describe(
-          "Preferred via bb_call_tool. Serialized JSON array of 1-4 learning terms from this reply (shown below the card & auto-saved to the user's personal dictionary): [{\"term\":\"...\",\"en\":\"...\",\"meaning\":\"...\",\"action\":\"...\"}].",
+          "Preferred via bb_call_tool. Serialized JSON array covering EVERY new craft term, English jargon phrase, or abbreviation introduced in the prompt or reply that the user did not write (e.g. force push, PR, migration)—never skip jargon to keep the list short: [{\"term\":\"...\",\"en\":\"...\",\"meaning\":\"...\",\"action\":\"...\"}].",
         ),
       glossary: z
         .array(z.unknown())
@@ -1048,7 +1048,7 @@ export default async function plugin(bb: BbPluginApi) {
       glossaryJson: z
         .string()
         .optional()
-        .describe("Optional serialized JSON array of 1-4 learning terms: [{\"term\":\"...\",\"en\":\"...\",\"meaning\":\"...\",\"action\":\"...\"}]."),
+        .describe("Optional serialized JSON array covering every new craft term or abbreviation introduced in this reply: [{\"term\":\"...\",\"en\":\"...\",\"meaning\":\"...\",\"action\":\"...\"}]."),
       glossary: z.array(z.unknown()).nullish().describe("Native array of learning terms (direct calls only)."),
     }),
     execute: async (params, ctx) => {

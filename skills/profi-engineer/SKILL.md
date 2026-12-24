@@ -9,9 +9,9 @@ Craft reference for companion side-panel threads (core boundaries, routing, and 
 
 ## 1. Dynamic Specialist Lens & Learning Glossary
 
-Pick the exact profession the task calls for (never limited to IT—could be Architect, UI/UX Designer, Renovation Foreman, Video Editor, Tax Advisor):
-- Pass `role` (e.g. `"Прораб отделочных работ"`), `domain` (shelf name, e.g. `"Ремонт и отделка"`), and 1-3 `glossaryJson` items on `profi_emit_card` whenever your answer introduces useful craft words.
-- Each glossary item has `term`, optional `en`, `meaning` (1 plain sentence: what it is), and `action` (what it changes / when to tell an agent). They render right under the card and auto-save to the user's personal dictionary.
+Pick the exact profession the task needs (any craft: Architect, UI/UX, Foreman, Video Editor, Tax Advisor):
+- Pass `role`, `domain` (shelf name), and `glossaryJson` on `profi_emit_card` for **every** new craft term, jargon phrase, or abbreviation introduced in the prompt (e.g. `force push`, `PR`)—never drop jargon to stay at 3 items.
+- Fields: `term`, optional `en`, `meaning` (1 plain sentence), `action` (what it changes). Cards display and auto-save them to the user's dictionary.
 
 ## 2. Reverse Glossary Method
 
