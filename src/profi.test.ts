@@ -697,7 +697,7 @@ test("server.ts integration: startCompanion uses lifecycleOwnerThreadId (not par
 
   try {
     await plugin(host.bb);
-    assert.ok(host.wsRoutes.has("live-ws"), "must register server-side Gemini Live WebSocket relay");
+    assert.ok(host.wsRoutes.has("/live-ws"), "must register server-side Gemini Live WebSocket relay");
 
     const res = (await host.getRpc().startCompanion({
       scopeKey: "thread:thr_main",

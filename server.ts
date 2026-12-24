@@ -158,7 +158,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Server-side WebSocket relay for Gemini Live so browsers behind geo-blocks (e.g. RU)
   // connect natively to BB (Frankfurt) instead of directly to generativelanguage.googleapis.com.
   bb.http?.experimental_websocket(
-    "live-ws",
+    "/live-ws",
     (ctx) => {
       const sessionId = ctx.url.searchParams.get("session") ?? "";
       const entry = sessionId ? pendingLiveRelays.get(sessionId) : undefined;
