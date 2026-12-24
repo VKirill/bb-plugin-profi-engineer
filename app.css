@@ -300,7 +300,8 @@
 :root .pe-shell .pe-chat-body [data-plugin-composer-action],
 :root .pe-shell .pe-chat-body [data-plugin-composer-action-plugin],
 :root .pe-shell .pe-chat-body [data-plugin-composer-action-overflow],
-:root .pe-shell .pe-chat-body button[aria-label="More plugin actions"] {
+:root .pe-shell .pe-chat-body button[aria-label="More plugin actions"],
+:root .pe-shell .pe-chat-body button[aria-label="Другие действия плагина"] {
   display: none !important;
 }
 

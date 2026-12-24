@@ -478,7 +478,7 @@ export default async function plugin(bb: BbPluginApi) {
 
       await bb.storage.kv.set(`${CARD_PREFIX}${id}`, card);
       setBoundedCache(cardCache, id, card);
-      const directive = `::profi-card[id="${id}"]`;
+      const directive = `::profi-card{id="${id}"}`;
       return {
         content: [
           {
@@ -676,7 +676,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? await bb.sdk.threads.spawn({
             projectId: resolvedProjectId,
             ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-            ...(mainThreadId ? { parentThreadId: mainThreadId } : {}),
+            ...(mainThreadId ? { parentThreadId: mainThreadId, parentNotifications: "off" } : {}),
             providerId: composerRequest.providerId,
             model: composerRequest.model,
             reasoningLevel: composerRequest.reasoningLevel as never,
@@ -697,7 +697,7 @@ export default async function plugin(bb: BbPluginApi) {
         : await bb.sdk.threads.spawn({
             projectId: resolvedProjectId,
             ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-            ...(mainThreadId ? { parentThreadId: mainThreadId } : {}),
+            ...(mainThreadId ? { parentThreadId: mainThreadId, parentNotifications: "off" } : {}),
             environment: defaultEnv,
             title,
             visibility: "visible",

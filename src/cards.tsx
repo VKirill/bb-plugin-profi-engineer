@@ -44,7 +44,10 @@ export function replaceComposerText(composer: PluginComposerApi, text: string): 
 export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const rpc = useRpc<typeof rpcContract>();
   const composers = useComposers();
-  const cardId = props.attributes.id ?? "";
+  const cardId =
+    props.attributes.id ||
+    props.source?.match(/\bid\s*=\s*"?([a-zA-Z0-9_-]+)"?/)?.[1] ||
+    "";
 
   const cardQuery = experimental_useRpcQuery({
     contract: clientReadContract,
