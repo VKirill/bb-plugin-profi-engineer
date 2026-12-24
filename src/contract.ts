@@ -77,6 +77,7 @@ export const rpcContract = defineRpcContract({
   getPrefs: {
     input: z.object({}),
     output: prefsSchema,
+    tags: () => ["prefs"],
   },
   setPrefs: {
     input: z.object({
@@ -103,18 +104,12 @@ export const rpcContract = defineRpcContract({
   listSetupOptions: {
     input: z.object({}),
     output: z.object({
-      providers: z.array(
-        z.object({
-          id: z.string(),
-          name: z.string(),
-          models: z.array(z.object({ id: z.string(), label: z.string() })),
-        }),
-      ),
       envCatalogAvailable: z.boolean(),
       envCatalogKeys: z.array(z.string()),
       geminiKeyReady: z.boolean(),
       geminiKeySource: z.string(),
     }),
+    tags: () => ["setup"],
   },
   getCompanion: {
     input: z.object({
@@ -123,6 +118,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       companionThreadId: z.string().nullable(),
     }),
+    tags: (input) => ["companion", `companion:${input.scopeKey}`],
   },
   startCompanion: {
     input: z.object({
@@ -150,6 +146,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       card: cardSchema.nullable(),
     }),
+    tags: (input) => [`card:${input.cardId}`],
   },
   createLiveSession: {
     input: z.object({

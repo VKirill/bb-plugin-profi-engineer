@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  experimental_useRpcQuery,
   useComposers,
   useRpc,
   type PluginComposerApi,
   type PluginMessageDirectiveProps,
 } from "@get-bb/plugin-sdk/app";
+import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
-import type { ProfiCardPayload } from "./types";
 import { BUILTIN_SVGS } from "./visuals";
 
 export const PROFI_DRAFT_KEY_PREFIX = "profi-engineer:";
@@ -45,8 +46,15 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const composers = useComposers();
   const cardId = props.attributes.id ?? "";
 
-  const [card, setCard] = useState<ProfiCardPayload | null>(null);
-  const [loading, setLoading] = useState(true);
+  const cardQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getCard",
+    input: { cardId },
+    enabled: Boolean(cardId),
+  });
+  const card = cardQuery.data?.card ?? null;
+  const loading = cardQuery.isLoading && !card;
+
   const [selectedTerms, setSelectedTerms] = useState<Record<number, boolean>>({});
   const [loadedImages, setLoadedImages] = useState<Record<number, { url: string; caption: string }>>({});
   const [loadingImageIdx, setLoadingImageIdx] = useState<number | null>(null);
@@ -55,41 +63,26 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const [prevDraft, setPrevDraft] = useState<string | null>(null);
   const [ttsState, setTtsState] = useState<"idle" | "loading" | "playing" | "error">("idle");
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const initializedCardRef = useRef<string | null>(null);
 
   useEffect(() => {
-    let alive = true;
-    if (!cardId) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    void rpc
-      .call("getCard", { cardId })
-      .then((res) => {
-        if (!alive) return;
-        setCard(res.card);
-        if (res.card?.terms) {
-          const init: Record<number, boolean> = {};
-          res.card.terms.forEach((t, i) => {
-            init[i] = t.recommended ?? i < 4;
-          });
-          setSelectedTerms(init);
-        }
-      })
-      .catch(() => {
-        if (alive) setCard(null);
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
+    if (!card?.terms || initializedCardRef.current === card.id) return;
+    initializedCardRef.current = card.id;
+    const init: Record<number, boolean> = {};
+    card.terms.forEach((t, i) => {
+      init[i] = t.recommended ?? i < 4;
+    });
+    setSelectedTerms(init);
+  }, [card]);
+
+  useEffect(() => {
     return () => {
-      alive = false;
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
       }
     };
-  }, [cardId, rpc]);
+  }, []);
 
   const companionThreadId = props.message.threadId;
   const mainComposer = useMemo(

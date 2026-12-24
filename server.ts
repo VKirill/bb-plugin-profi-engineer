@@ -17,6 +17,17 @@ import { matchBuiltinSvgKey, searchWikimediaImage } from "./src/visuals";
 const PREFS_KEY = "prefs";
 const COMPANION_PREFIX = "companion:";
 const CARD_PREFIX = "card:";
+const MAX_CACHE_ENTRIES = 200;
+const ENV_CATALOG_TTL_MS = 60_000;
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > MAX_CACHE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
 
 function secretFilePath(bb: BbPluginApi): string {
   const dir = join(bb.server.experimental_dataDir, "secrets");
@@ -103,12 +114,23 @@ function extractMessagesFromEvents(events: readonly unknown[], limit: number): A
 }
 
 export default async function plugin(bb: BbPluginApi) {
+  let cachedPrefs: ProfiPrefs | null = null;
+  let cachedEnvCatalog: { expiresAt: number; available: boolean; keys: string[] } | null = null;
+  const companionCache = new Map<string, string | null>();
+  const cardCache = new Map<string, ProfiCardPayload>();
+
   const readPrefs = async (): Promise<ProfiPrefs> => {
+    if (cachedPrefs) return cachedPrefs;
     const raw = await bb.storage.kv.get<Record<string, unknown>>(PREFS_KEY);
-    return normalizePrefs(raw, Boolean(readManualSecret(bb)));
+    cachedPrefs = normalizePrefs(raw, Boolean(readManualSecret(bb)));
+    return cachedPrefs;
   };
 
   const listEnvCatalogKeys = async (): Promise<{ available: boolean; keys: string[] }> => {
+    const now = Date.now();
+    if (cachedEnvCatalog && cachedEnvCatalog.expiresAt > now) {
+      return { available: cachedEnvCatalog.available, keys: cachedEnvCatalog.keys };
+    }
     try {
       const res = await bb.sdk.plugins.callRpc({
         pluginId: "env-catalog",
@@ -118,11 +140,11 @@ export default async function plugin(bb: BbPluginApi) {
           variables: z.array(z.object({ name: z.string() })),
         }),
       });
-      return {
-        available: true,
-        keys: res.variables.map((v) => v.name).sort(),
-      };
+      const keys = res.variables.map((v) => v.name).sort();
+      cachedEnvCatalog = { expiresAt: now + ENV_CATALOG_TTL_MS, available: true, keys };
+      return { available: true, keys };
     } catch {
+      cachedEnvCatalog = { expiresAt: now + 15_000, available: false, keys: [] };
       return { available: false, keys: [] };
     }
   };
@@ -316,6 +338,7 @@ export default async function plugin(bb: BbPluginApi) {
       };
 
       await bb.storage.kv.set(`${CARD_PREFIX}${id}`, card);
+      setBoundedCache(cardCache, id, card);
       const directive = `::profi-card[id="${id}"]`;
       return {
         content: [
@@ -351,6 +374,11 @@ export default async function plugin(bb: BbPluginApi) {
     getPrefs: () => readPrefs(),
 
     setPrefs: async (patch) => {
+      const keyChanged =
+        patch.clearManualGeminiKey === true ||
+        (typeof patch.manualGeminiKey === "string" && patch.manualGeminiKey.trim().length > 0) ||
+        patch.geminiKeyCatalog !== undefined;
+
       if (patch.clearManualGeminiKey) {
         clearManualSecret(bb);
       } else if (typeof patch.manualGeminiKey === "string" && patch.manualGeminiKey.trim()) {
@@ -371,44 +399,17 @@ export default async function plugin(bb: BbPluginApi) {
         contextMessagesLimit: patch.contextMessagesLimit ?? prev.contextMessagesLimit,
       };
       await bb.storage.kv.set(PREFS_KEY, merged);
-      const next = await readPrefs();
+      cachedPrefs = normalizePrefs(merged, Boolean(readManualSecret(bb)));
+      bb.rpc.experimental_invalidate(keyChanged ? ["prefs", "setup"] : ["prefs"]);
       bb.realtime.publish(PREFS_CHANGED_EVENT, { global: true });
-      return next;
+      return cachedPrefs;
     },
 
     listSetupOptions: async () => {
       const prefs = await readPrefs();
       const [envInfo, keyInfo] = await Promise.all([listEnvCatalogKeys(), resolveGeminiKey(prefs)]);
 
-      const providersOut: Array<{ id: string; name: string; models: Array<{ id: string; label: string }> }> = [];
-      try {
-        const providerList = await bb.sdk.providers.list();
-        for (const prov of providerList) {
-          const pRec = prov as unknown as { id: string; name?: string; label?: string; displayName?: string };
-          const models: Array<{ id: string; label: string }> = [];
-          try {
-            const opts = await bb.sdk.providers.models({ providerId: pRec.id });
-            const rawModels = ((opts as unknown as { models?: Array<{ id?: string; value?: string; label?: string; name?: string }> }).models ?? []);
-            for (const m of rawModels) {
-              const id = m.id ?? m.value ?? "";
-              if (!id) continue;
-              models.push({ id, label: m.label ?? m.name ?? id });
-            }
-          } catch {
-            // provider may require host context; still list provider id
-          }
-          providersOut.push({
-            id: pRec.id,
-            name: pRec.displayName ?? pRec.name ?? pRec.label ?? pRec.id,
-            models,
-          });
-        }
-      } catch (err) {
-        bb.log.warn(`Failed to list BB providers: ${String(err)}`);
-      }
-
       return {
-        providers: providersOut,
         envCatalogAvailable: envInfo.available,
         envCatalogKeys: envInfo.keys,
         geminiKeyReady: Boolean(keyInfo.key),
@@ -417,13 +418,21 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     getCompanion: async ({ scopeKey }) => {
+      if (companionCache.has(scopeKey)) {
+        return { companionThreadId: companionCache.get(scopeKey) ?? null };
+      }
       const saved = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
-      if (!saved) return { companionThreadId: null };
+      if (!saved) {
+        setBoundedCache(companionCache, scopeKey, null);
+        return { companionThreadId: null };
+      }
       try {
         await bb.sdk.threads.get({ threadId: saved });
+        setBoundedCache(companionCache, scopeKey, saved);
         return { companionThreadId: saved };
       } catch {
         await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
+        setBoundedCache(companionCache, scopeKey, null);
         return { companionThreadId: null };
       }
     },
@@ -433,7 +442,9 @@ export default async function plugin(bb: BbPluginApi) {
       const resolvedProjectId = composerRequest?.projectId ?? (await resolveFallbackProjectId(projectId));
 
       // Reuse existing companion thread if still alive
-      const existingId = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
+      const existingId = companionCache.has(scopeKey)
+        ? companionCache.get(scopeKey)
+        : await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
       if (existingId) {
         try {
           await bb.sdk.threads.get({ threadId: existingId });
@@ -449,6 +460,7 @@ export default async function plugin(bb: BbPluginApi) {
               mode: "auto",
             });
           }
+          setBoundedCache(companionCache, scopeKey, existingId);
           return { companionThreadId: existingId };
         } catch {
           // recreate below
@@ -497,18 +509,25 @@ export default async function plugin(bb: BbPluginApi) {
 
       const newId = created.id;
       await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, newId);
+      setBoundedCache(companionCache, scopeKey, newId);
+      bb.rpc.experimental_invalidate([`companion:${scopeKey}`]);
       bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
       return { companionThreadId: newId };
     },
 
     resetCompanion: async ({ scopeKey }) => {
       await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
+      setBoundedCache(companionCache, scopeKey, null);
+      bb.rpc.experimental_invalidate([`companion:${scopeKey}`]);
       bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: null });
       return { ok: true };
     },
 
     getCard: async ({ cardId }) => {
+      const cached = cardCache.get(cardId);
+      if (cached) return { card: cached };
       const card = await bb.storage.kv.get<ProfiCardPayload>(`${CARD_PREFIX}${cardId}`);
+      if (card) setBoundedCache(cardCache, cardId, card);
       return { card: card ?? null };
     },
 

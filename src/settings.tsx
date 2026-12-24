@@ -1,54 +1,51 @@
-import { useCallback, useEffect, useState } from "react";
-import { useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
+import { useCallback, useState } from "react";
+import {
+  experimental_ProviderModelPicker as ProviderModelPicker,
+  experimental_useProviders,
+  experimental_useRpcQuery,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
+import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
-import { PREFS_CHANGED_EVENT } from "./events";
-import { GEMINI_VOICES, LIVE_MODELS, type GeminiLiveModel, type GeminiVoiceName, type ProfiPrefs, type SendMode } from "./types";
-
-interface SetupOptions {
-  providers: Array<{ id: string; name: string; models: Array<{ id: string; label: string }> }>;
-  envCatalogAvailable: boolean;
-  envCatalogKeys: string[];
-  geminiKeyReady: boolean;
-  geminiKeySource: string;
-}
+import {
+  DEFAULT_PREFS,
+  GEMINI_VOICES,
+  LIVE_MODELS,
+  type GeminiLiveModel,
+  type GeminiVoiceName,
+  type SendMode,
+} from "./types";
 
 export function ProfiSettingsSection() {
   const rpc = useRpc<typeof rpcContract>();
-  const connection = useRealtimeConnectionState();
+  const providersState = experimental_useProviders();
 
-  const [prefs, setPrefs] = useState<ProfiPrefs | null>(null);
-  const [setup, setSetup] = useState<SetupOptions | null>(null);
+  const prefsQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getPrefs",
+    input: {},
+  });
+  const setupQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "listSetupOptions",
+    input: {},
+  });
+
   const [manualKey, setManualKey] = useState("");
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    try {
-      const [p, s] = await Promise.all([rpc.call("getPrefs", {}), rpc.call("listSetupOptions", {})]);
-      setPrefs(p);
-      setSetup(s);
-    } catch {
-      // ignore transient reconnect errors
-    }
-  }, [rpc]);
-
-  useEffect(() => {
-    if (connection === "connected") void refresh();
-  }, [connection, refresh]);
-
-  useRealtime(PREFS_CHANGED_EVENT, () => void refresh());
+  const prefs = prefsQuery.data ?? DEFAULT_PREFS;
+  const setup = setupQuery.data;
 
   const savePatch = useCallback(
     async (patch: Parameters<typeof rpc.call<"setPrefs">>[1]) => {
       setSaving(true);
       setSavedNotice(null);
       try {
-        const next = await rpc.call("setPrefs", patch);
-        setPrefs(next);
-        const s = await rpc.call("listSetupOptions", {});
-        setSetup(s);
+        await rpc.call("setPrefs", patch);
         setSavedNotice("Сохранено");
-        window.setTimeout(() => setSavedNotice(null), 1800);
+        window.setTimeout(() => setSavedNotice(null), 1600);
       } finally {
         setSaving(false);
       }
@@ -56,66 +53,58 @@ export function ProfiSettingsSection() {
     [rpc],
   );
 
-  if (!prefs) {
-    return <div className="pe-settings-loading">Загрузка настроек Профи Инженера…</div>;
-  }
-
-  const selectedProvider = setup?.providers.find((p) => p.id === prefs.providerId);
-  const useManualKeyInput = !setup?.envCatalogAvailable || !prefs.geminiKeyCatalog;
+  const hasCustomModel = Boolean(prefs.providerId);
+  const useManualKeyInput = setup ? !setup.envCatalogAvailable || !prefs.geminiKeyCatalog : false;
 
   return (
     <div className="pe-settings">
       <div className="pe-settings-block">
         <div className="pe-settings-h">1. Текстовый помощник (правый чат)</div>
         <p className="pe-settings-hint">
-          Выберите провайдера и модель, с которой будет стартовать новый диалог Профи Инженера.
+          Модель, с которой стартует новый диалог Профи Инженера. По умолчанию берётся модель текущего проекта BB.
         </p>
 
-        <div className="pe-field-row">
-          <label className="pe-label" htmlFor="pe-provider">Провайдер старта</label>
-          <select
-            id="pe-provider"
-            className="pe-select"
-            value={prefs.providerId}
-            disabled={saving}
-            onChange={(e) => void savePatch({ providerId: e.target.value, model: "" })}
-          >
-            <option value="">По умолчанию BB</option>
-            {(setup?.providers ?? []).map((p) => (
-              <option key={p.id} value={p.id}>{p.name} ({p.id})</option>
-            ))}
-          </select>
-        </div>
-
-        <div className="pe-field-row">
-          <label className="pe-label" htmlFor="pe-model">Модель старта</label>
-          {selectedProvider && selectedProvider.models.length > 0 ? (
-            <select
-              id="pe-model"
-              className="pe-select"
-              value={prefs.model}
-              disabled={saving}
-              onChange={(e) => void savePatch({ model: e.target.value })}
-            >
-              <option value="">По умолчанию провайдера</option>
-              {selectedProvider.models.map((m) => (
-                <option key={m.id} value={m.id}>{m.label}</option>
-              ))}
-            </select>
-          ) : (
-            <input
-              id="pe-model"
-              className="pe-input"
-              placeholder="Оставьте пустым или введите ID модели"
-              defaultValue={prefs.model}
-              disabled={saving}
-              onBlur={(e) => {
-                const v = e.target.value.trim();
-                if (v !== prefs.model) void savePatch({ model: v });
+        {hasCustomModel ? (
+          <div className="pe-picker-row">
+            <ProviderModelPicker
+              value={{
+                providerId: prefs.providerId,
+                model: prefs.model,
+                reasoningLevel: "medium",
               }}
+              disabled={saving}
+              onChange={(next) => void savePatch({ providerId: next.providerId, model: next.model })}
             />
-          )}
-        </div>
+            <button
+              type="button"
+              className="pe-btn-secondary"
+              style={{ flex: "0 0 auto" }}
+              disabled={saving}
+              onClick={() => void savePatch({ providerId: "", model: "" })}
+            >
+              Сбросить на default BB
+            </button>
+          </div>
+        ) : (
+          <div className="pe-picker-row">
+            <span className="pe-settings-hint" style={{ opacity: 0.9 }}>
+              Сейчас: <strong>По умолчанию BB</strong>
+            </span>
+            <button
+              type="button"
+              className="pe-btn-secondary"
+              style={{ flex: "0 0 auto" }}
+              disabled={saving || providersState.providers.length === 0}
+              onClick={() => {
+                const first = providersState.providers[0];
+                if (!first) return;
+                void savePatch({ providerId: first.id, model: "" });
+              }}
+            >
+              Выбрать свою модель…
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="pe-settings-block">
@@ -180,11 +169,13 @@ export function ProfiSettingsSection() {
           </div>
         )}
 
-        <div className={`pe-key-status ${setup?.geminiKeyReady ? "ok" : "miss"}`}>
-          {setup?.geminiKeyReady
-            ? `✓ Ключ активен · источник: ${setup.geminiKeySource}`
-            : "✕ Ключ не задан — звонок и озвучка карточек не смогут запуститься"}
-        </div>
+        {setup && (
+          <div className={`pe-key-status ${setup.geminiKeyReady ? "ok" : "miss"}`}>
+            {setup.geminiKeyReady
+              ? `✓ Ключ активен · источник: ${setup.geminiKeySource}`
+              : "✕ Ключ не задан — звонок и озвучка карточек не смогут запуститься"}
+          </div>
+        )}
 
         <div className="pe-field-row">
           <label className="pe-label" htmlFor="pe-live-model">Модель живого звонка</label>
@@ -266,3 +257,5 @@ export function ProfiSettingsSection() {
     </div>
   );
 }
+
+export default ProfiSettingsSection;

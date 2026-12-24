@@ -1,16 +1,16 @@
 import "./app.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ThreadChat,
   definePluginApp,
   experimental_NewThreadComposer as NewThreadComposer,
+  experimental_lazy,
   experimental_useAppPanel,
+  experimental_useRpcQuery,
   useBbContext,
   useComposer,
   useComposers,
-  useRealtime,
-  useRealtimeConnectionState,
   useRpc,
   type ExperimentalThreadTabProps,
   type NewThreadRequest,
@@ -22,14 +22,34 @@ import {
   findMainComposer,
   replaceComposerText,
 } from "./src/cards";
+import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
-import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT } from "./src/events";
-import { GeminiLiveCall, type LiveCallStatus, type LiveVisualNote } from "./src/live-call";
-import { ProfiSettingsSection } from "./src/settings";
-import type { ProfiPrefs } from "./src/types";
+import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-call";
 
 const TAB_ID = "profi-engineer";
 const ICON_NAME = "profi-engineer";
+const COMPANION_STORAGE_PREFIX = "profi-engineer:companion:";
+
+const LazySlotSettings = experimental_lazy(() => import("./src/settings"));
+const LazyModalSettings = lazy(() => import("./src/settings"));
+
+function readCachedCompanion(scopeKey: string): string | null {
+  try {
+    return window.sessionStorage.getItem(`${COMPANION_STORAGE_PREFIX}${scopeKey}`) || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedCompanion(scopeKey: string, threadId: string | null): void {
+  try {
+    const k = `${COMPANION_STORAGE_PREFIX}${scopeKey}`;
+    if (threadId) window.sessionStorage.setItem(k, threadId);
+    else window.sessionStorage.removeItem(k);
+  } catch {
+    // ignore storage restrictions
+  }
+}
 
 function ProfiEngineerIcon({ className = "size-4" }: { className?: string }) {
   return (
@@ -56,21 +76,50 @@ function ProfiEngineerSidebar(props: {
   projectId: string | null;
 }) {
   const rpc = useRpc<typeof rpcContract>();
-  const connection = useRealtimeConnectionState();
   const composers = useComposers();
 
   const scopeKey = props.mainThreadId
     ? `thread:${props.mainThreadId}`
     : `new-thread:${props.projectId ?? "personal"}`;
 
-  const [companionId, setCompanionId] = useState<string | null>(null);
-  const [prefs, setPrefs] = useState<ProfiPrefs | null>(null);
-  const [loadingCompanion, setLoadingCompanion] = useState(true);
+  // Native BB query cache: instant on reopen, shared across mounts, auto-invalidated by server tags.
+  const companionQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getCompanion",
+    input: { scopeKey },
+  });
+  const prefsQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getPrefs",
+    input: {},
+  });
+
+  // Optimistic local override + synchronous sessionStorage fallback for 0ms first frame (zero spinner).
+  const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  // Live Call state
+  const companionId = useMemo(() => {
+    if (localOverride && localOverride.scopeKey === scopeKey) {
+      return localOverride.threadId;
+    }
+    if (companionQuery.data !== undefined) {
+      return companionQuery.data.companionThreadId;
+    }
+    return readCachedCompanion(scopeKey);
+  }, [companionQuery.data, localOverride, scopeKey]);
+
+  const prefs = prefsQuery.data ?? null;
+
+  useEffect(() => {
+    if (companionQuery.data !== undefined) {
+      writeCachedCompanion(scopeKey, companionQuery.data.companionThreadId);
+      setLocalOverride((prev) => (prev && prev.scopeKey === scopeKey ? null : prev));
+    }
+  }, [companionQuery.data, scopeKey]);
+
+  // Live Call state (loaded dynamically on first click of "Позвонить")
   const callRef = useRef<GeminiLiveCall | null>(null);
   const [callStatus, setCallStatus] = useState<LiveCallStatus>("idle");
   const [callMessage, setCallMessage] = useState<string>("");
@@ -86,37 +135,6 @@ function ProfiEngineerSidebar(props: {
   );
   const mainComposerRef = useRef(mainComposer);
   mainComposerRef.current = mainComposer;
-
-  const loadCompanion = useCallback(async () => {
-    setLoadingCompanion(true);
-    try {
-      const [res, loadedPrefs] = await Promise.all([
-        rpc.call("getCompanion", { scopeKey }),
-        rpc.call("getPrefs", {}),
-      ]);
-      setCompanionId(res.companionThreadId);
-      setPrefs(loadedPrefs);
-    } catch {
-      setCompanionId(null);
-    } finally {
-      setLoadingCompanion(false);
-    }
-  }, [rpc, scopeKey]);
-
-  useEffect(() => {
-    if (connection === "connected") void loadCompanion();
-  }, [connection, loadCompanion]);
-
-  useRealtime(COMPANION_CHANGED_EVENT, (payload) => {
-    const p = payload as { scopeKey?: string; companionThreadId?: string | null } | undefined;
-    if (p?.scopeKey === scopeKey) {
-      setCompanionId(p.companionThreadId ?? null);
-    }
-  });
-
-  useRealtime(PREFS_CHANGED_EVENT, () => {
-    void rpc.call("getPrefs", {}).then(setPrefs).catch(() => {});
-  });
 
   useEffect(() => {
     return () => {
@@ -149,7 +167,8 @@ function ProfiEngineerSidebar(props: {
           prompt: clean,
           mainDraftText: draftText,
         });
-        setCompanionId(res.companionThreadId);
+        writeCachedCompanion(scopeKey, res.companionThreadId);
+        setLocalOverride({ scopeKey, threadId: res.companionThreadId });
       } catch (err) {
         setStartError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -185,7 +204,8 @@ function ProfiEngineerSidebar(props: {
           },
           mainDraftText: draftText,
         });
-        setCompanionId(res.companionThreadId);
+        writeCachedCompanion(scopeKey, res.companionThreadId);
+        setLocalOverride({ scopeKey, threadId: res.companionThreadId });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setStartError(msg);
@@ -198,10 +218,11 @@ function ProfiEngineerSidebar(props: {
   );
 
   const handleReset = useCallback(async () => {
-    await rpc.call("resetCompanion", { scopeKey });
-    setCompanionId(null);
+    writeCachedCompanion(scopeKey, null);
+    setLocalOverride({ scopeKey, threadId: null });
     setLiveNotes([]);
     setTranscript([]);
+    await rpc.call("resetCompanion", { scopeKey });
   }, [rpc, scopeKey]);
 
   const applyPromptToMain = useCallback(async (prompt: string, submit: boolean): Promise<string> => {
@@ -229,14 +250,17 @@ function ProfiEngineerSidebar(props: {
     }
 
     setCallStatus("connecting");
-    setCallMessage("Получаю одноразовый токен Gemini Live…");
+    setCallMessage("Подключаю голосовой канал Gemini Live…");
     setTranscript([]);
 
     const draftText = mainComposerRef.current?.text ?? "";
-    const session = await rpc.call("createLiveSession", {
-      mainThreadId: props.mainThreadId,
-      mainDraftText: draftText,
-    });
+    const [session, { GeminiLiveCall: LiveCallCtor }] = await Promise.all([
+      rpc.call("createLiveSession", {
+        mainThreadId: props.mainThreadId,
+        mainDraftText: draftText,
+      }),
+      import("./src/live-call"),
+    ]);
 
     if (!session.ok || !session.token || !session.model || !session.voiceName || !session.systemInstruction) {
       setCallStatus("error");
@@ -244,7 +268,7 @@ function ProfiEngineerSidebar(props: {
       return;
     }
 
-    const controller = new GeminiLiveCall({
+    const controller = new LiveCallCtor({
       onStatus: (st, msg) => {
         setCallStatus(st);
         if (msg !== undefined) setCallMessage(msg);
@@ -393,11 +417,7 @@ function ProfiEngineerSidebar(props: {
       )}
 
       <div className="pe-chat-body">
-        {loadingCompanion ? (
-          <div className="pe-starter">
-            <div className="pe-starter-p">Загружаю Профи Инженера…</div>
-          </div>
-        ) : companionId ? (
+        {companionId ? (
           <ThreadChat
             key={companionId}
             threadId={companionId}
@@ -411,7 +431,7 @@ function ProfiEngineerSidebar(props: {
             <div className="pe-starter-hero">
               <div className="pe-starter-h">Обсудим задачу до отправки рабочему агенту</div>
               <p className="pe-starter-p">
-                Пишите простыми словами, кидайте ссылки на сайты или нажмите «📞 Позвонить» — я переведу идею в точный промпт с терминами или объясню ответ агента слева.
+                Пишите простыми словами, диктуйте голосом, вставляйте скриншоты или нажмите «📞 Позвонить» — я переведу идею в точный промпт с терминами.
               </p>
               <div className="pe-starter-chips">
                 <button
@@ -503,7 +523,9 @@ function ProfiEngineerSidebar(props: {
                 </button>
               </div>
               <div className="pe-modal-body">
-                <ProfiSettingsSection />
+                <Suspense fallback={<div className="pe-settings-loading">Загрузка настроек…</div>}>
+                  <LazyModalSettings />
+                </Suspense>
               </div>
             </div>
           </div>,
@@ -529,31 +551,30 @@ function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
   return <ProfiEngineerSidebar mainThreadId={null} projectId={projectId} />;
 }
 
-/** Silent watcher for the "autoOpenOnNewThread" preference (renders no button in composer). */
+/** Silent watcher for the "autoOpenOnNewThread" preference (shares cached getPrefs query, renders nothing). */
 function ProfiAutoOpenWatcher() {
   const panel = experimental_useAppPanel();
   const composer = useComposer();
-  const rpc = useRpc<typeof rpcContract>();
-  const connection = useRealtimeConnectionState();
   const autoOpenedRef = useRef(false);
   const isOwnProfiComposer = composer.key.includes(PROFI_DRAFT_KEY_PREFIX);
+  const shouldCheck = !isOwnProfiComposer && composer.scope.kind === "new-thread";
+
+  const prefsQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getPrefs",
+    input: {},
+    enabled: shouldCheck,
+  });
 
   useEffect(() => {
-    if (isOwnProfiComposer || composer.scope.kind !== "new-thread" || connection !== "connected" || autoOpenedRef.current) {
+    if (!shouldCheck || autoOpenedRef.current || !prefsQuery.data?.autoOpenOnNewThread) {
       return;
     }
     autoOpenedRef.current = true;
-    void rpc
-      .call("getPrefs", {})
-      .then((loadedPrefs) => {
-        if (loadedPrefs.autoOpenOnNewThread) {
-          panel.openTab({
-            tab: { id: TAB_ID, context: { kind: "thread" }, availability: "fixed" },
-          });
-        }
-      })
-      .catch(() => {});
-  }, [composer.scope.kind, connection, isOwnProfiComposer, panel, rpc]);
+    panel.openTab({
+      tab: { id: TAB_ID, context: { kind: "thread" }, availability: "fixed" },
+    });
+  }, [panel, prefsQuery.data?.autoOpenOnNewThread, shouldCheck]);
 
   return null;
 }
@@ -613,6 +634,6 @@ export default definePluginApp((app) => {
     id: "profi-engineer-settings",
     title: "Профи Инженер",
     description: "Модель старта правого помощника, живой голосовой звонок Gemini Live и контекст треда.",
-    component: ProfiSettingsSection,
+    component: LazySlotSettings,
   });
 });
