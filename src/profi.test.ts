@@ -15,6 +15,11 @@ import {
 } from "./event-parser.ts";
 import { buildLiveSystemInstruction, normalizeLiveModelPath } from "./gemini.ts";
 import {
+  classifyAndPartitionGlossary,
+  extractTermKeys,
+  parseGlossaryWorkerOutput,
+} from "./glossary-extractor.ts";
+import {
   applyAiDraftToComposer,
   createInitialLiveDraftState,
   reconcileDraftStateWithComposer,
@@ -51,6 +56,10 @@ function createMockBb(opts?: {
   const tools = new Map<string, { reg: Record<string, unknown> }>();
   const wsRoutes = new Map<string, { opts?: unknown }>();
   const spawnedCalls: Array<Record<string, unknown>> = [];
+  const deletedThreadIds: string[] = [];
+  const invalidatedTags: string[][] = [];
+  const eventListeners = new Map<string, Array<(payload: unknown) => void | Promise<void>>>();
+  const disposeHooks: Array<() => void | Promise<void>> = [];
   let rpcHandlers: Record<string, (input: unknown) => Promise<unknown>> = {};
   let configureFn: ((ctx: Record<string, unknown>) => unknown) | null = null;
 
@@ -58,6 +67,16 @@ function createMockBb(opts?: {
     pluginId: "profi-engineer",
     server: { experimental_dataDir: dataDir },
     log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    onDispose: (hook: () => void | Promise<void>) => {
+      disposeHooks.push(hook);
+    },
+    events: {
+      on: (event: string, handler: (payload: unknown) => void | Promise<void>) => {
+        const list = eventListeners.get(event) ?? [];
+        list.push(handler);
+        eventListeners.set(event, list);
+      },
+    },
     http: {
       experimental_websocket: (path: string, _handler: unknown, opts?: unknown) => {
         wsRoutes.set(path, { opts });
@@ -79,7 +98,9 @@ function createMockBb(opts?: {
       register: (_contract: unknown, handlers: Record<string, (input: unknown) => Promise<unknown>>) => {
         rpcHandlers = handlers;
       },
-      experimental_invalidate: () => {},
+      experimental_invalidate: (tags: string[]) => {
+        invalidatedTags.push(tags);
+      },
     },
     agents: {
       registerTool: (reg: Record<string, unknown>) => {
@@ -110,6 +131,11 @@ function createMockBb(opts?: {
           const id = `thr_spawned_${spawnedCalls.length}`;
           threads[id] = { id, ...args };
           return { id };
+        },
+        delete: async ({ threadId }: { threadId: string }) => {
+          deletedThreadIds.push(threadId);
+          delete threads[threadId];
+          return { ok: true };
         },
         send: async () => ({ ok: true }),
         getPluginMetadata: async ({ threadId }: { threadId: string }) => {
@@ -154,11 +180,21 @@ function createMockBb(opts?: {
     tools,
     wsRoutes,
     spawnedCalls,
+    deletedThreadIds,
+    invalidatedTags,
+    emitEvent: async (event: string, payload: unknown) => {
+      for (const fn of eventListeners.get(event) ?? []) {
+        await fn(payload);
+      }
+    },
     getRpc: () => rpcHandlers,
     getConfigure: () => configureFn,
     metadata,
     kv,
-    cleanup: () => rmSync(dataDir, { recursive: true, force: true }),
+    cleanup: () => {
+      for (const h of disposeHooks) void h();
+      rmSync(dataDir, { recursive: true, force: true });
+    },
   };
 }
 
@@ -882,4 +918,210 @@ test("buildSmartPullAction combines thread history + left draft automatically", 
   // 5. Preview truncation normalizes newlines/spaces
   assert.equal(formatDraftPreview("  привет\n\nмир  ", 20), "привет мир");
   assert.equal(formatDraftPreview("абвгдеёжзийклмнопрст", 10), "абвгдеёжз…");
+});
+
+test("classifyAndPartitionGlossary deduplicates across domains & abbreviations and parses fenced JSON", () => {
+  const existing = [
+    {
+      id: "g_pr",
+      term: "Запрос на слияние (PR)",
+      en: "Pull Request",
+      meaning: "Заявка на вливание правок на GitHub.",
+      action: "Проверять перед переименованием ветки",
+      domain: "Git",
+      role: "Техлид",
+      usedCount: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+
+  // PR alias matches "Запрос на слияние (PR)" even in another domain!
+  assert.ok(extractTermKeys("Запрос на слияние (PR)", "Pull Request").includes("pr"));
+
+  const parsed = parseGlossaryWorkerOutput(
+    "```json\n" +
+      JSON.stringify([
+        { existingId: null, term: "PR", en: "PR", meaning: "дубль", domain: "Архитектура" },
+        {
+          existingId: null,
+          term: "Force-Push",
+          en: "force push",
+          meaning: "Принудительная перезапись истории на GitHub.",
+          action: "Запрещать, чтобы не затереть чужие правки",
+          domain: "Git",
+        },
+        {
+          existingId: null,
+          term: "force push",
+          meaning: "Повтор в той же пачке",
+          domain: "Git",
+        },
+      ]) +
+      "\n```",
+  );
+  assert.equal(parsed.length, 3);
+
+  const part = classifyAndPartitionGlossary(parsed, existing);
+  assert.equal(part.newEntries.length, 1);
+  assert.equal(part.newEntries[0].term, "Force-Push");
+  assert.equal(part.repeatEntries.length, 1);
+  assert.equal(part.repeatEntries[0].existingId, "g_pr");
+  assert.equal(part.repeatEntries[0].domain, "Git");
+});
+
+test("server.ts integration: async background glossary worker enriches card live, keeps new above repeats, and avoids cross-domain duplicates", async () => {
+  const host = createMockBb({
+    threads: {
+      thr_main: { id: "thr_main", status: "idle", projectId: "proj_1" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", environmentId: "env_1" },
+    },
+    metadata: {
+      thr_comp: { role: "profi-companion", mainThreadId: "thr_main", scopeKey: "thread:thr_main" },
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+
+    // Pre-populate global dictionary with PR under domain "Git"
+    host.kv.set("glossary:v1", [
+      {
+        id: "g_pr_old",
+        term: "Запрос на слияние (PR)",
+        en: "Pull Request",
+        meaning: "Заявка на объединение правок на GitHub.",
+        action: "Проверять открытые PR до переименования ветки",
+        domain: "Git",
+        role: "Техлид",
+        usedCount: 2,
+        createdAt: 10,
+        updatedAt: 10,
+      },
+    ]);
+
+    // Enable fast background model (e.g. Gemini 4 Hydrogen on low reasoning)
+    await host.getRpc().setPrefs({
+      glossaryProviderId: "antigravity-pool",
+      glossaryModel: "gemini-4-hydrogen",
+      glossaryReasoningLevel: "low",
+    });
+
+    const emitTool = host.tools.get("profi_emit_card")?.reg as {
+      execute: (p: Record<string, unknown>, c: { threadId: string }) => Promise<{ content: Array<{ text: string }> }>;
+    };
+
+    // Main companion emits a card mentioning Structured Modules, force push, and PR,
+    // but only passed Structured Modules in glossaryJson (missed force push & PR!).
+    const res = await emitTool.execute(
+      {
+        kind: "prompt-bridge",
+        title: "Стандартизация плагинов",
+        role: "Архитектор",
+        domain: "Архитектура",
+        prompt:
+          "Приведи плагины к Structured Modules. Переименовывай ветку без force push и проверь открытые PR.",
+        glossaryJson: JSON.stringify([
+          {
+            term: "Structured Modules",
+            meaning: "Раскладка кода по чётким модулям с явными границами.",
+            action: "Упрощает постепенный рефакторинг",
+          },
+        ]),
+      },
+      { threadId: "thr_comp" },
+    );
+
+    const cardId = res.content[0].text.match(/id="([^"]+)"/)?.[1] ?? "";
+    assert.ok(cardId.startsWith("c_"));
+
+    // Wait a microtask for fire-and-forget spawnAsyncGlossaryWorker to call threads.spawn
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Card is immediately readable with glossaryStatus="loading" and main model's new term
+    const beforeCard = (await host.getRpc().getCard({ cardId })) as {
+      card: {
+        glossaryStatus?: string;
+        glossaryModelLabel?: string;
+        glossary?: Array<{ term: string }>;
+      };
+    };
+    assert.equal(beforeCard.card.glossaryStatus, "loading");
+    assert.equal(beforeCard.card.glossaryModelLabel, "gemini-4-hydrogen");
+    assert.equal(beforeCard.card.glossary?.length, 1);
+
+    // Ephemeral hidden worker spawned with Hydrogen + low reasoning + tools:[]
+    assert.equal(host.spawnedCalls.length, 1);
+    const workerCall = host.spawnedCalls[0];
+    assert.equal(workerCall.providerId, "antigravity-pool");
+    assert.equal(workerCall.model, "gemini-4-hydrogen");
+    assert.equal(workerCall.reasoningLevel, "low");
+    assert.equal(workerCall.visibility, "hidden");
+    assert.deepEqual(workerCall.environment, { type: "reuse", environmentId: "env_1" });
+
+    const workerCfg = host.getConfigure()?.({
+      pluginMetadata: { role: "profi-glossary-worker", cardId },
+    }) as { tools: string[]; skills: string[] };
+    assert.deepEqual(workerCfg.tools, []);
+    assert.deepEqual(workerCfg.skills, []);
+
+    // Simulate fast worker finishing with Structured Modules (already new on this card),
+    // force push (genuinely new!), and PR (already in global glossary under Git!)
+    await host.emitEvent("thread.idle", {
+      thread: { id: "thr_spawned_1" },
+      lastAssistantText: JSON.stringify([
+        {
+          existingId: null,
+          term: "Structured Modules",
+          meaning: "Повтор от воркера",
+          domain: "Архитектура",
+        },
+        {
+          existingId: null,
+          term: "Принудительная перезапись",
+          en: "force push",
+          meaning: "Команда, которая силой затирает прошлую историю на GitHub.",
+          action: "Пиши «без force push», чтобы не потерять коммиты",
+          domain: "Git",
+        },
+        {
+          existingId: "g_pr_old",
+          term: "PR",
+        },
+      ]),
+    });
+
+    // Give async finalize a tick
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Verify card updated live: NEW terms on top (Structured Modules + force push), REPEAT below (PR)!
+    const afterCard = (await host.getRpc().getCard({ cardId })) as {
+      card: {
+        glossaryStatus?: string;
+        glossary?: Array<{ term: string; en?: string }>;
+        repeatGlossary?: Array<{ term: string; domain?: string }>;
+      };
+    };
+    assert.equal(afterCard.card.glossaryStatus, "done");
+    assert.equal(afterCard.card.glossary?.length, 2);
+    assert.deepEqual(
+      afterCard.card.glossary?.map((g) => g.term),
+      ["Structured Modules", "Принудительная перезапись"],
+    );
+    assert.equal(afterCard.card.repeatGlossary?.length, 1);
+    assert.equal(afterCard.card.repeatGlossary?.[0].term, "Запрос на слияние (PR)");
+    assert.equal(afterCard.card.repeatGlossary?.[0].domain, "Git");
+
+    // Global dictionary has ZERO duplicates (exactly 3 items total)
+    const allGlossary = (await host.getRpc().listGlossary({})) as {
+      items: Array<{ term: string; domain: string }>;
+    };
+    assert.equal(allGlossary.items.length, 3);
+
+    // Ephemeral worker thread was deleted & card tag was invalidated
+    assert.deepEqual(host.deletedThreadIds, ["thr_spawned_1"]);
+    assert.ok(host.invalidatedTags.some((t) => t.includes(`card:${cardId}`)));
+  } finally {
+    host.cleanup();
+  }
 });

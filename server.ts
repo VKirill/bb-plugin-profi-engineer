@@ -26,6 +26,15 @@ import {
   synthesizeGeminiTts,
   type MainThreadContextStatus,
 } from "./src/gemini.ts";
+import {
+  buildCardTextForExtraction,
+  buildGlossaryWorkerInstructions,
+  buildGlossaryWorkerPrompt,
+  classifyAndPartitionGlossary,
+  extractTermKeys,
+  parseGlossaryWorkerOutput,
+  type ExtractedGlossaryCandidate,
+} from "./src/glossary-extractor.ts";
 import { buildCompanionInstructions } from "./src/prompts.ts";
 import {
   normalizePrefs,
@@ -52,10 +61,19 @@ const ENV_CATALOG_TTL_MS = 60_000;
 const LIVE_SESSION_TTL_MS = 90_000;
 const MAX_EVENT_PAGES = 5;
 const EVENT_PAGE_SIZE = 100;
+const GLOSSARY_WORKER_TITLE_PREFIX = "📚 Словарь · ";
+const GLOSSARY_WORKER_TIMEOUT_MS = 45_000;
 
 interface PendingLiveRelay {
   ephemeralToken: string;
   expiresAt: number;
+}
+
+interface PendingGlossaryJob {
+  cardId: string;
+  domain?: string;
+  role?: string;
+  timeoutId: ReturnType<typeof setTimeout>;
 }
 
 interface StoredHistoryEntry {
@@ -90,8 +108,9 @@ function extractFirstTextFromInput(input?: unknown[]): string {
 }
 
 function isProfiThreadRow(row: Record<string, unknown>): boolean {
-  if (row.originPluginId === "profi-engineer") return true;
   const title = typeof row.title === "string" ? row.title : "";
+  if (title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX)) return false;
+  if (row.originPluginId === "profi-engineer") return true;
   return title.startsWith("Профи Инженер") || title.startsWith("🔥 Профи");
 }
 
@@ -174,6 +193,14 @@ export default async function plugin(bb: BbPluginApi) {
   const cardCache = new Map<string, ProfiCardPayload>();
   const personaCache = new Map<string, PersonaLens | null>();
   const pendingLiveRelays = new Map<string, PendingLiveRelay>();
+  const pendingGlossaryJobs = new Map<string, PendingGlossaryJob>();
+
+  bb.onDispose(() => {
+    for (const job of pendingGlossaryJobs.values()) {
+      clearTimeout(job.timeoutId);
+    }
+    pendingGlossaryJobs.clear();
+  });
 
   const readGlossary = async (): Promise<StoredGlossaryItem[]> => {
     if (cachedGlossary) return cachedGlossary;
@@ -184,66 +211,249 @@ export default async function plugin(bb: BbPluginApi) {
     return cachedGlossary;
   };
 
+  /**
+   * Deduplicates across ALL domains (never creates cross-domain duplicates):
+   * - Genuinely new terms are inserted into the global personal dictionary and returned in `newEntries`.
+   * - Already-known terms are NOT duplicated in storage and are returned in `repeatEntries`
+   *   so the card can display them cleanly BELOW new terms for spaced reinforcement.
+   */
   const upsertGlossaryEntries = async (
-    entries: readonly CardGlossaryEntry[],
+    entries: readonly (ExtractedGlossaryCandidate | CardGlossaryEntry)[],
     meta: { domain?: string; role?: string },
-  ): Promise<number> => {
-    if (entries.length === 0) return 0;
+  ): Promise<{ newEntries: CardGlossaryEntry[]; repeatEntries: CardGlossaryEntry[] }> => {
+    if (entries.length === 0) return { newEntries: [], repeatEntries: [] };
     const existing = [...(await readGlossary())];
+    const partitioned = classifyAndPartitionGlossary(entries, existing);
     const now = Date.now();
-    const domain = meta.domain?.trim() || meta.role?.trim() || "Общее";
-    const role = meta.role?.trim() || domain;
-    let addedCount = 0;
+    const defaultDomain = meta.domain?.trim() || meta.role?.trim() || "Общее";
+    const defaultRole = meta.role?.trim() || defaultDomain;
 
-    for (const rawEntry of entries) {
-      const term = rawEntry.term.trim();
-      const meaning = rawEntry.meaning.trim();
-      if (!term || !meaning) continue;
-      const normTerm = term.toLowerCase();
-      const normEn = rawEntry.en?.trim().toLowerCase();
-
-      const idx = existing.findIndex(
-        (it) =>
-          it.term.toLowerCase() === normTerm ||
-          (Boolean(normEn) && it.en?.toLowerCase() === normEn),
-      );
-      if (idx >= 0) {
-        const prev = existing[idx];
-        existing[idx] = stripUndefined({
-          ...prev,
-          term,
-          en: rawEntry.en?.trim() || prev.en,
-          meaning,
-          action: rawEntry.action?.trim() || prev.action,
-          domain: domain !== "Общее" ? domain : prev.domain,
-          role: role !== "Общее" ? role : prev.role,
-          updatedAt: now,
-        });
-      } else {
-        addedCount += 1;
+    if (partitioned.newEntries.length > 0) {
+      for (const entry of partitioned.newEntries) {
+        const entryDomain = entry.domain?.trim() || defaultDomain;
         existing.unshift(
           stripUndefined({
             id: `g_${randomUUID().replace(/-/g, "").slice(0, 10)}`,
-            term,
-            en: rawEntry.en?.trim() || undefined,
-            meaning,
-            action: rawEntry.action?.trim() || undefined,
-            domain,
-            role,
+            term: entry.term,
+            en: entry.en,
+            meaning: entry.meaning,
+            action: entry.action,
+            domain: entryDomain,
+            role: defaultRole,
             usedCount: 0,
             createdAt: now,
             updatedAt: now,
           }),
         );
       }
+
+      const trimmed = existing.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_GLOSSARY_ITEMS);
+      cachedGlossary = trimmed;
+      await bb.storage.kv.set(GLOSSARY_KEY, trimmed);
+      bb.rpc.experimental_invalidate(["glossary"]);
+      bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: trimmed.length });
     }
 
-    const trimmed = existing.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_GLOSSARY_ITEMS);
-    cachedGlossary = trimmed;
-    await bb.storage.kv.set(GLOSSARY_KEY, trimmed);
-    bb.rpc.experimental_invalidate(["glossary"]);
-    bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: trimmed.length });
-    return addedCount;
+    const newCardEntries: CardGlossaryEntry[] = partitioned.newEntries.map((e) =>
+      stripUndefined({
+        term: e.term,
+        en: e.en,
+        meaning: e.meaning,
+        action: e.action,
+        domain: e.domain,
+      }),
+    );
+    const repeatCardEntries: CardGlossaryEntry[] = partitioned.repeatEntries.map((e) =>
+      stripUndefined({
+        term: e.term,
+        en: e.en,
+        meaning: e.meaning,
+        action: e.action,
+        domain: e.domain,
+      }),
+    );
+
+    return { newEntries: newCardEntries, repeatEntries: repeatCardEntries };
+  };
+
+  const loadStoredCard = async (cardId: string): Promise<ProfiCardPayload | null> => {
+    const cached = cardCache.get(cardId);
+    if (cached) return cached;
+    const raw = await bb.storage.kv.get<ProfiCardPayload>(`${CARD_PREFIX}${cardId}`);
+    if (raw) setBoundedCache(cardCache, cardId, raw);
+    return raw ?? null;
+  };
+
+  const finalizeGlossaryWorker = async (
+    workerThreadId: string,
+    rawReplyText: string | null,
+    failed: boolean,
+  ): Promise<void> => {
+    const job = pendingGlossaryJobs.get(workerThreadId);
+    if (!job) return;
+    pendingGlossaryJobs.delete(workerThreadId);
+    clearTimeout(job.timeoutId);
+
+    try {
+      const card = await loadStoredCard(job.cardId);
+      if (card) {
+        if (failed) {
+          const updated: ProfiCardPayload = stripUndefined({
+            ...card,
+            glossaryStatus: "error",
+          });
+          await bb.storage.kv.set(`${CARD_PREFIX}${job.cardId}`, updated);
+          setBoundedCache(cardCache, job.cardId, updated);
+          bb.rpc.experimental_invalidate([`card:${job.cardId}`]);
+        } else {
+          const parsed = parseGlossaryWorkerOutput(rawReplyText);
+          // Keep terms already added as NEW by this very card in `glossary` (never demote them to repeats!)
+          const alreadyNewKeys = new Set<string>();
+          for (const g of card.glossary ?? []) {
+            for (const k of extractTermKeys(g.term, g.en)) alreadyNewKeys.add(k);
+          }
+
+          const filteredCandidates = parsed.filter((cand) => {
+            const keys = extractTermKeys(cand.term, cand.en);
+            return !keys.some((k) => alreadyNewKeys.has(k));
+          });
+
+          const { newEntries, repeatEntries } = await upsertGlossaryEntries(filteredCandidates, {
+            domain: job.domain,
+            role: job.role,
+          });
+
+          const mergedNew = [...(card.glossary ?? []), ...newEntries];
+
+          // Deduplicate repeat entries against existing card.repeatGlossary and mergedNew
+          const mergedNewKeys = new Set<string>();
+          for (const g of mergedNew) {
+            for (const k of extractTermKeys(g.term, g.en)) mergedNewKeys.add(k);
+          }
+          const seenRepeatKeys = new Set<string>();
+          const mergedRepeat: CardGlossaryEntry[] = [];
+          for (const r of [...(card.repeatGlossary ?? []), ...repeatEntries]) {
+            const keys = extractTermKeys(r.term, r.en);
+            if (keys.some((k) => mergedNewKeys.has(k) || seenRepeatKeys.has(k))) continue;
+            for (const k of keys) seenRepeatKeys.add(k);
+            mergedRepeat.push(r);
+          }
+
+          const updated: ProfiCardPayload = stripUndefined({
+            ...card,
+            glossary: mergedNew.length > 0 ? mergedNew : undefined,
+            repeatGlossary: mergedRepeat.length > 0 ? mergedRepeat : undefined,
+            glossaryStatus: "done",
+          });
+          await bb.storage.kv.set(`${CARD_PREFIX}${job.cardId}`, updated);
+          setBoundedCache(cardCache, job.cardId, updated);
+          bb.rpc.experimental_invalidate([`card:${job.cardId}`, "glossary"]);
+        }
+      }
+    } catch (err) {
+      bb.log.warn(
+        `glossary worker finalize failed (card=${job.cardId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      // Ephemeral worker thread — delete immediately so zero clutter accumulates in BB
+      bb.sdk.threads
+        .delete({ threadId: workerThreadId, childThreadsConfirmed: true })
+        .catch(() => undefined);
+    }
+  };
+
+  if (bb.events && typeof bb.events.on === "function") {
+    bb.events.on("thread.idle", (payload) => {
+      if (!pendingGlossaryJobs.has(payload.thread.id)) return;
+      void finalizeGlossaryWorker(payload.thread.id, payload.lastAssistantText, false);
+    });
+    bb.events.on("thread.failed", (payload) => {
+      if (!pendingGlossaryJobs.has(payload.thread.id)) return;
+      void finalizeGlossaryWorker(payload.thread.id, null, true);
+    });
+  }
+
+  const spawnAsyncGlossaryWorker = (
+    card: ProfiCardPayload,
+    companionThreadId: string,
+    prefs: ProfiPrefs,
+  ): void => {
+    void (async () => {
+      try {
+        const cardText = buildCardTextForExtraction(card);
+        if (!cardText.trim()) {
+          const updated = stripUndefined({ ...card, glossaryStatus: "done" as const });
+          await bb.storage.kv.set(`${CARD_PREFIX}${card.id}`, updated);
+          setBoundedCache(cardCache, card.id, updated);
+          bb.rpc.experimental_invalidate([`card:${card.id}`]);
+          return;
+        }
+
+        const [existingGlossary, companionThread] = await Promise.all([
+          readGlossary(),
+          bb.sdk.threads.get({ threadId: companionThreadId }).catch(() => null),
+        ]);
+
+        const compObj = (companionThread && typeof companionThread === "object"
+          ? companionThread
+          : {}) as Record<string, unknown>;
+        const projectId =
+          typeof compObj.projectId === "string" && compObj.projectId.trim()
+            ? compObj.projectId
+            : await resolveFallbackProjectId(null);
+        const envId =
+          typeof compObj.environmentId === "string" && compObj.environmentId.trim()
+            ? compObj.environmentId
+            : null;
+        const environment = envId
+          ? ({ type: "reuse", environmentId: envId } as const)
+          : ({ type: "project-default" } as const);
+
+        const workerPrompt = buildGlossaryWorkerPrompt({
+          cardText,
+          existingGlossary,
+          role: card.role,
+          domain: card.domain,
+        });
+
+        const spawned = await bb.sdk.threads.spawn({
+          projectId,
+          environment,
+          providerId: prefs.glossaryProviderId,
+          model: prefs.glossaryModel,
+          reasoningLevel: (prefs.glossaryReasoningLevel || "low") as never,
+          title: `${GLOSSARY_WORKER_TITLE_PREFIX}${card.id}`,
+          visibility: "hidden",
+          pluginMetadata: {
+            role: "profi-glossary-worker",
+            cardId: card.id,
+          },
+          prompt: workerPrompt,
+        });
+
+        // Register synchronously before any further `await` per BB SDK event ordering contract
+        const timeoutId = setTimeout(() => {
+          void finalizeGlossaryWorker(spawned.id, null, true);
+        }, GLOSSARY_WORKER_TIMEOUT_MS);
+        pendingGlossaryJobs.set(spawned.id, {
+          cardId: card.id,
+          domain: card.domain,
+          role: card.role,
+          timeoutId,
+        });
+      } catch (err) {
+        bb.log.warn(
+          `glossary worker spawn failed (card=${card.id}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        const current = await loadStoredCard(card.id);
+        if (current && current.glossaryStatus === "loading") {
+          const updated = stripUndefined({ ...current, glossaryStatus: "error" as const });
+          await bb.storage.kv.set(`${CARD_PREFIX}${card.id}`, updated);
+          setBoundedCache(cardCache, card.id, updated);
+          bb.rpc.experimental_invalidate([`card:${card.id}`]);
+        }
+      }
+    })();
   };
 
   const readPersona = async (
@@ -981,7 +1191,7 @@ export default async function plugin(bb: BbPluginApi) {
         await persistPersona(threadScopeKey, ctx.threadId, nextLens);
       }
 
-      // Collect learning glossary entries (explicit glossaryJson or auto-extracted from term-picker terms)
+      // Collect learning glossary entries & partition deterministically into NEW (top) vs REPEAT (bottom)
       const glossaryForCard: CardGlossaryEntry[] | undefined =
         glossaryRes.value && glossaryRes.value.length > 0 ? glossaryRes.value : undefined;
 
@@ -991,12 +1201,16 @@ export default async function plugin(bb: BbPluginApi) {
           ? enrichedTerms.map((t) => ({ term: t.name, en: t.en, meaning: t.desc }))
           : [];
 
-      if (entriesToSave.length > 0) {
-        await upsertGlossaryEntries(entriesToSave, {
-          domain: effectiveDomain,
-          role: effectiveRole,
-        });
-      }
+      const { newEntries, repeatEntries } =
+        entriesToSave.length > 0
+          ? await upsertGlossaryEntries(entriesToSave, {
+              domain: effectiveDomain,
+              role: effectiveRole,
+            })
+          : { newEntries: [], repeatEntries: [] };
+
+      const prefs = await readPrefs();
+      const asyncWorkerEnabled = Boolean(prefs.glossaryProviderId && prefs.glossaryModel);
 
       const card: ProfiCardPayload = stripUndefined({
         id,
@@ -1006,7 +1220,10 @@ export default async function plugin(bb: BbPluginApi) {
         mainThreadId: cardMainThreadId,
         role: effectiveRole,
         domain: effectiveDomain,
-        glossary: glossaryForCard,
+        glossary: newEntries.length > 0 ? newEntries : undefined,
+        repeatGlossary: repeatEntries.length > 0 ? repeatEntries : undefined,
+        glossaryStatus: asyncWorkerEnabled ? "loading" : "done",
+        glossaryModelLabel: asyncWorkerEnabled ? prefs.glossaryModel : undefined,
         variants: enrichedVariants,
         terms: enrichedTerms,
         prompt: vCard.prompt,
@@ -1024,6 +1241,12 @@ export default async function plugin(bb: BbPluginApi) {
 
       await bb.storage.kv.set(`${CARD_PREFIX}${id}`, card);
       setBoundedCache(cardCache, id, card);
+
+      // Fire-and-forget fast async glossary model (never delays card display!)
+      if (asyncWorkerEnabled) {
+        spawnAsyncGlossaryWorker(card, ctx.threadId, prefs);
+      }
+
       const directive = `::profi-card{id="${id}"}`;
       return {
         content: [
@@ -1103,8 +1326,15 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // Scope skill + tools + strict no-execution role instructions STRICTLY to our companion threads.
+  // Scope skill + tools + strict no-execution role instructions STRICTLY to our companion & worker threads.
   bb.agents.configure((ctx) => {
+    if (ctx.pluginMetadata?.role === "profi-glossary-worker") {
+      return {
+        tools: [],
+        skills: [],
+        instructions: buildGlossaryWorkerInstructions(),
+      };
+    }
     const isCompanion =
       ctx.pluginMetadata?.role === "profi-companion" || ctx.origin?.pluginId === bb.pluginId;
     if (!isCompanion) {
@@ -1144,6 +1374,9 @@ export default async function plugin(bb: BbPluginApi) {
         providerId: patch.providerId ?? prev.providerId,
         model: patch.model ?? prev.model,
         reasoningLevel: patch.reasoningLevel ?? prev.reasoningLevel,
+        glossaryProviderId: patch.glossaryProviderId ?? prev.glossaryProviderId,
+        glossaryModel: patch.glossaryModel ?? prev.glossaryModel,
+        glossaryReasoningLevel: patch.glossaryReasoningLevel ?? prev.glossaryReasoningLevel,
         geminiKeyCatalog:
           patch.manualGeminiKey && patch.manualGeminiKey.trim()
             ? ""

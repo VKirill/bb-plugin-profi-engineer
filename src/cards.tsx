@@ -476,25 +476,62 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         );
       })()}
 
-      {/* INLINE LEARNING GLOSSARY STRIP (Variant C: auto-saved to personal dictionary) */}
-      {card.glossary && card.glossary.length > 0 ? (
+      {/* INLINE LEARNING GLOSSARY STRIP (Variant C: NEW terms first, REPEAT reminders below, live async enrichment) */}
+      {(card.glossary && card.glossary.length > 0) ||
+      (card.repeatGlossary && card.repeatGlossary.length > 0) ||
+      card.glossaryStatus === "loading" ? (
         <div className="pe-inline-glossary">
           <div className="pe-ig-head">
             <span>📖 Словарь этого ответа</span>
-            <span className="pe-ig-saved">✓ сохранено в базу (+{card.glossary.length})</span>
+            {card.glossaryStatus === "loading" ? (
+              <span className="pe-ig-loading">
+                ✨ Добирает {card.glossaryModelLabel || "быстрая модель"}…
+              </span>
+            ) : card.glossary && card.glossary.length > 0 ? (
+              <span className="pe-ig-saved">✨ +{card.glossary.length} новых в базу</span>
+            ) : (
+              <span className="pe-ig-repeat-pill">
+                🔁 Повторение · {card.repeatGlossary?.length ?? 0}
+              </span>
+            )}
           </div>
-          <div className="pe-ig-list">
-            {card.glossary.map((g, idx) => (
-              <div key={`${g.term}-${idx}`} className="pe-ig-row">
-                <div className="pe-ig-term">
-                  <strong>{g.term}</strong>
-                  {g.en && <span className="pe-term-en">{g.en}</span>}
+
+          {card.glossary && card.glossary.length > 0 && (
+            <div className="pe-ig-list">
+              {card.glossary.map((g, idx) => (
+                <div key={`new-${g.term}-${idx}`} className="pe-ig-row">
+                  <div className="pe-ig-term">
+                    <strong>{g.term}</strong>
+                    {g.en && <span className="pe-term-en">{g.en}</span>}
+                    {g.domain && <span className="pe-domain-chip">{g.domain}</span>}
+                  </div>
+                  <div className="pe-ig-meaning">{g.meaning}</div>
+                  {g.action && <div className="pe-ig-action">→ {g.action}</div>}
                 </div>
-                <div className="pe-ig-meaning">{g.meaning}</div>
-                {g.action && <div className="pe-ig-action">→ {g.action}</div>}
+              ))}
+            </div>
+          )}
+
+          {card.repeatGlossary && card.repeatGlossary.length > 0 && (
+            <div className="pe-ig-repeat-group">
+              <div className="pe-ig-repeat-head">
+                🔁 Уже в словаре — для повторения ({card.repeatGlossary.length})
               </div>
-            ))}
-          </div>
+              <div className="pe-ig-list">
+                {card.repeatGlossary.map((g, idx) => (
+                  <div key={`rep-${g.term}-${idx}`} className="pe-ig-row pe-ig-row-repeat">
+                    <div className="pe-ig-term">
+                      <strong>{g.term}</strong>
+                      {g.en && <span className="pe-term-en">{g.en}</span>}
+                      {g.domain && <span className="pe-domain-chip">{g.domain}</span>}
+                    </div>
+                    <div className="pe-ig-meaning">{g.meaning}</div>
+                    {g.action && <div className="pe-ig-action">→ {g.action}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       ) : card.kind === "term-picker" && card.terms && card.terms.length > 0 ? (
         <div className="pe-ig-saved-note">

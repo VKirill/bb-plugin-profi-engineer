@@ -15,6 +15,12 @@ export interface ProfiPrefs {
   model: string;
   /** Reasoning level for the right-side companion ThreadChat (empty = synced with BB default). */
   reasoningLevel: string;
+  /** Optional fast background model provider for async glossary extraction (empty = off, main model writes glossary). */
+  glossaryProviderId: string;
+  /** Optional fast background model ID for async glossary extraction (e.g. Gemini 4 Hydrogen). */
+  glossaryModel: string;
+  /** Reasoning level for the async glossary extractor (defaults to "low" when enabled). */
+  glossaryReasoningLevel: string;
   /** Env Catalog secret name for Gemini API key (used for Live Voice + TTS). */
   geminiKeyCatalog: string;
   /** Whether a manual fallback key is stored in plugin secrets (never sent raw to UI). */
@@ -35,6 +41,9 @@ export const DEFAULT_PREFS: ProfiPrefs = {
   providerId: "",
   model: "",
   reasoningLevel: "",
+  glossaryProviderId: "",
+  glossaryModel: "",
+  glossaryReasoningLevel: "low",
   geminiKeyCatalog: "GEMINI_API_KEY_AISTUDIO",
   hasManualGeminiKey: false,
   liveModel: "gemini-3.8-live",
@@ -68,6 +77,14 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
   const providerId = typeof src.providerId === "string" ? src.providerId.trim() : DEFAULT_PREFS.providerId;
   const model = typeof src.model === "string" ? src.model.trim() : DEFAULT_PREFS.model;
   const reasoningLevel = typeof src.reasoningLevel === "string" ? src.reasoningLevel.trim() : DEFAULT_PREFS.reasoningLevel;
+  const glossaryProviderId =
+    typeof src.glossaryProviderId === "string" ? src.glossaryProviderId.trim() : DEFAULT_PREFS.glossaryProviderId;
+  const glossaryModel =
+    typeof src.glossaryModel === "string" ? src.glossaryModel.trim() : DEFAULT_PREFS.glossaryModel;
+  const glossaryReasoningLevel =
+    typeof src.glossaryReasoningLevel === "string" && src.glossaryReasoningLevel.trim()
+      ? src.glossaryReasoningLevel.trim()
+      : DEFAULT_PREFS.glossaryReasoningLevel;
   const geminiKeyCatalog =
     typeof src.geminiKeyCatalog === "string" ? src.geminiKeyCatalog.trim() : DEFAULT_PREFS.geminiKeyCatalog;
   const liveModel =
@@ -91,6 +108,9 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
     providerId,
     model,
     reasoningLevel,
+    glossaryProviderId,
+    glossaryModel,
+    glossaryReasoningLevel,
     geminiKeyCatalog,
     hasManualGeminiKey: hasManualKey,
     liveModel,
@@ -120,6 +140,8 @@ export interface CardGlossaryEntry {
   meaning: string;
   /** Concrete effect or when to say it to an agent ("что делает / зачем говорить"). */
   action?: string;
+  /** Optional domain shelf badge (shown on repeat reminders when the term lives in another domain). */
+  domain?: string;
 }
 
 export interface StoredGlossaryItem extends CardGlossaryEntry {
@@ -169,8 +191,14 @@ export interface ProfiCardPayload {
   role?: string;
   /** Domain shelf name used to file glossary items (e.g. "UI и дизайн", "Ремонт и отделка"). */
   domain?: string;
-  /** Compact learning terms from this reply (rendered in inline C-strip & auto-saved to personal glossary). */
+  /** Newly added learning terms from this reply (rendered FIRST in inline C-strip & saved to personal glossary). */
   glossary?: CardGlossaryEntry[];
+  /** Already-known terms referenced in this reply (NOT duplicated in global glossary; rendered BELOW new terms for reinforcement). */
+  repeatGlossary?: CardGlossaryEntry[];
+  /** Async background glossary extractor status when a separate fast model is configured. */
+  glossaryStatus?: "loading" | "done" | "error";
+  /** Display label of the async glossary extractor model (e.g. "gemini-4-hydrogen"). */
+  glossaryModelLabel?: string;
   /** Style gallery variants (2-4 clickable visual options with mini-mockups or photos) */
   variants?: StyleVariant[];
   /** Term picker items */

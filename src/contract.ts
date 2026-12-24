@@ -19,6 +19,7 @@ const cardGlossaryEntrySchema = z.object({
   en: z.string().optional(),
   meaning: z.string(),
   action: z.string().optional(),
+  domain: z.string().optional(),
 });
 
 const storedGlossaryItemSchema = cardGlossaryEntrySchema.extend({
@@ -34,6 +35,9 @@ const prefsSchema = z.object({
   providerId: z.string(),
   model: z.string(),
   reasoningLevel: z.string(),
+  glossaryProviderId: z.string(),
+  glossaryModel: z.string(),
+  glossaryReasoningLevel: z.string(),
   geminiKeyCatalog: z.string(),
   hasManualGeminiKey: z.boolean(),
   liveModel: z.enum([
@@ -82,6 +86,9 @@ const cardSchema = z.object({
   role: z.string().optional(),
   domain: z.string().optional(),
   glossary: z.array(cardGlossaryEntrySchema).optional(),
+  repeatGlossary: z.array(cardGlossaryEntrySchema).optional(),
+  glossaryStatus: z.enum(["loading", "done", "error"]).optional(),
+  glossaryModelLabel: z.string().optional(),
   variants: z.array(styleVariantSchema).optional(),
   terms: z.array(termItemSchema).optional(),
   prompt: z.string().optional(),
@@ -137,6 +144,9 @@ export const rpcContract = defineRpcContract({
       providerId: z.string().optional(),
       model: z.string().optional(),
       reasoningLevel: z.string().optional(),
+      glossaryProviderId: z.string().optional(),
+      glossaryModel: z.string().optional(),
+      glossaryReasoningLevel: z.string().optional(),
       geminiKeyCatalog: z.string().optional(),
       manualGeminiKey: z.string().optional(),
       clearManualGeminiKey: z.boolean().optional(),

@@ -75,6 +75,23 @@ export function ProfiSettingsSection() {
   );
 
   const isPinnedCustom = Boolean(prefs.providerId);
+  const isGlossaryAsyncEnabled = Boolean(prefs.glossaryProviderId && prefs.glossaryModel);
+  const glossaryPickerValue: ExperimentalProviderModelPickerValue | null = useMemo(() => {
+    const providerId =
+      prefs.glossaryProviderId || bbDefaultSelection?.providerId || providersState.providers[0]?.id || "";
+    if (!providerId) return null;
+    const model =
+      prefs.glossaryModel || (prefs.glossaryProviderId ? "" : bbDefaultSelection?.model || "");
+    const reasoningLevel = (prefs.glossaryReasoningLevel ||
+      "low") as ExperimentalProviderModelPickerValue["reasoningLevel"];
+    return { providerId, model, reasoningLevel };
+  }, [
+    bbDefaultSelection,
+    prefs.glossaryModel,
+    prefs.glossaryProviderId,
+    prefs.glossaryReasoningLevel,
+    providersState.providers,
+  ]);
   const useManualKeyInput = setup ? !setup.envCatalogAvailable || !prefs.geminiKeyCatalog : false;
 
   return (
@@ -118,7 +135,51 @@ export function ProfiSettingsSection() {
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">2. Живой звонок и озвучка (Google Gemini Live + 3.8 TTS)</div>
+        <div className="pe-settings-h">2. Быстрый составитель словаря (асинхронно)</div>
+        <p className="pe-settings-hint">
+          Отдельная быстрая модель (например, Gemini 4 Hydrogen на низком уровне) в фоне добирает все специфичные термины после ответа основного помощника, не создаёт дублей между областями и выносит повторения ниже новых слов.
+        </p>
+
+        <div className="pe-picker-row">
+          {glossaryPickerValue ? (
+            <ProviderModelPicker
+              value={glossaryPickerValue}
+              disabled={saving}
+              onChange={(next) =>
+                void savePatch({
+                  glossaryProviderId: next.providerId,
+                  glossaryModel: next.model,
+                  glossaryReasoningLevel: next.reasoningLevel || "low",
+                })
+              }
+            />
+          ) : (
+            <span className="pe-settings-hint">Загрузка каталога моделей BB…</span>
+          )}
+
+          {isGlossaryAsyncEnabled ? (
+            <button
+              type="button"
+              className="pe-link-btn"
+              disabled={saving}
+              onClick={() =>
+                void savePatch({
+                  glossaryProviderId: "",
+                  glossaryModel: "",
+                  glossaryReasoningLevel: "low",
+                })
+              }
+            >
+              Отключить (писать основной моделью)
+            </button>
+          ) : (
+            <span className="pe-sync-pill">Выключено · выберите модель выше, чтобы включить</span>
+          )}
+        </div>
+      </div>
+
+      <div className="pe-settings-block">
+        <div className="pe-settings-h">3. Живой звонок и озвучка (Google Gemini Live + 3.8 TTS)</div>
         <p className="pe-settings-hint">
           Для звонка сервер выдаёт одноразовый токен — сам API-ключ никогда не передаётся в браузер.
         </p>
@@ -219,7 +280,7 @@ export function ProfiSettingsSection() {
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">3. Поведение и контекст</div>
+        <div className="pe-settings-h">4. Поведение и контекст</div>
 
         <label className="pe-check-row">
           <input
