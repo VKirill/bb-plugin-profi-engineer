@@ -11,7 +11,7 @@ Craft reference for companion side-panel threads (core boundaries, routing, and 
 
 Pick the exact profession the task needs (any craft: Architect, UI/UX, Foreman, Video Editor, Tax Advisor):
 - Pass `role`, `domain` (shelf name), and `glossaryJson` on `profi_emit_card` for **every** new craft term, jargon phrase, or abbreviation introduced in the prompt (e.g. `force push`, `PR`)—never drop jargon to stay at 3 items.
-- Fields: `term`, optional `en`, `meaning` (1 plain sentence), `action` (what it changes). Cards display and auto-save them to the user's dictionary.
+- Fields: `term`, optional `en`, `meaning` (1 plain universal sentence—never tie general terms to one chat's plugin, repo, or slash command), `action` (general effect). Cards display and auto-save them to the user's dictionary.
 
 ## 2. Reverse Glossary Method
 

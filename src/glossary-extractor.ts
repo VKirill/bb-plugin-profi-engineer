@@ -190,7 +190,8 @@ export function buildGlossaryWorkerInstructions(): string {
     "Skip trivial everyday words and plain filenames/repo names.",
     "Cross-check EVERY extracted term against <existing_glossary> across ALL domains (including abbreviations and Russian/English equivalents like PR <-> Pull Request).",
     '- If it ALREADY exists in <existing_glossary> (even in another domain), emit ONLY: {"existingId":"<id>","term":"<term>"}',
-    '- If it is genuinely NEW (not in <existing_glossary> in any domain), emit: {"existingId":null,"term":"<term in user language>","en":"<optional English/craft counterpart>","meaning":"<1 short plain sentence: what it is>","action":"<1 short phrase: what it changes or when to say it>","domain":"<broad domain shelf>"}',
+    '- If it is genuinely NEW (not in <existing_glossary> in any domain), emit: {"existingId":null,"term":"<term in user language>","en":"<optional English/craft counterpart>","meaning":"<1 short plain sentence: universal meaning>","action":"<1 short phrase: general effect or when to use it>","domain":"<broad domain shelf>"}',
+    "CRITICAL: Keep every meaning and action UNIVERSAL to the craft/discipline—NEVER tie a general term to a specific plugin, repo, slash command, or one-off tool from this chat (e.g. define 'Initialization' as preparing any project/system for first use, NOT 'AI Factory runs /aif').",
     "Match the user's language in <card_text> (usually Russian). Return [] if no specific craft terms appear.",
   ].join("\n");
 }

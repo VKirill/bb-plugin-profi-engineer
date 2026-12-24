@@ -1772,6 +1772,27 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true };
     },
 
+    updateGlossaryTerm: async ({ id, term, en, meaning, action, domain }) => {
+      const existing = [...(await readGlossary())];
+      const idx = existing.findIndex((item) => item.id === id);
+      if (idx < 0) return { ok: false };
+      const prev = existing[idx];
+      existing[idx] = stripUndefined({
+        ...prev,
+        ...(term !== undefined ? { term: term.trim() } : {}),
+        ...(en !== undefined ? { en: en.trim() || undefined } : {}),
+        ...(meaning !== undefined ? { meaning: meaning.trim() } : {}),
+        ...(action !== undefined ? { action: action.trim() || undefined } : {}),
+        ...(domain !== undefined ? { domain: domain.trim() } : {}),
+        updatedAt: Date.now(),
+      });
+      cachedGlossary = existing;
+      await bb.storage.kv.set(GLOSSARY_KEY, existing);
+      bb.rpc.experimental_invalidate(["glossary"]);
+      bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: existing.length });
+      return { ok: true };
+    },
+
     recordGlossaryUse: async ({ terms }) => {
       if (terms.length === 0) return { ok: true };
       const normSet = new Set(terms.map((t) => t.trim().toLowerCase()).filter(Boolean));

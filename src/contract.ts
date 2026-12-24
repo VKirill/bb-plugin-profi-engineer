@@ -314,6 +314,17 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ ok: z.boolean() }),
   },
+  updateGlossaryTerm: {
+    input: z.object({
+      id: z.string().min(1),
+      term: z.string().min(1).optional(),
+      en: z.string().optional(),
+      meaning: z.string().min(1).optional(),
+      action: z.string().optional(),
+      domain: z.string().min(1).optional(),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
   recordGlossaryUse: {
     input: z.object({
       terms: z.array(z.string().min(1)),

@@ -15,6 +15,7 @@ import {
 } from "./event-parser.ts";
 import { buildLiveSystemInstruction, normalizeLiveModelPath } from "./gemini.ts";
 import {
+  buildGlossaryWorkerInstructions,
   classifyAndPartitionGlossary,
   extractTermKeys,
   parseGlossaryWorkerOutput,
@@ -938,6 +939,10 @@ test("classifyAndPartitionGlossary deduplicates across domains & abbreviations a
 
   // PR alias matches "Запрос на слияние (PR)" even in another domain!
   assert.ok(extractTermKeys("Запрос на слияние (PR)", "Pull Request").includes("pr"));
+  assert.ok(
+    buildGlossaryWorkerInstructions().includes("UNIVERSAL"),
+    "worker instructions must enforce universal non-chat-bound definitions",
+  );
 
   const parsed = parseGlossaryWorkerOutput(
     "```json\n" +
