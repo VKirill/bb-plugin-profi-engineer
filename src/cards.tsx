@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Markdown,
   experimental_useRpcQuery,
@@ -11,6 +12,20 @@ import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
 import { PROFI_DRAFT_KEY_PREFIX, selectMainComposer, wrapMockupHtml } from "./live-draft";
 import { BUILTIN_SVGS } from "./visuals";
+
+interface LightboxItem {
+  title: string;
+  desc?: string;
+  mockupHtml?: string;
+  svgHtml?: string;
+  imageUrl?: string;
+  variantIdx?: number;
+}
+
+interface LightboxState {
+  items: LightboxItem[];
+  index: number;
+}
 
 export { PROFI_DRAFT_KEY_PREFIX };
 
@@ -55,10 +70,29 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const [selectedTerms, setSelectedTerms] = useState<Record<number, boolean>>({});
   const [selectedVariantIdx, setSelectedVariantIdx] = useState<number>(0);
   const [promptExpanded, setPromptExpanded] = useState<boolean>(false);
-  const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [prevDraft, setPrevDraft] = useState<string | null>(null);
   const [ttsState, setTtsState] = useState<"idle" | "loading" | "playing" | "error">("idle");
+
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLightbox(null);
+      } else if (e.key === "ArrowRight" && lightbox.items.length > 1) {
+        setLightbox((prev) =>
+          prev ? { ...prev, index: (prev.index + 1) % prev.items.length } : null,
+        );
+      } else if (e.key === "ArrowLeft" && lightbox.items.length > 1) {
+        setLightbox((prev) =>
+          prev ? { ...prev, index: (prev.index - 1 + prev.items.length) % prev.items.length } : null,
+        );
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const initializedCardRef = useRef<string | null>(null);
 
@@ -222,15 +256,108 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         </div>
       </div>
 
-      {/* STYLE GALLERY — Variant B accordion: selected option expands full preview & description,
-          unselected options stay compact 1-line headers to eliminate scrolling bloat */}
+      {/* STYLE GALLERY — When options have visuals, render compact rows with 16:9 scaled
+          thumbnails on the right (click thumbnail -> full-screen lightbox with gallery navigation).
+          For text-only choices, keep the compact accordion list. */}
       {card.kind === "style-gallery" && card.variants && card.variants.length > 0 && (() => {
         const hasVisuals = card.variants.some((v) => Boolean(v.mockupHtml || v.svgKey || v.imageUrl));
+        const visualGalleryItems: LightboxItem[] = card.variants
+          .map((v, idx) => {
+            const svg = v.svgKey ? BUILTIN_SVGS[v.svgKey] : undefined;
+            if (!v.mockupHtml && !svg && !v.imageUrl) return null;
+            return {
+              title: v.title,
+              desc: v.desc,
+              mockupHtml: v.mockupHtml,
+              svgHtml: svg?.svg,
+              imageUrl: v.imageUrl,
+              variantIdx: idx,
+            } as LightboxItem;
+          })
+          .filter((item): item is LightboxItem => item !== null);
+
+        const openVariantLightbox = (variantIdx: number) => {
+          const foundIdx = visualGalleryItems.findIndex((it) => it.variantIdx === variantIdx);
+          if (foundIdx >= 0) {
+            setLightbox({ items: visualGalleryItems, index: foundIdx });
+          }
+        };
+
         return (
-          <div className={`pe-style-grid ${hasVisuals ? "" : "pe-text-choices"}`}>
+          <div className={`pe-style-grid ${hasVisuals ? "pe-visual-rows" : "pe-text-choices"}`}>
             {card.variants.map((v, idx) => {
               const active = idx === selectedVariantIdx;
               const svg = v.svgKey ? BUILTIN_SVGS[v.svgKey] : undefined;
+              const itemHasVisual = Boolean(v.mockupHtml || svg || v.imageUrl);
+
+              if (hasVisuals) {
+                return (
+                  <div
+                    key={`${v.title}-${idx}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={active}
+                    className={`pe-style-card pe-style-row-card ${active ? "active" : ""}`}
+                    onClick={() => setSelectedVariantIdx(idx)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedVariantIdx(idx);
+                      }
+                    }}
+                  >
+                    <div className="pe-style-row-info">
+                      <div className="pe-style-head">
+                        <span className="pe-radio">{active ? "●" : ""}</span>
+                        <span className="pe-style-title">{v.title}</span>
+                        {(v.tag || v.recommended) && (
+                          <span className="pe-rec-tag">{v.tag ?? "Рекомендую"}</span>
+                        )}
+                      </div>
+                      <div className={`pe-style-desc ${active ? "" : "pe-style-desc-clamp"}`}>
+                        {v.desc}
+                      </div>
+                    </div>
+
+                    {itemHasVisual && (
+                      <button
+                        type="button"
+                        className="pe-thumb-btn"
+                        title={`Открыть «${v.title}» в полном размере`}
+                        aria-label={`Увеличить превью: ${v.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openVariantLightbox(idx);
+                        }}
+                      >
+                        {v.mockupHtml ? (
+                          <iframe
+                            className="pe-thumb-iframe"
+                            sandbox=""
+                            tabIndex={-1}
+                            title={v.title}
+                            srcDoc={wrapMockupHtml(v.mockupHtml)}
+                          />
+                        ) : svg ? (
+                          <div
+                            className="pe-thumb-svg"
+                            dangerouslySetInnerHTML={{ __html: svg.svg }}
+                          />
+                        ) : v.imageUrl ? (
+                          <img
+                            className="pe-thumb-img"
+                            src={v.imageUrl}
+                            alt={v.title}
+                            loading="lazy"
+                          />
+                        ) : null}
+                        <span className="pe-thumb-zoom-badge" aria-hidden="true">🔍</span>
+                      </button>
+                    )}
+                  </div>
+                );
+              }
+
               return (
                 <div
                   key={`${v.title}-${idx}`}
@@ -246,26 +373,6 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                     }
                   }}
                 >
-                  {active && (
-                    v.mockupHtml ? (
-                      <div className="pe-style-preview">
-                        <iframe
-                          className="pe-style-frame"
-                          sandbox=""
-                          title={v.title}
-                          srcDoc={wrapMockupHtml(v.mockupHtml)}
-                        />
-                      </div>
-                    ) : svg ? (
-                      <div className="pe-style-preview">
-                        <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
-                      </div>
-                    ) : v.imageUrl ? (
-                      <div className="pe-style-preview">
-                        <img className="pe-style-img" src={v.imageUrl} alt={v.title} loading="lazy" />
-                      </div>
-                    ) : null
-                  )}
                   <div className="pe-style-body">
                     <div className="pe-style-head">
                       <span className="pe-radio">{active ? "●" : ""}</span>
@@ -310,6 +417,21 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                 <div className="pe-term-desc">{t.desc}</div>
                 {t.mockupHtml && (
                   <div className="pe-visual-wrap" onClick={(e) => e.stopPropagation()}>
+                    <div className="pe-visual-cap">
+                      <span>{t.name}</span>
+                      <button
+                        type="button"
+                        className="pe-link-btn"
+                        onClick={() =>
+                          setLightbox({
+                            items: [{ title: t.name, desc: t.desc, mockupHtml: t.mockupHtml }],
+                            index: 0,
+                          })
+                        }
+                      >
+                        🔍 Увеличить
+                      </button>
+                    </div>
                     <iframe
                       className="pe-term-mockup"
                       sandbox=""
@@ -320,7 +442,21 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                 )}
                 {!t.mockupHtml && svg && (
                   <div className="pe-visual-wrap" onClick={(e) => e.stopPropagation()}>
-                    <div className="pe-visual-cap">{svg.caption}</div>
+                    <div className="pe-visual-cap">
+                      <span>{svg.caption}</span>
+                      <button
+                        type="button"
+                        className="pe-link-btn"
+                        onClick={() =>
+                          setLightbox({
+                            items: [{ title: t.name, desc: t.desc, svgHtml: svg.svg }],
+                            index: 0,
+                          })
+                        }
+                      >
+                        🔍 Увеличить
+                      </button>
+                    </div>
                     <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
                   </div>
                 )}
@@ -331,9 +467,14 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                       <button
                         type="button"
                         className="pe-link-btn"
-                        onClick={() => setZoomImage({ url: img.url, title: t.name })}
+                        onClick={() =>
+                          setLightbox({
+                            items: [{ title: t.name, desc: t.desc, imageUrl: img.url }],
+                            index: 0,
+                          })
+                        }
                       >
-                        Увеличить
+                        🔍 Увеличить
                       </button>
                     </div>
                     <img className="pe-visual-img" src={img.url} alt={t.name} loading="lazy" />
@@ -368,7 +509,21 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         <div className="pe-visual-wrap">
           {cardSvg && (
             <>
-              <div className="pe-visual-cap">{cardSvg.caption}</div>
+              <div className="pe-visual-cap">
+                <span>{cardSvg.caption}</span>
+                <button
+                  type="button"
+                  className="pe-link-btn"
+                  onClick={() =>
+                    setLightbox({
+                      items: [{ title: card.title, desc: card.subtitle, svgHtml: cardSvg.svg }],
+                      index: 0,
+                    })
+                  }
+                >
+                  🔍 Увеличить
+                </button>
+              </div>
               <div dangerouslySetInnerHTML={{ __html: cardSvg.svg }} />
             </>
           )}
@@ -379,21 +534,43 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                 <button
                   type="button"
                   className="pe-link-btn"
-                  onClick={() => setZoomImage({ url: card.imageUrl!, title: card.title })}
+                  onClick={() =>
+                    setLightbox({
+                      items: [{ title: card.title, desc: card.subtitle, imageUrl: card.imageUrl }],
+                      index: 0,
+                    })
+                  }
                 >
-                  Увеличить
+                  🔍 Увеличить
                 </button>
               </div>
               <img className="pe-visual-img" src={card.imageUrl} alt={card.title} loading="lazy" />
             </>
           )}
           {card.mockupHtml && (
-            <iframe
-              className="pe-mockup-frame"
-              sandbox=""
-              title={card.title}
-              srcDoc={wrapMockupHtml(card.mockupHtml)}
-            />
+            <>
+              <div className="pe-visual-cap">
+                <span>{card.title}</span>
+                <button
+                  type="button"
+                  className="pe-link-btn"
+                  onClick={() =>
+                    setLightbox({
+                      items: [{ title: card.title, desc: card.subtitle, mockupHtml: card.mockupHtml }],
+                      index: 0,
+                    })
+                  }
+                >
+                  🔍 На весь экран
+                </button>
+              </div>
+              <iframe
+                className="pe-mockup-frame"
+                sandbox=""
+                title={card.title}
+                srcDoc={wrapMockupHtml(card.mockupHtml)}
+              />
+            </>
           )}
         </div>
       )}
@@ -550,19 +727,108 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         </div>
       )}
 
-      {zoomImage && (
-        <div className="pe-lightbox" onClick={() => setZoomImage(null)}>
-          <div className="pe-lightbox-inner" onClick={(e) => e.stopPropagation()}>
-            <div className="pe-visual-cap">
-              <strong>{zoomImage.title}</strong>
-              <button type="button" className="pe-link-btn" onClick={() => setZoomImage(null)}>
-                Закрыть ✕
-              </button>
-            </div>
-            <img className="pe-lightbox-img" src={zoomImage.url} alt={zoomImage.title} />
-          </div>
-        </div>
-      )}
+      {lightbox &&
+        typeof document !== "undefined" &&
+        createPortal(
+          (() => {
+            const cur = lightbox.items[lightbox.index] ?? lightbox.items[0];
+            if (!cur) return null;
+            const total = lightbox.items.length;
+            const isSelected = cur.variantIdx !== undefined && cur.variantIdx === selectedVariantIdx;
+            return (
+              <div className="pe-lightbox" onClick={() => setLightbox(null)}>
+                <div className="pe-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+                  <div className="pe-lightbox-head">
+                    <div className="pe-lightbox-title-wrap">
+                      <strong>{cur.title}</strong>
+                      {total > 1 && (
+                        <span className="pe-lightbox-counter">
+                          {lightbox.index + 1} / {total}
+                        </span>
+                      )}
+                    </div>
+                    <div className="pe-lightbox-head-actions">
+                      {total > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            className="pe-lightbox-nav-btn"
+                            title="Предыдущий вариант (←)"
+                            onClick={() =>
+                              setLightbox((prev) =>
+                                prev
+                                  ? { ...prev, index: (prev.index - 1 + total) % total }
+                                  : null,
+                              )
+                            }
+                          >
+                            ←
+                          </button>
+                          <button
+                            type="button"
+                            className="pe-lightbox-nav-btn"
+                            title="Следующий вариант (→)"
+                            onClick={() =>
+                              setLightbox((prev) =>
+                                prev ? { ...prev, index: (prev.index + 1) % total } : null,
+                              )
+                            }
+                          >
+                            →
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="pe-lightbox-close-btn"
+                        onClick={() => setLightbox(null)}
+                      >
+                        Закрыть ✕
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="pe-lightbox-stage">
+                    {cur.mockupHtml ? (
+                      <iframe
+                        className="pe-lightbox-iframe"
+                        sandbox=""
+                        title={cur.title}
+                        srcDoc={wrapMockupHtml(cur.mockupHtml)}
+                      />
+                    ) : cur.svgHtml ? (
+                      <div
+                        className="pe-lightbox-svg"
+                        dangerouslySetInnerHTML={{ __html: cur.svgHtml }}
+                      />
+                    ) : cur.imageUrl ? (
+                      <img className="pe-lightbox-img" src={cur.imageUrl} alt={cur.title} />
+                    ) : null}
+                  </div>
+
+                  {(cur.desc || cur.variantIdx !== undefined) && (
+                    <div className="pe-lightbox-foot">
+                      {cur.desc && <div className="pe-lightbox-desc">{cur.desc}</div>}
+                      {cur.variantIdx !== undefined && (
+                        <button
+                          type="button"
+                          className={`pe-lightbox-pick-btn ${isSelected ? "selected" : ""}`}
+                          onClick={() => {
+                            setSelectedVariantIdx(cur.variantIdx!);
+                            setLightbox(null);
+                          }}
+                        >
+                          {isSelected ? "✓ Уже выбран" : "✓ Выбрать этот вариант"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })(),
+          document.body,
+        )}
     </div>
   );
 }
