@@ -68,6 +68,7 @@ function createMockBb(opts?: {
   const tools = new Map<string, { reg: Record<string, unknown> }>();
   const wsRoutes = new Map<string, { opts?: unknown }>();
   const spawnedCalls: Array<Record<string, unknown>> = [];
+  const sentCalls: Array<Record<string, unknown>> = [];
   const deletedThreadIds: string[] = [];
   const invalidatedTags: string[][] = [];
   const eventListeners = new Map<string, Array<(payload: unknown) => void | Promise<void>>>();
@@ -149,7 +150,10 @@ function createMockBb(opts?: {
           delete threads[threadId];
           return { ok: true };
         },
-        send: async () => ({ ok: true }),
+        send: async (args: Record<string, unknown>) => {
+          sentCalls.push(args);
+          return { ok: true };
+        },
         getPluginMetadata: async ({ threadId }: { threadId: string }) => {
           if (failMetadataFor.has(threadId)) throw new Error("metadata read failed");
           return { metadata: metadata[threadId] ?? {} };
@@ -192,6 +196,7 @@ function createMockBb(opts?: {
     tools,
     wsRoutes,
     spawnedCalls,
+    sentCalls,
     deletedThreadIds,
     invalidatedTags,
     emitEvent: async (event: string, payload: unknown) => {
@@ -1446,6 +1451,28 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
       !secondRead.content[0].text.includes("Updated session passport"),
       "second read with unchanged passport MUST NOT repeat it",
     );
+
+    // 8. Silent pre-warm did NOT spam sentCalls; explicit manual role edit on active companion auto-pushes ONCE!
+    assert.equal(host.sentCalls.length, 0, "silent pre-warm must never auto-send messages into chat");
+    await host.getRpc().setPersona({
+      scopeKey: "thread:thr_main",
+      companionThreadId: "thr_comp",
+      mode: "manual",
+      role: "Прораб отделочных работ",
+      domain: "Ремонт",
+      qualityCriteria: ["Гидроизоляция без пропусков"],
+      redFlags: ["Гипс в мокрой зоне"],
+      compileRubric: false,
+    });
+    assert.equal(host.sentCalls.length, 1, "manual role switch on live companion must auto-push new passport");
+    const sentInput = host.sentCalls[0].input as Array<{ text: string }>;
+    assert.ok(sentInput[0].text.includes("Смена амплуа: забудь прежнюю роль"));
+    assert.ok(sentInput[0].text.includes("Прораб отделочных работ"));
+    assert.ok(sentInput[0].text.includes("Гидроизоляция без пропусков"));
+
+    // Subsequent profi_read_main_thread MUST NOT repeat the already-pushed passport!
+    const thirdRead = await readTool.execute({ limit: 4 }, { threadId: "thr_comp" });
+    assert.ok(!thirdRead.content[0].text.includes("Updated session passport"));
   } finally {
     host.cleanup();
   }

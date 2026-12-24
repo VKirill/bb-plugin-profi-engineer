@@ -100,6 +100,7 @@ interface PendingClassifierJob {
   environment: { type: "reuse"; environmentId: string } | { type: "project-default" };
   mode: "auto" | "manual";
   forceRubric: boolean;
+  notifyLiveChat: boolean;
   prefs: ProfiPrefs;
   timeoutId: ReturnType<typeof setTimeout>;
 }
@@ -111,6 +112,7 @@ interface PendingRubricJob {
   role: string;
   domain: string;
   contextSnapshot?: string;
+  notifyLiveChat: boolean;
   modelLabel: string;
   timeoutId: ReturnType<typeof setTimeout>;
 }
@@ -437,6 +439,53 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.set(`${RUBRIC_CACHE_PREFIX}${key}`, stripUndefined(entry));
   };
 
+  /**
+   * Automatically delivers a newly compiled/edited passport into an ALREADY-RUNNING companion
+   * thread so live sessions (e.g. Claude Code / Opus) immediately discard the old role and adopt
+   * the new one—with zero extra UI buttons. Never called on silent sidebar pre-warm.
+   */
+  const pushPassportToLiveCompanion = async (
+    companionThreadId: string | null | undefined,
+    lens: PersonaLens,
+  ): Promise<void> => {
+    if (!companionThreadId || !lens.role || lens.status !== "ready") return;
+    try {
+      await bb.sdk.threads.get({ threadId: companionThreadId });
+      const [prefs, glossary] = await Promise.all([readPrefs(), readGlossary()]);
+      const mastery = computeDomainMastery(glossary, lens.domain || lens.role);
+      const tail = formatDynamicContextTail({
+        userProfile: prefs.userProfile,
+        mastery,
+        persona: lens,
+      }).trim();
+      if (!tail) return;
+
+      const text = [
+        `Смена амплуа: забудь прежнюю роль и с этого момента работай строго по новому паспорту ниже.`,
+        `Не вызывай инструменты и не создавай карточку — просто подтверди переключение одной короткой строкой.`,
+        "",
+        tail,
+      ].join("\n");
+
+      await bb.sdk.threads.send({
+        threadId: companionThreadId,
+        input: [{ type: "text", text, mentions: [] }],
+        mode: "auto",
+      });
+      await bb.sdk.threads
+        .updatePluginMetadata({
+          pluginId: bb.pluginId,
+          threadId: companionThreadId,
+          set: { deliveredPersonaAt: lens.updatedAt },
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      bb.log.warn(
+        `pushPassportToLiveCompanion failed (thread=${companionThreadId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
   const spawnBlindRubricWorker = async (opts: {
     scopeKey: string;
     companionThreadId: string | null;
@@ -446,6 +495,7 @@ export default async function plugin(bb: BbPluginApi) {
     role: string;
     domain: string;
     contextSnapshot?: string;
+    notifyLiveChat: boolean;
     prefs: ProfiPrefs;
   }): Promise<void> => {
     try {
@@ -477,6 +527,7 @@ export default async function plugin(bb: BbPluginApi) {
         role: opts.role,
         domain: opts.domain,
         contextSnapshot: opts.contextSnapshot,
+        notifyLiveChat: opts.notifyLiveChat,
         modelLabel: opts.prefs.glossaryModel,
         timeoutId,
       });
@@ -556,6 +607,9 @@ export default async function plugin(bb: BbPluginApi) {
         updatedAt: Date.now(),
       });
       await persistPersona(job.scopeKey, job.companionThreadId, nextLens);
+      if (job.notifyLiveChat) {
+        await pushPassportToLiveCompanion(job.companionThreadId, nextLens);
+      }
     } catch (err) {
       bb.log.warn(
         `rubric scout finalize failed (scope=${job.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
@@ -627,6 +681,9 @@ export default async function plugin(bb: BbPluginApi) {
           updatedAt: Date.now(),
         });
         await persistPersona(job.scopeKey, job.companionThreadId, readyLens);
+        if (job.notifyLiveChat) {
+          await pushPassportToLiveCompanion(job.companionThreadId, readyLens);
+        }
         return;
       }
 
@@ -656,6 +713,7 @@ export default async function plugin(bb: BbPluginApi) {
         role: classified.role,
         domain: classified.domain,
         contextSnapshot: classified.contextSnapshot,
+        notifyLiveChat: job.notifyLiveChat,
         prefs: job.prefs,
       });
     } catch (err) {
@@ -711,6 +769,7 @@ export default async function plugin(bb: BbPluginApi) {
     requestedDomain?: string;
     mainDraftText?: string;
     forceRubric?: boolean;
+    notifyLiveChat?: boolean;
     prefs: ProfiPrefs;
   }): void => {
     if (inFlightBriefScopes.has(opts.scopeKey)) return;
@@ -734,23 +793,23 @@ export default async function plugin(bb: BbPluginApi) {
           const cachedRubric = opts.forceRubric ? null : await readCachedRubric(cleanRole);
           if (cachedRubric) {
             const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
-            await persistPersona(
-              opts.scopeKey,
-              opts.companionThreadId,
-              stripUndefined({
-                mode: "manual",
-                role: cleanRole,
-                domain: cleanDomain,
-                vocabularyFocus: cachedRubric.vocabularyFocus,
-                qualityCriteria: cachedRubric.qualityCriteria,
-                redFlags: cachedRubric.redFlags,
-                craftTerms: cachedRubric.craftTerms,
-                contextSnapshot: latest?.contextSnapshot,
-                compiledBy: cachedRubric.compiledBy,
-                status: "ready",
-                updatedAt: Date.now(),
-              }),
-            );
+            const readyLens: PersonaLens = stripUndefined({
+              mode: "manual",
+              role: cleanRole,
+              domain: cleanDomain,
+              vocabularyFocus: cachedRubric.vocabularyFocus,
+              qualityCriteria: cachedRubric.qualityCriteria,
+              redFlags: cachedRubric.redFlags,
+              craftTerms: cachedRubric.craftTerms,
+              contextSnapshot: latest?.contextSnapshot,
+              compiledBy: cachedRubric.compiledBy,
+              status: "ready",
+              updatedAt: Date.now(),
+            });
+            await persistPersona(opts.scopeKey, opts.companionThreadId, readyLens);
+            if (opts.notifyLiveChat) {
+              await pushPassportToLiveCompanion(opts.companionThreadId, readyLens);
+            }
             inFlightBriefScopes.delete(opts.scopeKey);
             return;
           }
@@ -763,6 +822,7 @@ export default async function plugin(bb: BbPluginApi) {
             mode: "manual",
             role: cleanRole,
             domain: cleanDomain,
+            notifyLiveChat: Boolean(opts.notifyLiveChat),
             prefs: opts.prefs,
           });
           return;
@@ -815,6 +875,7 @@ export default async function plugin(bb: BbPluginApi) {
           environment,
           mode: opts.mode,
           forceRubric: Boolean(opts.forceRubric),
+          notifyLiveChat: Boolean(opts.notifyLiveChat),
           prefs: opts.prefs,
           timeoutId,
         });
@@ -2357,8 +2418,11 @@ export default async function plugin(bb: BbPluginApi) {
           mode: "manual",
           requestedRole: cleanRole,
           requestedDomain: cleanDomain,
+          notifyLiveChat: Boolean(companionThreadId),
           prefs,
         });
+      } else if (companionThreadId) {
+        await pushPassportToLiveCompanion(companionThreadId, next);
       }
 
       return { persona: stripUndefined(next) };
@@ -2417,6 +2481,7 @@ export default async function plugin(bb: BbPluginApi) {
         requestedDomain: mode === "manual" ? existing?.domain : undefined,
         mainDraftText,
         forceRubric: Boolean(force),
+        notifyLiveChat: Boolean(force && companionThreadId),
         prefs,
       });
 
