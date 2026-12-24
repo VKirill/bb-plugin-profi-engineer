@@ -298,13 +298,15 @@ test("buildLiveSystemInstruction enforces safety, escapes tags with spaces, hand
 
 test("buildCompanionInstructions allows bb_call_tool & attached files, handles mixed requests, and keeps compact budget", () => {
   const newThreadInstr = buildCompanionInstructions(null);
-  assert.ok(newThreadInstr.includes("Unconditional role separation"));
+  assert.ok(newThreadInstr.includes("Unconditional write separation"));
+  assert.ok(newThreadInstr.includes("Read-only code inspection"));
+  assert.ok(newThreadInstr.includes("NEVER edit, create, or delete files"));
   assert.ok(newThreadInstr.includes("bb_call_tool"));
-  assert.ok(newThreadInstr.includes("files attached by the user"));
+  assert.ok(newThreadInstr.includes("attached files"));
   assert.ok(newThreadInstr.includes("For mixed requests"));
   assert.ok(newThreadInstr.includes("neither term nor style choices would resolve it"));
   assert.ok(!newThreadInstr.includes("unless the user explicitly asks you to run them here"));
-  assert.ok(newThreadInstr.length < 4800, `prompts.ts grew too large (${newThreadInstr.length} chars)`);
+  assert.ok(newThreadInstr.length < 5100, `prompts.ts grew too large (${newThreadInstr.length} chars)`);
 
   const linkedInstr = buildCompanionInstructions("thr_abc123", {
     mode: "manual",
