@@ -1429,6 +1429,23 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
     })) as { persona: { qualityCriteria?: string[]; status?: string } };
     assert.equal(cachedOther.persona.status, "ready");
     assert.equal(cachedOther.persona.qualityCriteria?.length, 2);
+
+    // 7. Automatic one-shot mid-session passport delivery via profi_read_main_thread (no extra buttons, never repeats!)
+    const readTool = host.tools.get("profi_read_main_thread")?.reg as {
+      execute: (p: Record<string, unknown>, c: { threadId: string }) => Promise<{ content: Array<{ text: string }> }>;
+    };
+    const firstRead = await readTool.execute({ limit: 4 }, { threadId: "thr_comp" });
+    assert.ok(
+      firstRead.content[0].text.includes("Updated session passport"),
+      "first read after passport update must auto-deliver updated rubric to live session",
+    );
+    assert.ok(firstRead.content[0].text.includes("force push в общие ветки"));
+
+    const secondRead = await readTool.execute({ limit: 4 }, { threadId: "thr_comp" });
+    assert.ok(
+      !secondRead.content[0].text.includes("Updated session passport"),
+      "second read with unchanged passport MUST NOT repeat it",
+    );
   } finally {
     host.cleanup();
   }

@@ -41,6 +41,7 @@ import {
   buildRubricInstructions,
   buildRubricPrompt,
   computeDomainMastery,
+  formatDynamicContextTail,
   normalizeRoleCacheKey,
   parseClassifierOutput,
   parseRubricOutput,
@@ -1364,11 +1365,31 @@ export default async function plugin(bb: BbPluginApi) {
         typeof metaObj.lastMainDraftAt === "number"
           ? new Date(metaObj.lastMainDraftAt).toISOString()
           : null;
-      const activePersona = metaObj.activePersona as PersonaLens | undefined;
-      const personaNote =
-        activePersona?.mode === "manual" && activePersona.role
-          ? `Pinned user persona: ${activePersona.role} (${activePersona.domain || activePersona.role}) — ${activePersona.vocabularyFocus || activePersona.role}.\n`
-          : "";
+      const scopeKey = typeof metaObj.scopeKey === "string" ? metaObj.scopeKey : `thread:${ctx.threadId}`;
+      const latestPersona = await readPersona(scopeKey, ctx.threadId);
+      const deliveredAt = typeof metaObj.deliveredPersonaAt === "number" ? metaObj.deliveredPersonaAt : 0;
+      let personaNote = "";
+      if (latestPersona?.role && latestPersona.status === "ready" && latestPersona.updatedAt > deliveredAt) {
+        const glossary = await readGlossary();
+        const mastery = computeDomainMastery(glossary, latestPersona.domain || latestPersona.role);
+        const tail = formatDynamicContextTail({
+          userProfile: prefs.userProfile,
+          mastery,
+          persona: latestPersona,
+        }).trim();
+        if (tail) {
+          personaNote = `Updated session passport (apply from this turn onward):\n${tail}\n\n`;
+          await bb.sdk.threads
+            .updatePluginMetadata({
+              pluginId: bb.pluginId,
+              threadId: ctx.threadId,
+              set: { deliveredPersonaAt: latestPersona.updatedAt },
+            })
+            .catch(() => undefined);
+        }
+      } else if (latestPersona?.mode === "manual" && latestPersona.role) {
+        personaNote = `Pinned user persona: ${latestPersona.role} (${latestPersona.domain || latestPersona.role}) — ${latestPersona.vocabularyFocus || latestPersona.role}.\n`;
+      }
       const limit = Math.min(50, Math.max(1, params.limit ?? prefs.contextMessagesLimit));
 
       const draftLabel = draftAt
@@ -2029,15 +2050,41 @@ export default async function plugin(bb: BbPluginApi) {
       if (existingId) {
         try {
           await bb.sdk.threads.get({ threadId: existingId });
-          if (typeof mainDraftText === "string") {
+          const existingMeta = unwrapMetadata(
+            await bb.sdk.threads
+              .getPluginMetadata({ pluginId: bb.pluginId, threadId: existingId })
+              .catch(() => ({})),
+          );
+          const latestPersona = await readPersona(scopeKey, existingId);
+          const deliveredAt =
+            typeof existingMeta.deliveredPersonaAt === "number" ? existingMeta.deliveredPersonaAt : 0;
+          let personaPrefix = "";
+          let nextDeliveredAt: number | undefined;
+          if (latestPersona?.role && latestPersona.status === "ready" && latestPersona.updatedAt > deliveredAt) {
+            const glossary = await readGlossary();
+            const mastery = computeDomainMastery(glossary, latestPersona.domain || latestPersona.role);
+            const tail = formatDynamicContextTail({
+              userProfile: prefs.userProfile,
+              mastery,
+              persona: latestPersona,
+            }).trim();
+            if (tail) {
+              personaPrefix = `Updated session passport (apply from this turn onward):\n${tail}\n\n`;
+              nextDeliveredAt = latestPersona.updatedAt;
+            }
+          }
+
+          if (typeof mainDraftText === "string" || nextDeliveredAt !== undefined) {
             await bb.sdk.threads
               .updatePluginMetadata({
                 pluginId: bb.pluginId,
                 threadId: existingId,
                 set: {
-                  lastMainDraft: mainDraftText,
-                  lastMainDraftAt: Date.now(),
+                  ...(typeof mainDraftText === "string"
+                    ? { lastMainDraft: mainDraftText, lastMainDraftAt: Date.now() }
+                    : {}),
                   ...(mainThreadId ? { mainThreadId } : {}),
+                  ...(nextDeliveredAt !== undefined ? { deliveredPersonaAt: nextDeliveredAt } : {}),
                 },
               })
               .catch(() => undefined);
@@ -2045,7 +2092,7 @@ export default async function plugin(bb: BbPluginApi) {
           const nextInput = composerRequest?.input
             ? (composerRequest.input as Parameters<typeof bb.sdk.threads.send>[0]["input"])
             : prompt
-              ? [{ type: "text" as const, text: prompt, mentions: [] }]
+              ? [{ type: "text" as const, text: `${personaPrefix}${prompt}`, mentions: [] }]
               : null;
           if (nextInput) {
             await bb.sdk.threads.send({
@@ -2071,6 +2118,7 @@ export default async function plugin(bb: BbPluginApi) {
         lastMainDraft: mainDraftText ?? "",
         lastMainDraftAt: Date.now(),
         scopeKey,
+        deliveredPersonaAt: savedScopePersona?.status === "ready" ? savedScopePersona.updatedAt : 0,
         ...(savedScopePersona ? { activePersona: savedScopePersona } : {}),
       }) as unknown as Record<string, never>;
 
