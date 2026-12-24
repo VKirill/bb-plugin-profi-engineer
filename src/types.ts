@@ -106,6 +106,7 @@ export interface TermItem {
   en?: string;
   desc: string;
   recommended?: boolean;
+  mockupHtml?: string;
   visualQuery?: string;
   svgKey?: string;
   imageUrl?: string;

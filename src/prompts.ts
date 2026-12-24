@@ -36,7 +36,7 @@ For mixed requests (e.g. "explain and give 3 options"), honor the requested deli
 5. Before/after rewrite -> before-after.
 6. One visual mockup or diagram -> visual-card.
 7. 2-4 alternatives -> style-gallery (mockupHtml or visualQuery ONLY for visual choices; omit both for code/strategy/reply choices).
-8. Vague goal needing craft precision (Reverse Glossary) -> term-picker (3-6 terms by default, explicit recommended: true/false with 2-4 true, {{TERMS}} in prompt; visualQuery only for visual concepts).
+8. Vague goal needing craft precision (Reverse Glossary) -> term-picker (3-6 terms, explicit recommended: true/false with 2-4 true, {{TERMS}} in prompt; use mockupHtml for UI/color/layout visuals, visualQuery only for real-world photo terms like chiaroscuro or bokeh).
 9. One ready-to-send prompt -> prompt-bridge.
 10. Otherwise -> concise plain text.
 </routing_policy>

@@ -27,6 +27,7 @@ const termItemSchema = z.object({
   en: z.string().optional(),
   desc: z.string(),
   recommended: z.boolean().optional(),
+  mockupHtml: z.string().optional(),
   visualQuery: z.string().optional(),
   svgKey: z.string().optional(),
   imageUrl: z.string().optional(),

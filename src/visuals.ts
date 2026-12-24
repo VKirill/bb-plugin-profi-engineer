@@ -102,9 +102,48 @@ export function matchBuiltinSvgKey(text: string): string | undefined {
   return undefined;
 }
 
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "from", "into", "that", "this", "your",
+  "color", "colour", "blue", "white", "black", "red", "green", "warm", "cool", "dark", "light", "lighting",
+  "accent", "tone", "palette", "design", "style", "layout", "page", "screen", "web", "app",
+  "button", "card", "clean", "modern", "minimal", "minimalist", "simple", "visual", "graphic",
+  "background", "theme", "pattern", "effect", "video", "photo", "photography", "image", "example",
+  "interface", "website", "landing", "slide", "presentation", "diagram", "scheme", "concept",
+]);
+
+const REJECT_TITLE_RE = /^(list of |lists of |index of |timeline of |history of |glossary of |category:|список |история |категория:)/i;
+
+function tokenizeSpecific(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-zа-яё0-9\s-]/gi, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
+}
+
+/**
+ * Rejects encyclopedic noise (e.g. "List of national flags of sovereign states" returned
+ * for "cobalt blue accent UI") by requiring specific keyword overlap with the page/file title.
+ */
+export function isRelevantWikiTitle(query: string, title: string): boolean {
+  const cleanTitle = title.trim();
+  if (!cleanTitle || REJECT_TITLE_RE.test(cleanTitle)) return false;
+
+  const qTokens = tokenizeSpecific(query);
+  if (qTokens.length === 0) return false;
+
+  const normTitle = cleanTitle.toLowerCase();
+  let matched = 0;
+  for (const tok of qTokens) {
+    if (normTitle.includes(tok)) matched += 1;
+  }
+  const required = qTokens.length <= 2 ? qTokens.length : Math.ceil(qTokens.length * 0.5);
+  return matched >= required;
+}
+
 const imageCache = new Map<string, { imageUrl: string | null; caption: string | null }>();
 
-/** Fast, license-safe Wikipedia pageimages + Wikimedia Commons lookup for visual terms. */
+/** Fast, license-safe Wikipedia pageimages + Wikimedia Commons lookup with strict title relevance filtering. */
 export async function searchWikimediaImage(query: string): Promise<{ imageUrl: string | null; caption: string | null }> {
   const q = query.trim();
   if (!q) return { imageUrl: null, caption: null };
@@ -113,7 +152,7 @@ export async function searchWikimediaImage(query: string): Promise<{ imageUrl: s
 
   const headers = { "User-Agent": "bb-plugin-profi-engineer/0.1 (https://github.com/VKirill/bb-plugin-profi-engineer)" };
 
-  // 1) Try Wikipedia pageimages first (best encyclopedic diagrams & photos for concepts/terms)
+  // 1) Try Wikipedia pageimages first (best encyclopedic diagrams & photos for real-world concepts)
   for (const lang of ["en", "ru"]) {
     try {
       const wpUrl =
@@ -128,8 +167,8 @@ export async function searchWikimediaImage(query: string): Promise<{ imageUrl: s
         };
         const pages = Object.values(data.query?.pages ?? {}).sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
         for (const p of pages) {
-          if (p.thumbnail?.source) {
-            const result = { imageUrl: p.thumbnail.source, caption: p.title ?? q };
+          if (p.thumbnail?.source && p.title && isRelevantWikiTitle(q, p.title)) {
+            const result = { imageUrl: p.thumbnail.source, caption: p.title };
             imageCache.set(q.toLowerCase(), result);
             return result;
           }
@@ -140,7 +179,7 @@ export async function searchWikimediaImage(query: string): Promise<{ imageUrl: s
     }
   }
 
-  // 2) Fallback: Wikimedia Commons file search
+  // 2) Fallback: Wikimedia Commons file search (still gated by strict title relevance)
   try {
     const url =
       "https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrnamespace=6&gsrlimit=5" +
@@ -157,8 +196,13 @@ export async function searchWikimediaImage(query: string): Promise<{ imageUrl: s
         const info = p.imageinfo?.[0];
         const mime = info?.mime ?? "";
         const imgUrl = info?.thumburl ?? info?.url;
-        if (imgUrl && (mime.startsWith("image/jpeg") || mime.startsWith("image/png") || mime.startsWith("image/webp"))) {
-          const caption = (p.title ?? q).replace(/^File:/i, "").replace(/\.[^.]+$/, "");
+        const caption = (p.title ?? "").replace(/^File:/i, "").replace(/\.[^.]+$/, "");
+        if (
+          imgUrl &&
+          caption &&
+          isRelevantWikiTitle(q, caption) &&
+          (mime.startsWith("image/jpeg") || mime.startsWith("image/png") || mime.startsWith("image/webp"))
+        ) {
           const result = { imageUrl: imgUrl, caption };
           imageCache.set(q.toLowerCase(), result);
           return result;

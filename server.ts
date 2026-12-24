@@ -541,7 +541,7 @@ export default async function plugin(bb: BbPluginApi) {
         .string()
         .optional()
         .describe(
-          "Preferred via bb_call_tool. Serialized JSON array for term-picker (2-10 items): [{\"name\":\"...\",\"en\":\"...\",\"desc\":\"...\",\"recommended\":true,\"visualQuery\":\"...\"}]. Set recommended true/false explicitly (at least 1 true); set visualQuery only for visual concepts.",
+          "Preferred via bb_call_tool. Serialized JSON array for term-picker (2-10 items): [{\"name\":\"...\",\"en\":\"...\",\"desc\":\"...\",\"recommended\":true,\"mockupHtml\":\"...\",\"visualQuery\":\"...\"}]. Set recommended true/false explicitly (at least 1 true). For UI/color/layout visuals use compact mockupHtml; reserve visualQuery strictly for real-world photography/encyclopedic concepts (e.g. chiaroscuro, bokeh).",
         ),
       terms: z
         .array(z.unknown())
@@ -613,7 +613,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (enrichedTerms && enrichedTerms.length > 0) {
         enrichedTerms = await Promise.all(
           enrichedTerms.map(async (item) => {
-            if (!item.visualQuery) return item;
+            if (item.mockupHtml || !item.visualQuery) return item;
             const svgKey = matchBuiltinSvgKey(`${item.name} ${item.en ?? ""} ${item.visualQuery}`);
             if (svgKey) {
               return { ...item, svgKey };

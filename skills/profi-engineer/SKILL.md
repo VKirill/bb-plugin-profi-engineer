@@ -13,7 +13,7 @@ For vague goals ("make it look nicer", "make it faster", "cinematic edit"):
 1. Pick 3-6 exact craft terms (architecture, UX, dramaturgy, lighting, editing). Skip if the goal is already precise.
 2. Explain each term in one plain sentence.
 3. Mark 2-4 starter terms `recommended: true` and every remaining term `recommended: false` explicitly.
-4. Set English `visualQuery` only for visual concepts (e.g. `"F-pattern eye tracking"`, `"rim lighting photography"`).
+4. For UI/color/layout/typography terms that need a visual example, add a tiny self-contained `mockupHtml` swatch/mini-card on the term instead of `visualQuery` (Wikipedia lacks UI screenshots). Reserve `visualQuery` strictly for real-world photography/encyclopedic terms (e.g. `"chiaroscuro"`, `"bokeh"`, `"rim lighting"`).
 5. Put a ready prompt template with `{{TERMS}}` in `term-picker`.
 
 ## 2. Plain-Language Translation Example

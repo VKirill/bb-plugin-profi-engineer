@@ -137,6 +137,7 @@ function validateTermList(rawList: unknown[]): { ok: true; value: TermItem[] } |
       desc,
       en: typeof t.en === "string" && t.en.trim() ? t.en.trim() : undefined,
       recommended: typeof t.recommended === "boolean" ? t.recommended : undefined,
+      mockupHtml: typeof t.mockupHtml === "string" && t.mockupHtml.trim() ? t.mockupHtml : undefined,
       visualQuery: typeof t.visualQuery === "string" && t.visualQuery.trim() ? t.visualQuery.trim() : undefined,
     });
   }

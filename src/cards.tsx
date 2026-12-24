@@ -302,13 +302,23 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                   {t.recommended && <span className="pe-rec-tag">На старт</span>}
                 </div>
                 <div className="pe-term-desc">{t.desc}</div>
-                {svg && (
+                {t.mockupHtml && (
+                  <div className="pe-visual-wrap" onClick={(e) => e.stopPropagation()}>
+                    <iframe
+                      className="pe-term-mockup"
+                      sandbox=""
+                      title={t.name}
+                      srcDoc={t.mockupHtml}
+                    />
+                  </div>
+                )}
+                {!t.mockupHtml && svg && (
                   <div className="pe-visual-wrap" onClick={(e) => e.stopPropagation()}>
                     <div className="pe-visual-cap">{svg.caption}</div>
                     <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
                   </div>
                 )}
-                {!svg && img && (
+                {!t.mockupHtml && !svg && img && (
                   <div className="pe-visual-wrap" onClick={(e) => e.stopPropagation()}>
                     <div className="pe-visual-cap">
                       <span>{img.caption}</span>
@@ -323,7 +333,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                     <img className="pe-visual-img" src={img.url} alt={t.name} loading="lazy" />
                   </div>
                 )}
-                {!svg && !img && t.visualQuery && (
+                {!t.mockupHtml && !svg && !img && t.visualQuery && (
                   <button
                     type="button"
                     className="pe-find-img-btn"

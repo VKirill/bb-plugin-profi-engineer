@@ -24,7 +24,7 @@ import {
 } from "./live-draft.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
 import { DEFAULT_PREFS, normalizePrefs } from "./types.ts";
-import { BUILTIN_SVGS, matchBuiltinSvgKey } from "./visuals.ts";
+import { BUILTIN_SVGS, isRelevantWikiTitle, matchBuiltinSvgKey } from "./visuals.ts";
 
 // ==================== FAKE BB HOST FOR REAL SERVER.TS INTEGRATION TESTS ====================
 
@@ -176,6 +176,14 @@ test("matchBuiltinSvgKey recognizes design, video, and code terms", () => {
   for (const key of Object.keys(BUILTIN_SVGS)) {
     assert.ok(BUILTIN_SVGS[key].svg.includes("<svg"));
   }
+});
+
+test("isRelevantWikiTitle blocks unrelated Wikipedia articles like national flags for UI color queries", () => {
+  assert.equal(isRelevantWikiTitle("cobalt blue accent color UI", "List of national flags of sovereign states"), false);
+  assert.equal(isRelevantWikiTitle("clean minimal blue button", "Blue"), false);
+  assert.equal(isRelevantWikiTitle("cobalt accent", "Cobalt"), true);
+  assert.equal(isRelevantWikiTitle("chiaroscuro lighting", "Chiaroscuro"), true);
+  assert.equal(isRelevantWikiTitle("bokeh photography", "Bokeh"), true);
 });
 
 test("buildLiveSystemInstruction enforces safety, escapes tags with spaces, handles empty partial, and hides send tool in draft mode", () => {
