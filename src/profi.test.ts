@@ -940,8 +940,12 @@ test("classifyAndPartitionGlossary deduplicates across domains & abbreviations a
   // PR alias matches "Запрос на слияние (PR)" even in another domain!
   assert.ok(extractTermKeys("Запрос на слияние (PR)", "Pull Request").includes("pr"));
   assert.ok(
-    buildGlossaryWorkerInstructions().includes("UNIVERSAL"),
-    "worker instructions must enforce universal non-chat-bound definitions",
+    buildGlossaryWorkerInstructions().includes("timeless encyclopedia definition"),
+    "worker instructions must frame definitions as domain-general encyclopedia entries",
+  );
+  assert.ok(
+    buildCompanionInstructions("thr_1", null, true).includes("leave glossaryJson empty"),
+    "when async glossary worker is enabled, main companion should delegate glossary extraction",
   );
 
   const parsed = parseGlossaryWorkerOutput(

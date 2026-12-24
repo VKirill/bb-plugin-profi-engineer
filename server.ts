@@ -629,6 +629,7 @@ export default async function plugin(bb: BbPluginApi) {
     cachedPrefs = normalizePrefs(raw, Boolean(readManualSecret(bb)));
     return cachedPrefs;
   };
+  await readPrefs().catch(() => undefined);
 
   const listEnvCatalogKeys = async (): Promise<{ available: boolean; keys: string[] }> => {
     const now = Date.now();
@@ -1346,10 +1347,11 @@ export default async function plugin(bb: BbPluginApi) {
       rawPersona && typeof rawPersona === "object" && typeof rawPersona.role === "string"
         ? rawPersona
         : null;
+    const asyncGlossaryEnabled = Boolean(cachedPrefs?.glossaryProviderId && cachedPrefs?.glossaryModel);
     return {
       tools: ["profi_read_main_thread", "profi_emit_card", "profi_set_persona"],
       skills: ["profi-engineer"],
-      instructions: buildCompanionInstructions(mainId, activePersona),
+      instructions: buildCompanionInstructions(mainId, activePersona, asyncGlossaryEnabled),
     };
   });
 

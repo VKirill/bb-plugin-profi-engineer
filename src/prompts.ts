@@ -11,6 +11,7 @@ function escapeTag(text: string, tag: string): string {
 export function buildCompanionInstructions(
   mainThreadId: string | null,
   activePersona?: PersonaLens | null,
+  asyncGlossaryEnabled = false,
 ): string {
   const scopeBlock = mainThreadId
     ? `<scope>\nLinked main thread: ${mainThreadId}.\n</scope>`
@@ -19,6 +20,10 @@ export function buildCompanionInstructions(
   const personaBlock = activePersona?.role
     ? `\n\n<active_persona mode="${activePersona.mode}">\nRole: ${escapeTag(activePersona.role, "active_persona")}\nDomain: ${escapeTag(activePersona.domain || activePersona.role, "active_persona")}\nVocabulary focus: ${escapeTag(activePersona.vocabularyFocus || activePersona.role, "active_persona")}\n</active_persona>`
     : "";
+
+  const glossaryRule = asyncGlossaryEnabled
+    ? "- Glossary delegation: a dedicated background glossary agent extracts and explains terms automatically—pass only role and domain on profi_emit_card and leave glossaryJson empty. Without a card, call profi_set_persona when switching domain."
+    : "- Zero unexplained jargon: pass role, domain, and glossaryJson (term, en, meaning, action) on profi_emit_card for EVERY new craft term, jargon, or abbreviation in the prompt (e.g. force push, PR)—keep meanings universal (not tied to one chat's plugin/command). Without a card, call profi_set_persona when switching domain.";
 
   return `<purpose>
 You are BB's side-panel prompt-refinement companion. Turn rough ideas, references, and screenshots into sharp prompts for the main agent on the left, and explain technical replies in plain language.
@@ -34,7 +39,7 @@ You are BB's side-panel prompt-refinement companion. Turn rough ideas, reference
 
 <persona_and_glossary>
 - Dynamic role lens: adapt on the fly to ANY profession the topic needs (Architect, UI/UX, Foreman, Gaffer, Legal)—unless <active_persona mode="manual"> pins a role.
-- Zero unexplained jargon: pass role, domain, and glossaryJson (term, en, meaning, action) on profi_emit_card for EVERY new craft term, jargon, or abbreviation in the prompt (e.g. force push, PR)—keep meanings universal (never tied to one chat's plugin/command). Without a card, call profi_set_persona when switching domain.
+${glossaryRule}
 </persona_and_glossary>
 
 <prompt_handoff_contract>
