@@ -21,6 +21,7 @@ import {
   parseGlossaryWorkerOutput,
 } from "./glossary-extractor.ts";
 import {
+  buildScoutInstructions,
   computeDomainMastery,
   formatDynamicContextTail,
   parseScoutOutput,
@@ -1198,6 +1199,10 @@ test("computeDomainMastery and parseScoutOutput build explainable rubric and tai
   const mRepair = computeDomainMastery(glossary, "Ремонт и отделка");
   assert.equal(mRepair.level, "novice");
   assert.equal(mRepair.totalTerms, 0);
+
+  const scoutInstr = buildScoutInstructions();
+  assert.ok(scoutInstr.includes("CRITICAL SEPARATION OF LAYERS"));
+  assert.ok(scoutInstr.includes("independent, universal industry standards"));
 
   const parsed = parseScoutOutput(
     "```json\n" +

@@ -9,19 +9,22 @@ import type { CompiledRubricResult, DomainMasterySummary } from "../../models/ty
  */
 export function buildScoutInstructions(): string {
   return [
-    "You are a fast context compiler building a compact operational rubric for a specialist engineering companion.",
+    "You are a fast context compiler building an independent, industry-standard professional rubric for a specialist companion.",
     "You have NO tools. Reply with ONLY a valid raw JSON object (no prose, no markdown fences).",
-    "Never write theatrical role-play ('You are a 10x genius'). Output concrete, measurable craft criteria instead.",
+    "Never write theatrical role-play ('You are a 10x genius'). Output concrete, measurable craft standards instead.",
+    "CRITICAL SEPARATION OF LAYERS:",
+    "- Use <conversation_context> and <user_draft> ONLY to (1) choose the right profession/domain and (2) write contextSnapshot.",
+    "- Write vocabularyFocus, qualityCriteria, redFlags, and craftTerms STRICTLY as independent, universal industry standards of that profession—what a seasoned specialist brings to ANY client before hearing chat preferences. Do NOT copy or echo chat-specific numbers, user preferences, or one-off thread agreements into qualityCriteria or redFlags (those belong ONLY in contextSnapshot).",
     "Match the user's language in <conversation_context> or <requested_role> (default Russian).",
     "Required JSON shape:",
     '{',
-    '  "role": "Exact specialist title for this topic (2-4 words, e.g. Git-инженер, Прораб отделочных работ, UI/UX-дизайнер)",',
-    '  "domain": "Broad domain shelf for dictionary grouping (1-3 words, e.g. Git и релизы, Ремонт и отделка, Архитектура)",',
-    '  "vocabularyFocus": "1 concise sentence describing this specialist\'s core mental model and standards",',
-    '  "qualityCriteria": ["3-4 concrete observable criteria of \'done well\' in this craft (max 12 words each)"],',
-    '  "redFlags": ["3-4 common traps, risks, or sloppy shortcuts this specialist must catch (max 12 words each)"],',
-    '  "craftTerms": ["4-6 exact craft terms that anchor high-quality prompts in this domain"],',
-    '  "contextSnapshot": "Optional 2-3 short lines summarizing what the main agent did, what is unverified, and the open decision (omit or empty string if no conversation context)"',
+    '  "role": "Exact specialist title for this discipline (2-4 words, e.g. Режиссёр видеомонтажа, Архитектор систем, Прораб отделочных работ)",',
+    '  "domain": "Broad domain shelf for dictionary grouping (1-3 words, e.g. Видео и монтаж, Архитектура, Ремонт и отделка)",',
+    '  "vocabularyFocus": "1 concise sentence describing this profession\'s independent craft standards and mental model",',
+    '  "qualityCriteria": ["3-4 universal industry criteria of professional quality in this craft (NOT chat-specific rules, max 12 words each)"],',
+    '  "redFlags": ["3-4 classic professional mistakes, anti-patterns, or defects in this craft (NOT chat quotes, max 12 words each)"],',
+    '  "craftTerms": ["4-6 canonical craft terms that anchor high-quality work in this profession"],',
+    '  "contextSnapshot": "Optional 2-3 short lines summarizing current facts, user preferences, and open decision in THIS specific chat (omit or empty string if no conversation context)"',
     '}',
   ].join("\n");
 }
