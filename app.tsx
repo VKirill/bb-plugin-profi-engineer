@@ -20,6 +20,47 @@ import { GeminiLiveCall, type LiveCallStatus, type LiveVisualNote } from "./src/
 import { ProfiSettingsSection } from "./src/settings";
 
 const TAB_ID = "profi-engineer";
+const ICON_NAME = "profi-engineer";
+
+function ProfiEngineerIcon({ className = "size-4" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      aria-hidden="true"
+    >
+      <path
+        d="M4 14.5C4 9.8 7.5 6 12 6C16.5 6 20 9.8 20 14.5V16H4V14.5Z"
+        fill="#F59E0B"
+        stroke="#FDE68A"
+        strokeWidth="1.3"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M10.2 6.2V3.8C10.2 3.35 10.55 3 11 3H13C13.45 3 13.8 3.35 13.8 3.8V6.2"
+        fill="#FBBF24"
+        stroke="#FEF3C7"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+      <rect
+        x="2.2"
+        y="15.4"
+        width="19.6"
+        height="2.6"
+        rx="1.3"
+        fill="#D97706"
+        stroke="#FDE68A"
+        strokeWidth="1"
+      />
+      <path
+        d="M18.8 16.5L19.6 18.7L21.8 19.5L19.6 20.3L18.8 22.5L18 20.3L15.8 19.5L18 18.7L18.8 16.5Z"
+        fill="#34D399"
+      />
+    </svg>
+  );
+}
 
 function ProfiEngineerSidebar(props: {
   mainThreadId: string | null;
@@ -217,6 +258,7 @@ function ProfiEngineerSidebar(props: {
     <div className="pe-shell">
       <div className="pe-topbar">
         <div className="pe-topbar-left">
+          <ProfiEngineerIcon className="pe-topbar-icon" />
           <span className="pe-title">Профи Инженер</span>
           <span className="pe-scope-pill">{props.mainThreadId ? "Связан с чатом" : "Новый тред"}</span>
         </div>
@@ -448,21 +490,28 @@ function ProfiComposerButton() {
     <button
       type="button"
       className="pe-composer-btn"
-      title="Открыть Профи Инженера справа (чат и голосовой звонок)"
+      title="Профи Инженер — открыть собеседника и голосовой звонок справа"
+      aria-label="Профи Инженер"
       onClick={openPanel}
     >
-      <span>Профи Инженер</span>
+      <ProfiEngineerIcon className="pe-composer-icon" />
+      <span className="pe-composer-dot" />
     </button>
   );
 }
 
 export default definePluginApp((app) => {
+  app.experimental_icons.register({
+    name: ICON_NAME,
+    component: ProfiEngineerIcon,
+  });
+
   app.slots.experimental_tab({
     id: TAB_ID,
     context: { kind: "thread" },
     availability: "fixed",
     title: "Профи Инженер",
-    icon: "Headphones",
+    icon: ICON_NAME,
     layout: "flush",
     component: ThreadProfiPanel,
   });
@@ -470,9 +519,25 @@ export default definePluginApp((app) => {
   app.slots.experimental_newThreadPanelAction({
     id: TAB_ID,
     title: "Профи Инженер",
-    icon: "Headphones",
+    icon: ICON_NAME,
     layout: "flush",
     component: NewThreadProfiPanel,
+  });
+
+  app.slots.experimental_threadAction({
+    id: "open-profi-engineer",
+    title: "Профи Инженер",
+    icon: ICON_NAME,
+    group: "0_profi",
+    placement: "header",
+    item: ({ panel }) => ({
+      label: "Профи Инженер",
+      icon: ICON_NAME,
+      detail: "Личный инженер-переводчик и голосовой звонок",
+      run: () => {
+        panel.toggleTab({ tab: { id: TAB_ID, context: { kind: "thread" }, availability: "fixed" } });
+      },
+    }),
   });
 
   app.composer.customize({

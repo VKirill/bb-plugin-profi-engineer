@@ -294,26 +294,46 @@
   gap: 8px;
 }
 
-/* Composer button in main chat */
+.pe-topbar-icon {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+
+/* Compact 28x28 square icon button in main composer bar */
 .pe-composer-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
   border-radius: 7px;
-  border: 1px solid transparent;
-  background: transparent;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.12);
   color: inherit;
-  font-size: 12px;
-  font-weight: 600;
   cursor: pointer;
-  opacity: 0.85;
+  transition: background 0.14s, border-color 0.14s, transform 0.12s;
 }
 .pe-composer-btn:hover {
-  opacity: 1;
-  background: rgba(16, 185, 129, 0.12);
-  border-color: rgba(52, 211, 153, 0.35);
-  color: #34d399;
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.7);
+  transform: translateY(-0.5px);
+}
+.pe-composer-icon {
+  width: 17px;
+  height: 17px;
+}
+.pe-composer-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.85);
 }
 
 /* Interactive Cards inside ThreadChat messages */
