@@ -56,6 +56,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const loading = cardQuery.isLoading && !card;
 
   const [selectedTerms, setSelectedTerms] = useState<Record<number, boolean>>({});
+  const [selectedVariantIdx, setSelectedVariantIdx] = useState<number>(0);
   const [loadedImages, setLoadedImages] = useState<Record<number, { url: string; caption: string }>>({});
   const [loadingImageIdx, setLoadingImageIdx] = useState<number | null>(null);
   const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
@@ -66,13 +67,19 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const initializedCardRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!card?.terms || initializedCardRef.current === card.id) return;
+    if (!card || initializedCardRef.current === card.id) return;
     initializedCardRef.current = card.id;
-    const init: Record<number, boolean> = {};
-    card.terms.forEach((t, i) => {
-      init[i] = t.recommended ?? i < 4;
-    });
-    setSelectedTerms(init);
+    if (card.terms) {
+      const init: Record<number, boolean> = {};
+      card.terms.forEach((t, i) => {
+        init[i] = t.recommended ?? i < 4;
+      });
+      setSelectedTerms(init);
+    }
+    if (card.variants && card.variants.length > 0) {
+      const recIdx = card.variants.findIndex((v) => v.recommended);
+      setSelectedVariantIdx(recIdx >= 0 ? recIdx : 0);
+    }
   }, [card]);
 
   useEffect(() => {
@@ -97,6 +104,10 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
   const finalPrompt = useMemo(() => {
     if (!card) return "";
+    if (card.kind === "style-gallery" && card.variants && card.variants.length > 0) {
+      const chosen = card.variants[selectedVariantIdx] ?? card.variants[0];
+      return chosen?.prompt ?? card.prompt ?? "";
+    }
     const base = card.prompt ?? "";
     if (card.kind !== "term-picker" || !card.terms) return base;
     const chosen = card.terms
@@ -106,7 +117,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
     if (!base) return joined ? `Используй в решении: ${joined}.` : "";
     if (base.includes("{{TERMS}}")) return base.replaceAll("{{TERMS}}", joined);
     return chosen.length ? `${base}\n\nКлючевые термины: ${joined}.` : base;
-  }, [card, selectedTerms]);
+  }, [card, selectedTerms, selectedVariantIdx]);
 
   const applyToMain = useCallback(
     async (submitNow: boolean) => {
@@ -209,6 +220,60 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           <span className="pe-score-badge">{card.score} / 10</span>
         )}
       </div>
+
+      {/* STYLE GALLERY */}
+      {card.kind === "style-gallery" && card.variants && card.variants.length > 0 && (
+        <div className="pe-style-grid">
+          {card.variants.map((v, idx) => {
+            const active = idx === selectedVariantIdx;
+            const svg = v.svgKey ? BUILTIN_SVGS[v.svgKey] : undefined;
+            return (
+              <div
+                key={`${v.title}-${idx}`}
+                role="button"
+                tabIndex={0}
+                className={`pe-style-card ${active ? "active" : ""}`}
+                onClick={() => setSelectedVariantIdx(idx)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setSelectedVariantIdx(idx);
+                  }
+                }}
+              >
+                {v.mockupHtml ? (
+                  <div className="pe-style-preview">
+                    <iframe
+                      className="pe-style-frame"
+                      sandbox=""
+                      title={v.title}
+                      srcDoc={v.mockupHtml}
+                    />
+                  </div>
+                ) : svg ? (
+                  <div className="pe-style-preview">
+                    <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
+                  </div>
+                ) : v.imageUrl ? (
+                  <div className="pe-style-preview">
+                    <img className="pe-style-img" src={v.imageUrl} alt={v.title} loading="lazy" />
+                  </div>
+                ) : null}
+                <div className="pe-style-body">
+                  <div className="pe-style-head">
+                    <span className="pe-radio">{active ? "●" : ""}</span>
+                    <span className="pe-style-title">{v.title}</span>
+                    {(v.tag || v.recommended) && (
+                      <span className="pe-rec-tag">{v.tag ?? "Рекомендую"}</span>
+                    )}
+                  </div>
+                  <div className="pe-style-desc">{v.desc}</div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* TERM PICKER */}
       {card.kind === "term-picker" && card.terms && (

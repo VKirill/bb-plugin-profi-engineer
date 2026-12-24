@@ -32,11 +32,25 @@ const termItemSchema = z.object({
   imageCaption: z.string().optional(),
 });
 
+const styleVariantSchema = z.object({
+  title: z.string(),
+  tag: z.string().optional(),
+  desc: z.string(),
+  recommended: z.boolean().optional(),
+  mockupHtml: z.string().optional(),
+  visualQuery: z.string().optional(),
+  svgKey: z.string().optional(),
+  imageUrl: z.string().optional(),
+  imageCaption: z.string().optional(),
+  prompt: z.string(),
+});
+
 const cardSchema = z.object({
   id: z.string(),
-  kind: z.enum(["term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
+  kind: z.enum(["style-gallery", "term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
   title: z.string(),
   subtitle: z.string().optional(),
+  variants: z.array(styleVariantSchema).optional(),
   terms: z.array(termItemSchema).optional(),
   prompt: z.string().optional(),
   before: z.string().optional(),

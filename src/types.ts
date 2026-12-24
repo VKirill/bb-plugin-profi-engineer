@@ -107,11 +107,28 @@ export interface TermItem {
   imageCaption?: string;
 }
 
+export interface StyleVariant {
+  title: string;
+  tag?: string;
+  desc: string;
+  recommended?: boolean;
+  /** Compact self-contained HTML+CSS miniature preview (rendered in sandboxed 16:9 iframe). */
+  mockupHtml?: string;
+  visualQuery?: string;
+  svgKey?: string;
+  imageUrl?: string;
+  imageCaption?: string;
+  /** Ready-to-send prompt for this specific visual/style option. */
+  prompt: string;
+}
+
 export interface ProfiCardPayload {
   id: string;
-  kind: "term-picker" | "before-after" | "visual-card" | "prompt-bridge" | "critic";
+  kind: "style-gallery" | "term-picker" | "before-after" | "visual-card" | "prompt-bridge" | "critic";
   title: string;
   subtitle?: string;
+  /** Style gallery variants (2-4 clickable visual options with mini-mockups or photos) */
+  variants?: StyleVariant[];
   /** Term picker items */
   terms?: TermItem[];
   /** Prompt template or ready-to-send prompt (supports {{TERMS}} placeholder for term-picker) */

@@ -12,7 +12,7 @@ import {
   synthesizeGeminiTts,
 } from "./src/gemini";
 import { buildCompanionInstructions } from "./src/prompts";
-import { normalizePrefs, type ProfiCardPayload, type ProfiPrefs, type TermItem } from "./src/types";
+import { normalizePrefs, type ProfiCardPayload, type ProfiPrefs, type StyleVariant, type TermItem } from "./src/types";
 import { matchBuiltinSvgKey, searchWikimediaImage } from "./src/visuals";
 
 const PREFS_KEY = "prefs";
@@ -379,11 +379,34 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "profi_emit_card",
     description:
-      "Создаёт интерактивную UI-карточку в правом чате Профи Инженера (выбор терминов с картинками, визуальная схема/макет, сравнение Было→Стало, разбор критика или карточка отправки промпта в левый чат). Возвращает строку directive — ОБЯЗАТЕЛЬНО вставь её в свой ответ отдельной строкой без кавычек и бэктиков.",
+      "Создаёт интерактивную UI-карточку в правом чате Профи Инженера: галерею визуальных стилей с мини-макетами (style-gallery), выбор терминов с картинками (term-picker), визуальную схему/макет (visual-card), сравнение Было→Стало (before-after), разбор критика (critic) или карточку отправки промпта в левый чат (prompt-bridge). Возвращает строку directive — ОБЯЗАТЕЛЬНО вставь её в свой ответ отдельной строкой без кавычек и бэктиков.",
     parameters: z.object({
-      kind: z.enum(["term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
+      kind: z.enum(["style-gallery", "term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
       title: z.string().min(1).max(140),
       subtitle: z.string().max(220).optional(),
+      variants: z
+        .array(
+          z.object({
+            title: z.string().min(1),
+            tag: z.string().max(40).optional(),
+            desc: z.string().min(1),
+            recommended: z.boolean().optional(),
+            mockupHtml: z
+              .string()
+              .max(8000)
+              .optional()
+              .describe("Компактный самодостаточный HTML/CSS мини-макет стиля 16:9 (фон, типографика, композиция кадра — без внешних скриптов)."),
+            visualQuery: z
+              .string()
+              .optional()
+              .describe("Запрос на английском для автоподгрузки фото-примера с Wikipedia/Commons, если mockupHtml не задан."),
+            prompt: z.string().min(1).describe("Готовый промпт для отправки в левый чат при выборе этого варианта."),
+          }),
+        )
+        .min(2)
+        .max(4)
+        .optional()
+        .describe("2–4 визуальных варианта для kind='style-gallery'."),
       terms: z
         .array(
           z.object({
@@ -407,6 +430,25 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     execute: async (params) => {
       const id = `c_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      let enrichedVariants: StyleVariant[] | undefined = params.variants;
+
+      if (enrichedVariants && enrichedVariants.length > 0) {
+        enrichedVariants = await Promise.all(
+          enrichedVariants.map(async (v) => {
+            if (v.mockupHtml) return v;
+            const svgKey = matchBuiltinSvgKey(`${v.title} ${v.visualQuery ?? ""}`);
+            if (svgKey) return { ...v, svgKey };
+            if (v.visualQuery) {
+              const found = await searchWikimediaImage(v.visualQuery);
+              if (found.imageUrl) {
+                return { ...v, imageUrl: found.imageUrl, imageCaption: found.caption ?? v.title };
+              }
+            }
+            return v;
+          }),
+        );
+      }
+
       let enrichedTerms: TermItem[] | undefined = params.terms;
 
       if (enrichedTerms && enrichedTerms.length > 0) {
@@ -447,6 +489,7 @@ export default async function plugin(bb: BbPluginApi) {
         kind: params.kind,
         title: params.title,
         subtitle: params.subtitle,
+        variants: enrichedVariants,
         terms: enrichedTerms,
         prompt: params.prompt,
         before: params.before,

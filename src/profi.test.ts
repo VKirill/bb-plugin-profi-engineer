@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { buildLiveSystemInstruction, normalizeLiveModelPath } from "./gemini.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
@@ -65,4 +67,22 @@ test("buildCompanionInstructions strictly forbids executing tasks and requires p
   const linkedInstr = buildCompanionInstructions("thr_abc123");
   assert.ok(linkedInstr.includes("thr_abc123"));
   assert.ok(linkedInstr.includes("profi_read_main_thread"));
+  assert.ok(linkedInstr.includes("style-gallery"));
+});
+
+test("skills/profi-engineer/SKILL.md has valid BB YAML frontmatter", () => {
+  const skillPath = join(import.meta.dirname, "..", "skills", "profi-engineer", "SKILL.md");
+  const raw = readFileSync(skillPath, "utf8");
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  assert.ok(match, "frontmatter missing");
+  const lines = match[1].split(/\r?\n/);
+  const nameLine = lines.find((l) => l.startsWith("name:"));
+  const descLine = lines.find((l) => l.startsWith("description:"));
+  assert.equal(nameLine?.slice(5).trim(), "profi-engineer");
+  assert.ok(descLine, "description missing");
+  const descVal = descLine.slice("description:".length).trim();
+  // Must be double-quoted if it contains ': ' or '#' so BB's YAML parser accepts it
+  if (/: | #/.test(descVal)) {
+    assert.ok(descVal.startsWith('"') && descVal.endsWith('"'), "description with ': ' must be quoted");
+  }
 });
