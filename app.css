@@ -58,10 +58,14 @@
   border-radius: 8px;
   border: 1px solid rgba(16, 185, 129, 0.45);
   background: rgba(16, 185, 129, 0.14);
-  color: #34d399;
+  color: #059669;
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
+  white-space: nowrap;
+}
+.dark .pe-call-btn {
+  color: #34d399;
 }
 .pe-call-btn:hover {
   background: rgba(16, 185, 129, 0.24);
@@ -70,6 +74,30 @@
   border-color: rgba(239, 68, 68, 0.6);
   background: rgba(239, 68, 68, 0.18);
   color: #f87171;
+}
+
+.pe-pull-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+  background: var(--card, rgba(128, 128, 128, 0.08));
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s;
+}
+.pe-pull-btn:hover:not(:disabled) {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.1);
+}
+.pe-pull-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
 }
 
 .pe-icon-btn {
@@ -295,13 +323,20 @@
   flex-direction: column;
 }
 
-/* Keep the right-side native BB composer clean: hide other plugins' action buttons,
-   while preserving native BB voice dictation, attachments, model picker, and submit. */
+/* Keep the right-side native BB composer clean: hide other plugins' action buttons and
+   AI Factory banners/badges ("Предложенные команды", "Контекст задачи"), while preserving
+   native BB voice dictation, attachments, model picker, and submit. */
 :root .pe-shell .pe-chat-body [data-plugin-composer-action],
 :root .pe-shell .pe-chat-body [data-plugin-composer-action-plugin],
 :root .pe-shell .pe-chat-body [data-plugin-composer-action-overflow],
 :root .pe-shell .pe-chat-body button[aria-label="More plugin actions"],
-:root .pe-shell .pe-chat-body button[aria-label="Другие действия плагина"] {
+:root .pe-shell .pe-chat-body button[aria-label="Другие действия плагина"],
+:root .pe-shell .pe-chat-body [data-app-composer] [data-bb-plugin="aif-chat"],
+:root .pe-shell .pe-chat-body [data-app-composer] .aif-suggestions,
+:root .pe-shell .pe-chat-body [data-app-composer] section:has([data-bb-plugin="aif-chat"]),
+:root .pe-shell .pe-chat-body [data-app-composer] section[aria-label="Контекст треда перед отправкой"],
+:root .pe-shell .pe-chat-body [data-app-composer] > div:has(> section:has([data-bb-plugin="aif-chat"])):not(:has(> :not(section:has([data-bb-plugin="aif-chat"])))),
+:root .pe-shell .pe-chat-body [data-app-composer] > div:has(> [data-bb-plugin="aif-chat"]):not(:has(> :not([data-bb-plugin="aif-chat"]))) {
   display: none !important;
 }
 

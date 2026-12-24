@@ -128,6 +128,7 @@ function ProfiEngineerSidebar(props: {
   // Optimistic local override + synchronous sessionStorage fallback for 0ms first frame (zero spinner).
   const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
   const [starting, setStarting] = useState(false);
+  const [pulling, setPulling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -299,6 +300,30 @@ function ProfiEngineerSidebar(props: {
     },
     [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey],
   );
+
+  const handlePullLatest = useCallback(async () => {
+    if (!props.mainThreadId || pulling || starting) return;
+    setPulling(true);
+    setStartError(null);
+    try {
+      const draftText = mainComposerRef.current?.text ?? "";
+      const res = await rpc.call("startCompanion", {
+        scopeKey,
+        mainThreadId: props.mainThreadId,
+        projectId: props.projectId,
+        sectionId: props.sectionId,
+        prompt:
+          "Прочитай последний ответ основного треда слева и объясни простыми словами, что изменилось и что лучше ответить дальше.",
+        mainDraftText: draftText,
+      });
+      writeCachedCompanion(scopeKey, res.companionThreadId);
+      setLocalOverride({ scopeKey, threadId: res.companionThreadId });
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPulling(false);
+    }
+  }, [props.mainThreadId, props.projectId, props.sectionId, pulling, rpc, scopeKey, starting]);
 
   const handleReset = useCallback(async () => {
     setHistoryOpen(false);
@@ -518,6 +543,17 @@ function ProfiEngineerSidebar(props: {
           <span className="pe-scope-pill">{props.mainThreadId ? "Сабтред чата" : "Новый тред"}</span>
         </div>
         <div className="pe-topbar-actions">
+          {props.mainThreadId && (
+            <button
+              type="button"
+              className="pe-pull-btn"
+              disabled={pulling || starting}
+              title="Подтянуть последний ответ из основного чата слева и разобрать простыми словами"
+              onClick={() => void handlePullLatest()}
+            >
+              {pulling ? "↻ Читаю…" : "↻ Ответ слева"}
+            </button>
+          )}
           <button
             type="button"
             className={`pe-call-btn ${isCallOpen ? "active" : ""}`}
