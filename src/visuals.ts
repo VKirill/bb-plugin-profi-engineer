@@ -104,53 +104,69 @@ export function matchBuiltinSvgKey(text: string): string | undefined {
 
 const imageCache = new Map<string, { imageUrl: string | null; caption: string | null }>();
 
-/** Fast, license-safe Wikimedia Commons thumbnail search for visual terminology lookup. */
+/** Fast, license-safe Wikipedia pageimages + Wikimedia Commons lookup for visual terms. */
 export async function searchWikimediaImage(query: string): Promise<{ imageUrl: string | null; caption: string | null }> {
   const q = query.trim();
   if (!q) return { imageUrl: null, caption: null };
   const cached = imageCache.get(q.toLowerCase());
   if (cached) return cached;
 
+  const headers = { "User-Agent": "bb-plugin-profi-engineer/0.1 (https://github.com/VKirill/bb-plugin-profi-engineer)" };
+
+  // 1) Try Wikipedia pageimages first (best encyclopedic diagrams & photos for concepts/terms)
+  for (const lang of ["en", "ru"]) {
+    try {
+      const wpUrl =
+        `https://${lang}.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrlimit=5` +
+        `&gsrsearch=${encodeURIComponent(q)}&prop=pageimages&piprop=thumbnail&pithumbsize=640`;
+      const resp = await fetch(wpUrl, { headers, signal: AbortSignal.timeout(4500) });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          query?: {
+            pages?: Record<string, { index?: number; title?: string; thumbnail?: { source?: string } }>;
+          };
+        };
+        const pages = Object.values(data.query?.pages ?? {}).sort((a, b) => (a.index ?? 99) - (b.index ?? 99));
+        for (const p of pages) {
+          if (p.thumbnail?.source) {
+            const result = { imageUrl: p.thumbnail.source, caption: p.title ?? q };
+            imageCache.set(q.toLowerCase(), result);
+            return result;
+          }
+        }
+      }
+    } catch {
+      // continue to fallback
+    }
+  }
+
+  // 2) Fallback: Wikimedia Commons file search
   try {
     const url =
       "https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrnamespace=6&gsrlimit=5" +
-      `&gsrsearch=${encodeURIComponent(q)}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=640`;
-    const resp = await fetch(url, {
-      headers: { "User-Agent": "bb-plugin-profi-engineer/0.1 (BB plugin visual reference)" },
-      signal: AbortSignal.timeout(4500),
-    });
-    if (!resp.ok) {
-      return { imageUrl: null, caption: null };
-    }
-    const data = (await resp.json()) as {
-      query?: {
-        pages?: Record<
-          string,
-          {
-            title?: string;
-            imageinfo?: Array<{
-              thumburl?: string;
-              url?: string;
-              mime?: string;
-            }>;
-          }
-        >;
+      `&gsrsearch=${encodeURIComponent(q)}&prop=imageinfo&iiprop=url|mime&iiurlwidth=640`;
+    const resp = await fetch(url, { headers, signal: AbortSignal.timeout(4500) });
+    if (resp.ok) {
+      const data = (await resp.json()) as {
+        query?: {
+          pages?: Record<string, { title?: string; imageinfo?: Array<{ thumburl?: string; url?: string; mime?: string }> }>;
+        };
       };
-    };
-    const pages = Object.values(data.query?.pages ?? {});
-    for (const p of pages) {
-      const info = p.imageinfo?.[0];
-      const mime = info?.mime ?? "";
-      const imgUrl = info?.thumburl ?? info?.url;
-      if (imgUrl && (mime.startsWith("image/jpeg") || mime.startsWith("image/png") || mime.startsWith("image/webp"))) {
-        const caption = (p.title ?? q).replace(/^File:/i, "").replace(/\.[^.]+$/, "");
-        const result = { imageUrl: imgUrl, caption };
-        imageCache.set(q.toLowerCase(), result);
-        return result;
+      const pages = Object.values(data.query?.pages ?? {});
+      for (const p of pages) {
+        const info = p.imageinfo?.[0];
+        const mime = info?.mime ?? "";
+        const imgUrl = info?.thumburl ?? info?.url;
+        if (imgUrl && (mime.startsWith("image/jpeg") || mime.startsWith("image/png") || mime.startsWith("image/webp"))) {
+          const caption = (p.title ?? q).replace(/^File:/i, "").replace(/\.[^.]+$/, "");
+          const result = { imageUrl: imgUrl, caption };
+          imageCache.set(q.toLowerCase(), result);
+          return result;
+        }
       }
     }
   } catch {
-    // Non-fatal: term cards still render cleanly without external image.
+    // Non-fatal
   }
 
   const empty = { imageUrl: null, caption: null };
