@@ -325,12 +325,12 @@ function ProfiEngineerSidebar(props: {
           if (last && last.role === role && last.text.length < 240) {
             return [...prev.slice(0, -1), { role, text: `${last.text} ${text}` }];
           }
-          return [...prev.slice(-8), { role, text }];
+          return [...prev, { role, text }];
         });
       },
       onDraftToMain: (prompt) => applyPromptToMain(prompt, false),
       onSendToMain: (prompt) => applyPromptToMain(prompt, true),
-      onVisualNote: (note) => setLiveNotes((prev) => [note, ...prev.slice(0, 4)]),
+      onVisualNote: (note) => setLiveNotes((prev) => [note, ...prev]),
     });
 
     callRef.current = controller;

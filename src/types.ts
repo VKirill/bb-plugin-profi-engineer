@@ -81,7 +81,7 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
       ? src.defaultSendMode
       : DEFAULT_PREFS.defaultSendMode;
   const limitNum = typeof src.contextMessagesLimit === "number" ? Math.round(src.contextMessagesLimit) : DEFAULT_PREFS.contextMessagesLimit;
-  const contextMessagesLimit = Number.isFinite(limitNum) ? Math.min(20, Math.max(3, limitNum)) : DEFAULT_PREFS.contextMessagesLimit;
+  const contextMessagesLimit = Number.isFinite(limitNum) && limitNum >= 1 ? limitNum : DEFAULT_PREFS.contextMessagesLimit;
 
   return {
     providerId,

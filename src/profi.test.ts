@@ -28,7 +28,7 @@ test("normalizePrefs falls back field-by-field without losing valid fields", () 
   assert.equal(res.voiceName, "Fenrir");
   assert.equal(res.autoOpenOnNewThread, true);
   assert.equal(res.defaultSendMode, "send");
-  assert.equal(res.contextMessagesLimit, 20);
+  assert.equal(res.contextMessagesLimit, 99);
   assert.equal(res.hasManualGeminiKey, true);
 });
 

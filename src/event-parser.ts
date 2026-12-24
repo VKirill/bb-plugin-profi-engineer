@@ -90,17 +90,17 @@ export function resolveVariantsInput(
           typeof (v as Record<string, unknown>).desc === "string" &&
           typeof (v as Record<string, unknown>).prompt === "string",
       );
-      if (clean.length < 2) {
-        return { ok: false, error: "variantsJson должен содержать минимум 2 варианта с полями title, desc, prompt." };
+      if (clean.length < 1) {
+        return { ok: false, error: "variantsJson должен содержать минимум 1 вариант с полями title, desc, prompt." };
       }
-      return { ok: true, value: clean.slice(0, 4) };
+      return { ok: true, value: clean };
     } catch (err) {
       return { ok: false, error: `Некорректный JSON в variantsJson: ${err instanceof Error ? err.message : String(err)}` };
     }
   }
   if (Array.isArray(variants)) {
     const clean = variants.filter((v): v is StyleVariant => Boolean(v) && typeof v === "object");
-    return { ok: true, value: clean.length > 0 ? clean.slice(0, 4) : undefined };
+    return { ok: true, value: clean.length > 0 ? clean : undefined };
   }
   return { ok: true, value: undefined };
 }
@@ -122,14 +122,14 @@ export function resolveTermsInput(
           typeof (t as Record<string, unknown>).name === "string" &&
           typeof (t as Record<string, unknown>).desc === "string",
       );
-      return { ok: true, value: clean.slice(0, 10) };
+      return { ok: true, value: clean };
     } catch (err) {
       return { ok: false, error: `Некорректный JSON в termsJson: ${err instanceof Error ? err.message : String(err)}` };
     }
   }
   if (Array.isArray(terms)) {
     const clean = terms.filter((t): t is TermItem => Boolean(t) && typeof t === "object");
-    return { ok: true, value: clean.length > 0 ? clean.slice(0, 10) : undefined };
+    return { ok: true, value: clean.length > 0 ? clean : undefined };
   }
   return { ok: true, value: undefined };
 }

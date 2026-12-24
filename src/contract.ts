@@ -209,7 +209,7 @@ export const rpcContract = defineRpcContract({
   },
   synthesizeTts: {
     input: z.object({
-      text: z.string().min(1).max(1600),
+      text: z.string().min(1),
     }),
     output: z.object({
       ok: z.boolean(),
@@ -220,7 +220,7 @@ export const rpcContract = defineRpcContract({
   },
   searchTermImage: {
     input: z.object({
-      query: z.string().min(2).max(120),
+      query: z.string().min(1),
     }),
     output: z.object({
       imageUrl: z.string().nullable(),

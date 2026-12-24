@@ -21,7 +21,7 @@ const COMPANION_PREFIX = "companion:";
 const HISTORY_PREFIX = "history:";
 const CARD_PREFIX = "card:";
 const MAX_CACHE_ENTRIES = 200;
-const MAX_HISTORY_ENTRIES = 30;
+const MAX_HISTORY_ENTRIES = 200;
 const ENV_CATALOG_TTL_MS = 60_000;
 
 interface StoredHistoryEntry {
@@ -231,13 +231,13 @@ export default async function plugin(bb: BbPluginApi) {
           bb.sdk.threads.list({
             parentThreadId: opts.mainThreadId,
             includeHidden: true,
-            limit: 30,
+            limit: 200,
           }),
           opts.projectId
             ? bb.sdk.threads.list({
                 projectId: opts.projectId,
                 includeHidden: true,
-                limit: 50,
+                limit: 200,
               })
             : Promise.resolve(null),
         ]);
@@ -247,7 +247,7 @@ export default async function plugin(bb: BbPluginApi) {
         const projectRes = await bb.sdk.threads.list({
           projectId: opts.projectId,
           includeHidden: true,
-          limit: 40,
+          limit: 200,
         });
         ingest(projectRes, null);
       }
@@ -294,7 +294,7 @@ export default async function plugin(bb: BbPluginApi) {
     description:
       "Читает последние сообщения основного рабочего треда слева, к которому привязан Профи Инженер. Используй, чтобы понять контекст задачи, переформулировать запрос или объяснить ответ рабочего агента простыми словами.",
     parameters: z.object({
-      limit: z.number().int().min(3).max(20).optional().describe("Сколько последних сообщений прочитать (по умолчанию из настроек, обычно 12)."),
+      limit: z.number().int().min(1).optional().describe("Сколько последних сообщений прочитать (по умолчанию из настроек, обычно 12)."),
     }),
     execute: async (params, ctx) => {
       const prefs = await readPrefs();
@@ -342,32 +342,29 @@ export default async function plugin(bb: BbPluginApi) {
       "Создаёт интерактивную UI-карточку в правом чате Профи Инженера: галерею визуальных стилей с мини-макетами (style-gallery), выбор терминов с картинками (term-picker), визуальную схему/макет (visual-card), сравнение Было→Стало (before-after), разбор критика (critic) или карточку отправки промпта в левый чат (prompt-bridge). ВАЖНО: при вызове через bb_call_tool передавай variantsJson / termsJson (JSON-строки), а не вложенные массивы объектов. Возвращает строку directive — ОБЯЗАТЕЛЬНО вставь её в свой ответ отдельной строкой без кавычек и бэктиков.",
     parameters: z.object({
       kind: z.enum(["style-gallery", "term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
-      title: z.string().min(1).max(140),
-      subtitle: z.string().max(220).optional(),
+      title: z.string().min(1),
+      subtitle: z.string().optional(),
       variantsJson: z
         .string()
-        .max(32000)
         .optional()
-        .describe("JSON-строка массива из 2–4 вариантов для kind='style-gallery': [{\"title\":\"...\",\"tag\":\"Рекомендую\",\"desc\":\"...\",\"recommended\":true,\"mockupHtml\":\"<!doctype html>...\",\"prompt\":\"...\"}]. Предпочтительный параметр при вызове через bb_call_tool."),
+        .describe("JSON-строка массива вариантов для kind='style-gallery': [{\"title\":\"...\",\"tag\":\"Рекомендую\",\"desc\":\"...\",\"recommended\":true,\"mockupHtml\":\"<!doctype html>...\",\"prompt\":\"...\"}]. Предпочтительный параметр при вызове через bb_call_tool."),
       variants: z
         .array(
           z.object({
             title: z.string().min(1),
-            tag: z.string().max(40).optional(),
+            tag: z.string().optional(),
             desc: z.string().min(1),
             recommended: z.boolean().optional(),
-            mockupHtml: z.string().max(8000).optional(),
+            mockupHtml: z.string().optional(),
             visualQuery: z.string().optional(),
             prompt: z.string().min(1),
           }),
         )
-        .min(2)
-        .max(4)
+        .min(1)
         .optional()
-        .describe("2–4 визуальных варианта для kind='style-gallery' (для прямых вызовов; через bb_call_tool используй variantsJson)."),
+        .describe("Визуальные варианты для kind='style-gallery' (для прямых вызовов; через bb_call_tool используй variantsJson)."),
       termsJson: z
         .string()
-        .max(16000)
         .optional()
         .describe("JSON-строка массива терминов для kind='term-picker': [{\"name\":\"...\",\"en\":\"...\",\"desc\":\"...\",\"recommended\":true,\"visualQuery\":\"...\"}]. Предпочтительный параметр при вызове через bb_call_tool."),
       terms: z
@@ -380,16 +377,15 @@ export default async function plugin(bb: BbPluginApi) {
             visualQuery: z.string().optional(),
           }),
         )
-        .max(10)
         .optional(),
       prompt: z.string().optional().describe("Готовый промпт для отправки в основной чат слева. В term-picker можно использовать плейсхолдер {{TERMS}}."),
       before: z.string().optional(),
       after: z.string().optional(),
       visualQuery: z.string().optional().describe("Запрос на английском для поиска фото-образца (для visual-card)."),
-      mockupHtml: z.string().max(12000).optional().describe("Самодостаточный HTML/CSS набросок макета для безопасного превью (только для visual-card)."),
+      mockupHtml: z.string().optional().describe("Самодостаточный HTML/CSS набросок макета для безопасного превью (только для visual-card)."),
       score: z.number().min(1).max(10).optional().describe("Оценка критика от 1 до 10."),
-      weaknesses: z.array(z.string()).max(5).optional().describe("До 5 конкретных слабых мест для карточки critic."),
-      speechText: z.string().max(1200).optional().describe("Короткий разговорный текст (2–4 фразы) для кнопки 1-клик озвучки через Gemini 3.8 TTS."),
+      weaknesses: z.array(z.string()).optional().describe("Конкретные слабые места для карточки critic."),
+      speechText: z.string().optional().describe("Разговорный текст для кнопки 1-клик озвучки через Gemini 3.8 TTS."),
     }),
     execute: async (params) => {
       const variantsRes = resolveVariantsInput(params.variants, params.variantsJson);
