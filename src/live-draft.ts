@@ -1,6 +1,6 @@
 /**
- * Pure state helpers for Live Call draft preservation, manual-edit safety,
- * and idempotent note submission — shared by `app.tsx` and unit tests.
+ * Pure state helpers for exact main-composer targeting, Live Call draft preservation,
+ * manual-edit safety, and idempotent note submission — shared by `app.tsx`, `cards.tsx`, and tests.
  */
 
 export const PROFI_DRAFT_KEY_PREFIX = "profi-engineer:";
@@ -10,7 +10,12 @@ export interface ComposerSlotLike {
   scope: { kind: "thread"; threadId: string } | { kind: string; threadId?: string };
 }
 
-/** Finds the left/main composer pinned to exact `mainThreadId` when available (never the companion's own composer). */
+/**
+ * Finds the left/main composer pinned strictly to `mainThreadId` when specified
+ * (never falls back to an unrelated thread when the target composer is absent).
+ * Legacy cards without `mainThreadId` (`undefined`) fall back only when there is
+ * a single unambiguous non-companion composer.
+ */
 export function selectMainComposer<T extends ComposerSlotLike>(
   composers: readonly T[],
   companionThreadId?: string | null,
@@ -21,18 +26,28 @@ export function selectMainComposer<T extends ComposerSlotLike>(
     (c.scope.kind === "thread" && Boolean(companionThreadId) && c.scope.threadId === companionThreadId);
 
   const candidates = composers.filter((c) => !isOwnComposer(c));
+
   if (typeof mainThreadId === "string" && mainThreadId) {
-    const exact = candidates.find((c) => c.scope.kind === "thread" && c.scope.threadId === mainThreadId);
-    if (exact) return exact;
-  } else if (mainThreadId === null) {
-    const newThread = candidates.find((c) => c.scope.kind === "new-thread");
-    if (newThread) return newThread;
+    return candidates.find((c) => c.scope.kind === "thread" && c.scope.threadId === mainThreadId) ?? null;
   }
-  const mainThread = candidates.find((c) => c.scope.kind === "thread");
-  if (mainThread) return mainThread;
-  const newThread = candidates.find((c) => c.scope.kind === "new-thread");
-  if (newThread) return newThread;
-  return candidates[0] ?? null;
+
+  if (mainThreadId === null) {
+    return candidates.find((c) => c.scope.kind === "new-thread") ?? null;
+  }
+
+  // Legacy cards without mainThreadId (undefined): allow fallback only when unambiguous.
+  if (candidates.length === 1) {
+    return candidates[0] ?? null;
+  }
+  const threadCandidates = candidates.filter((c) => c.scope.kind === "thread");
+  if (threadCandidates.length === 1) {
+    return threadCandidates[0] ?? null;
+  }
+  const newThreadCandidates = candidates.filter((c) => c.scope.kind === "new-thread");
+  if (newThreadCandidates.length === 1 && threadCandidates.length === 0) {
+    return newThreadCandidates[0] ?? null;
+  }
+  return null;
 }
 
 export interface LiveComposerLike {
@@ -42,10 +57,12 @@ export interface LiveComposerLike {
 }
 
 export interface LiveDraftState {
-  /** User's original composer text captured ONCE before the first AI insertion. */
+  /** User's original composer text captured before the current AI drafting sequence. */
   originalUserDraft: string | null;
   /** Last prompt inserted by the AI into the composer. */
   lastInsertedPrompt: string | null;
+  /** ID of the single currently active unsent voice draft note whose text is live in the composer. */
+  activeNoteId: string | null;
 }
 
 export interface LiveActionResult {
@@ -55,18 +72,46 @@ export interface LiveActionResult {
 }
 
 export function createInitialLiveDraftState(): LiveDraftState {
-  return { originalUserDraft: null, lastInsertedPrompt: null };
+  return { originalUserDraft: null, lastInsertedPrompt: null, activeNoteId: null };
 }
 
 /**
- * Inserts an AI-generated draft into the composer while preserving the user's
- * original pre-call text across multiple consecutive AI draft updates.
+ * Reconciles draft state with the live composer text: if the composer became empty
+ * after an AI insertion (e.g. user clicked BB's native Send button or cleared it),
+ * treat the active AI draft as completed and clear activeNoteId/undo state.
+ */
+export function reconcileDraftStateWithComposer(
+  state: LiveDraftState,
+  composerText: string,
+): LiveDraftState {
+  if (state.lastInsertedPrompt !== null && composerText.trim().length === 0) {
+    return createInitialLiveDraftState();
+  }
+  return state;
+}
+
+/**
+ * Inserts a non-empty AI-generated draft into the composer while preserving the user's
+ * original pre-AI text across consecutive AI updates. If the user manually changed or
+ * cleared the composer since `lastInsertedPrompt`, the current text becomes the new
+ * undo point so manual user text is never lost.
  */
 export function applyAiDraftToComposer(
   state: LiveDraftState,
   composer: LiveComposerLike | null,
   prompt: string,
+  noteId?: string,
 ): { nextState: LiveDraftState; result: LiveActionResult } {
+  const cleanPrompt = prompt.trim();
+  if (!cleanPrompt) {
+    return {
+      nextState: state,
+      result: {
+        ok: false,
+        message: "Error: empty prompt rejected; existing composer text was NOT modified.",
+      },
+    };
+  }
   if (!composer) {
     return {
       nextState: state,
@@ -76,32 +121,54 @@ export function applyAiDraftToComposer(
       },
     };
   }
+
   const currentText = composer.text ?? "";
-  const originalUserDraft = state.originalUserDraft === null ? currentText : state.originalUserDraft;
-  composer.replace(prompt);
+  // Preserve originalUserDraft across consecutive AI revisions (when composer still holds
+  // lastInsertedPrompt). If no previous AI draft is active or the user replaced it with
+  // fresh text after submitting/clearing, capture the current text as the new undo point.
+  const isConsecutiveAiUpdate =
+    state.originalUserDraft !== null &&
+    state.lastInsertedPrompt !== null &&
+    currentText === state.lastInsertedPrompt;
+
+  const originalUserDraft = isConsecutiveAiUpdate ? state.originalUserDraft : currentText;
+
+  composer.replace(cleanPrompt);
   return {
     nextState: {
       originalUserDraft,
-      lastInsertedPrompt: prompt,
+      lastInsertedPrompt: cleanPrompt,
+      activeNoteId: noteId ?? state.activeNoteId,
     },
     result: {
       ok: true,
-      message: "Prompt inserted into the left composer for review (original user draft preserved for undo).",
+      message: "Prompt inserted into the left composer for review (user draft preserved for undo).",
     },
   };
 }
 
 /**
- * Submits either the live composer text (preserving any manual edits the user
- * made after the AI drafted!) or falls back to `prompt` when the composer is empty
- * or when `preferProvidedPrompt` is true (direct voice `send_to_main_chat`).
+ * Submits the active voice draft (preserving manual edits made in the left composer)
+ * or a direct voice `send_to_main_chat` prompt. Refuses to submit if `preserveComposerEdits`
+ * is true and the composer is empty (user already sent or cleared it) or if the note
+ * is no longer the active note.
  */
 export async function submitLivePrompt(
   state: LiveDraftState,
   composer: LiveComposerLike | null,
   prompt: string,
-  opts: { preserveComposerEdits: boolean },
+  opts: { preserveComposerEdits: boolean; noteId?: string },
 ): Promise<{ nextState: LiveDraftState; result: LiveActionResult }> {
+  const cleanPrompt = prompt.trim();
+  if (!opts.preserveComposerEdits && !cleanPrompt) {
+    return {
+      nextState: state,
+      result: {
+        ok: false,
+        message: "Error: empty prompt rejected; nothing was sent.",
+      },
+    };
+  }
   if (!composer) {
     return {
       nextState: state,
@@ -112,13 +179,32 @@ export async function submitLivePrompt(
     };
   }
 
+  if (opts.preserveComposerEdits && opts.noteId && state.activeNoteId !== opts.noteId) {
+    return {
+      nextState: state,
+      result: {
+        ok: false,
+        message: "Этот черновик уже не активен в поле ввода — сначала подставьте его обратно.",
+      },
+    };
+  }
+
   const currentText = (composer.text ?? "").trim();
-  const originalUserDraft = state.originalUserDraft === null ? (composer.text ?? "") : state.originalUserDraft;
+  if (opts.preserveComposerEdits && currentText.length === 0) {
+    return {
+      nextState: createInitialLiveDraftState(),
+      result: {
+        ok: false,
+        message: "Поле ввода слева уже пустое (возможно, сообщение уже отправлено).",
+      },
+    };
+  }
 
-  const textToSend =
-    opts.preserveComposerEdits && currentText.length > 0 ? (composer.text ?? "") : prompt;
+  const textToSend = opts.preserveComposerEdits ? (composer.text ?? "") : cleanPrompt;
+  const originalUserDraft =
+    state.originalUserDraft === null ? (composer.text ?? "") : state.originalUserDraft;
 
-  if (!opts.preserveComposerEdits || currentText.length === 0) {
+  if (!opts.preserveComposerEdits) {
     composer.replace(textToSend);
   }
 
@@ -137,6 +223,7 @@ export async function submitLivePrompt(
       nextState: {
         originalUserDraft,
         lastInsertedPrompt: textToSend,
+        activeNoteId: opts.noteId ?? state.activeNoteId,
       },
       result: {
         ok: false,

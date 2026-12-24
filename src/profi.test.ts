@@ -16,6 +16,7 @@ import { buildLiveSystemInstruction, normalizeLiveModelPath } from "./gemini.ts"
 import {
   applyAiDraftToComposer,
   createInitialLiveDraftState,
+  reconcileDraftStateWithComposer,
   restoreOriginalUserDraft,
   selectMainComposer,
   submitLivePrompt,
@@ -352,40 +353,87 @@ test("Live call draft preserves user original draft across multiple AI drafts, k
   let state = createInitialLiveDraftState();
 
   // 1. Two consecutive AI drafts must NOT overwrite originalUserDraft
-  let step = applyAiDraftToComposer(state, composer, "voice v1");
+  let step = applyAiDraftToComposer(state, composer, "voice v1", "n1");
   state = step.nextState;
   assert.equal(step.result.ok, true);
   assert.equal(composer.text, "voice v1");
+  assert.equal(state.activeNoteId, "n1");
 
-  step = applyAiDraftToComposer(state, composer, "voice v2");
+  step = applyAiDraftToComposer(state, composer, "voice v2", "n2");
   state = step.nextState;
   assert.equal(composer.text, "voice v2");
   assert.equal(state.originalUserDraft, "мой исходный черновик");
+  assert.equal(state.activeNoteId, "n2");
 
-  // 2. Undo restores the user's true original draft (not voice v1!)
+  // 1b. Clicking Send on stale note n1 while n2 is active MUST be rejected (prevents wrong-version / double send)
+  const staleRes = await submitLivePrompt(state, composer, "voice v1", {
+    preserveComposerEdits: true,
+    noteId: "n1",
+  });
+  assert.equal(staleRes.result.ok, false);
+  assert.equal(submitted.length, 0);
+
+  // 1c. Empty voice draft is rejected without wiping composer
+  const emptyRes = applyAiDraftToComposer(state, composer, "   ", "n_empty");
+  assert.equal(emptyRes.result.ok, false);
+  assert.equal(composer.text, "voice v2");
+
+  // 2. Undo restores the user's true original draft (not voice v1!) and clears activeNoteId
   const undone = restoreOriginalUserDraft(state, composer);
   state = undone.nextState;
   assert.equal(undone.restored, true);
   assert.equal(composer.text, "мой исходный черновик");
+  assert.equal(state.activeNoteId, null);
+
+  // 2b. Clicking Send on old note n2 after Undo MUST NOT send user's restored original draft
+  const afterUndoSend = await submitLivePrompt(state, composer, "voice v2", {
+    preserveComposerEdits: true,
+    noteId: "n2",
+  });
+  assert.equal(afterUndoSend.result.ok, false);
+  assert.equal(submitted.length, 0);
 
   // 3. AI drafts v1 -> user manually edits composer to v2 -> Send button submits manual edit v2!
-  state = applyAiDraftToComposer(state, composer, "voice v1").nextState;
+  state = applyAiDraftToComposer(state, composer, "voice v1", "n3").nextState;
   composer.text = "manually edited v2";
-  const sent = await submitLivePrompt(state, composer, "voice v1", { preserveComposerEdits: true });
+  const sent = await submitLivePrompt(state, composer, "voice v1", {
+    preserveComposerEdits: true,
+    noteId: "n3",
+  });
   state = sent.nextState;
   assert.equal(sent.result.ok, true);
   assert.equal(sent.result.submittedText, "manually edited v2");
   assert.deepEqual(submitted, ["manually edited v2"]);
 
-  // 4. Submit failure returns ok=false (so LiveNote never shows "Отправлено")
+  // 4. Native BB submit clears composer -> reconcile resets state; new user text becomes new undo point
+  state = applyAiDraftToComposer(state, composer, "voice v3", "n4").nextState;
+  composer.text = ""; // user clicked native BB Send
+  state = reconcileDraftStateWithComposer(state, composer.text);
+  assert.equal(state.activeNoteId, null);
+  const doubleSendAfterNative = await submitLivePrompt(state, composer, "voice v3", {
+    preserveComposerEdits: true,
+    noteId: "n4",
+  });
+  assert.equal(doubleSendAfterNative.result.ok, false);
+
+  composer.text = "новый текст пользователя";
+  state = applyAiDraftToComposer(state, composer, "voice v4", "n5").nextState;
+  const undoneNew = restoreOriginalUserDraft(state, composer);
+  state = undoneNew.nextState;
+  assert.equal(composer.text, "новый текст пользователя");
+
+  // 5. Submit failure returns ok=false (so LiveNote never shows "Отправлено")
   shouldFailSubmit = true;
   composer.text = "draft before fail";
-  const failed = await submitLivePrompt(state, composer, "voice fail prompt", { preserveComposerEdits: false });
+  const failed = await submitLivePrompt(state, composer, "voice fail prompt", {
+    preserveComposerEdits: false,
+    noteId: "n6",
+  });
   assert.equal(failed.result.ok, false);
   assert.ok(failed.result.message.includes("offline"));
 });
 
-test("selectMainComposer targets exact mainThreadId even when other thread composers appear first", () => {
+test("selectMainComposer targets exact mainThreadId and returns null when target thread is absent", () => {
   const composers = [
     { key: "t:thr_B", scope: { kind: "thread" as const, threadId: "thr_B" } },
     { key: "t:thr_A", scope: { kind: "thread" as const, threadId: "thr_A" } },
@@ -394,6 +442,18 @@ test("selectMainComposer targets exact mainThreadId even when other thread compo
   ];
   assert.equal(selectMainComposer(composers, "thr_comp", "thr_A")?.key, "t:thr_A");
   assert.equal(selectMainComposer(composers, "thr_comp", null)?.key, "new-thread:proj_1");
+
+  // P0: target thr_A missing while thr_B is mounted -> MUST return null (never thr_B!)
+  const onlyB = [
+    { key: "t:thr_B", scope: { kind: "thread" as const, threadId: "thr_B" } },
+    { key: "t:thr_comp", scope: { kind: "thread" as const, threadId: "thr_comp" } },
+  ];
+  assert.equal(selectMainComposer(onlyB, "thr_comp", "thr_A"), null);
+  assert.equal(selectMainComposer(onlyB, "thr_comp", null), null);
+
+  // Legacy card (undefined): unambiguous single thread -> ok; two ambiguous threads -> null
+  assert.equal(selectMainComposer(onlyB, "thr_comp", undefined)?.key, "t:thr_B");
+  assert.equal(selectMainComposer(composers, "thr_comp", undefined), null);
 });
 
 // ==================== REAL SERVER.TS INTEGRATION TESTS ====================

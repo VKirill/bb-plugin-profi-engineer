@@ -19,8 +19,8 @@ export interface LiveCallCallbacks {
   onStatus: (status: LiveCallStatus, message?: string) => void;
   onAudioLevel: (level: number) => void;
   onTranscript: (role: "user" | "agent", text: string) => void;
-  onDraftToMain: (prompt: string, summary: string, terms: string[]) => Promise<LiveActionResult>;
-  onSendToMain: (prompt: string, summary: string) => Promise<LiveActionResult>;
+  onDraftToMain: (prompt: string, summary: string, terms: string[], noteId: string) => Promise<LiveActionResult>;
+  onSendToMain: (prompt: string, summary: string, noteId: string) => Promise<LiveActionResult>;
   onVisualNote: (note: LiveVisualNote) => void;
 }
 
@@ -243,10 +243,11 @@ export class GeminiLiveCall {
                 const prompt = String(args.prompt ?? "").trim();
                 const summary = String(args.summary ?? "Черновик промпта");
                 const terms = Array.isArray(args.terms) ? args.terms.map(String) : [];
-                const res = await this.callbacks.onDraftToMain(prompt, summary, terms);
+                const noteId = `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+                const res = await this.callbacks.onDraftToMain(prompt, summary, terms, noteId);
                 resultText = res.message;
                 this.callbacks.onVisualNote({
-                  id: `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  id: noteId,
                   title: res.ok ? `Черновик: ${summary}` : `Ошибка черновика: ${summary}`,
                   terms,
                   prompt: res.ok ? prompt : undefined,
@@ -255,13 +256,14 @@ export class GeminiLiveCall {
               } else if (fc.name === "send_to_main_chat") {
                 const prompt = String(args.prompt ?? "").trim();
                 const summary = String(args.summary ?? "Отправлено агенту");
-                const res = await this.callbacks.onSendToMain(prompt, summary);
+                const noteId = `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+                const res = await this.callbacks.onSendToMain(prompt, summary, noteId);
                 resultText = res.message;
                 this.callbacks.onVisualNote({
-                  id: `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                  id: noteId,
                   title: res.ok ? `Отправлено: ${summary}` : `Не отправлено: ${summary}`,
                   terms: [],
-                  prompt,
+                  prompt: prompt || undefined,
                   sent: res.ok,
                 });
               } else if (fc.name === "show_visual_note") {

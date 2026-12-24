@@ -29,6 +29,7 @@ import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-
 import {
   applyAiDraftToComposer,
   createInitialLiveDraftState,
+  reconcileDraftStateWithComposer,
   restoreOriginalUserDraft,
   submitLivePrompt,
   type LiveActionResult,
@@ -173,25 +174,48 @@ function ProfiEngineerSidebar(props: {
   const mainComposerRef = useRef(mainComposer);
   mainComposerRef.current = mainComposer;
 
-  // Debounced live sync of left composer draft into companion metadata so
-  // profi_read_main_thread stays up to date across multi-turn ThreadChat sessions.
+  // Reconcile active voice draft when user manually submits or clears the left composer via BB.
   const mainDraftText = mainComposer?.text ?? "";
+  useEffect(() => {
+    const reconciled = reconcileDraftStateWithComposer(liveDraftStateRef.current, mainDraftText);
+    if (reconciled !== liveDraftStateRef.current) {
+      liveDraftStateRef.current = reconciled;
+      setLiveDraftState(reconciled);
+    }
+  }, [mainDraftText]);
+
+  // Debounced live sync of left composer draft into companion metadata (marks synced only after res.ok, with 1 retry).
   const lastSyncedDraftRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!companionId) {
+    if (!companionId || !mainComposer) {
       lastSyncedDraftRef.current = null;
       return;
     }
     const key = `${companionId}:${mainDraftText}`;
     if (lastSyncedDraftRef.current === key) return;
-    const timer = window.setTimeout(() => {
-      lastSyncedDraftRef.current = key;
-      void rpc
-        .call("syncMainDraft", { companionThreadId: companionId, mainDraftText })
-        .catch(() => undefined);
-    }, 1200);
-    return () => window.clearTimeout(timer);
-  }, [companionId, mainDraftText, rpc]);
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    const syncOnce = async (allowRetry: boolean) => {
+      try {
+        const res = await rpc.call("syncMainDraft", { companionThreadId: companionId, mainDraftText });
+        if (!cancelled && res.ok) {
+          lastSyncedDraftRef.current = key;
+          return;
+        }
+      } catch {
+        // retry once below
+      }
+      if (!cancelled && allowRetry) {
+        retryTimer = window.setTimeout(() => void syncOnce(false), 3000);
+      }
+    };
+    const timer = window.setTimeout(() => void syncOnce(true), 1200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [companionId, mainComposer, mainDraftText, rpc]);
 
   useEffect(() => {
     return () => {
@@ -317,11 +341,12 @@ function ProfiEngineerSidebar(props: {
     };
   }, []);
 
-  const draftPromptToMain = useCallback(async (prompt: string): Promise<LiveActionResult> => {
+  const draftPromptToMain = useCallback(async (prompt: string, noteId?: string): Promise<LiveActionResult> => {
     const { nextState, result } = applyAiDraftToComposer(
       liveDraftStateRef.current,
       toLiveComposer(),
       prompt,
+      noteId,
     );
     liveDraftStateRef.current = nextState;
     setLiveDraftState(nextState);
@@ -329,12 +354,12 @@ function ProfiEngineerSidebar(props: {
   }, [toLiveComposer]);
 
   const sendPromptToMain = useCallback(
-    async (prompt: string, preserveComposerEdits: boolean): Promise<LiveActionResult> => {
+    async (prompt: string, preserveComposerEdits: boolean, noteId?: string): Promise<LiveActionResult> => {
       const { nextState, result } = await submitLivePrompt(
         liveDraftStateRef.current,
         toLiveComposer(),
         prompt,
-        { preserveComposerEdits },
+        { preserveComposerEdits, noteId },
       );
       liveDraftStateRef.current = nextState;
       setLiveDraftState(nextState);
@@ -345,10 +370,10 @@ function ProfiEngineerSidebar(props: {
 
   const handleSendLiveNote = useCallback(
     async (note: LiveVisualNote) => {
-      if (!note.prompt || note.sent || sendingNoteId) return;
+      if (!note.prompt || note.sent || sendingNoteId || liveDraftStateRef.current.activeNoteId !== note.id) return;
       setSendingNoteId(note.id);
       try {
-        const res = await sendPromptToMain(note.prompt, true);
+        const res = await sendPromptToMain(note.prompt, true, note.id);
         if (res.ok) {
           setLiveNotes((prev) =>
             prev.map((item) =>
@@ -357,7 +382,7 @@ function ProfiEngineerSidebar(props: {
                     ...item,
                     sent: true,
                     prompt: res.submittedText ?? item.prompt,
-                    title: item.title.replace(/^Черновик:/, "Отправлено:"),
+                    title: item.title.replace(/^(Черновик|Не отправлено):/, "Отправлено:"),
                   }
                 : item,
             ),
@@ -370,6 +395,15 @@ function ProfiEngineerSidebar(props: {
       }
     },
     [sendPromptToMain, sendingNoteId],
+  );
+
+  const handleLoadOldNote = useCallback(
+    async (note: LiveVisualNote) => {
+      if (!note.prompt) return;
+      const res = await draftPromptToMain(note.prompt, note.id);
+      if (!res.ok) setCallMessage(res.message);
+    },
+    [draftPromptToMain],
   );
 
   const undoLiveDraft = useCallback(() => {
@@ -390,6 +424,10 @@ function ProfiEngineerSidebar(props: {
     setCallStatus("connecting");
     setCallMessage("Подключаю голосовой канал Gemini Live…");
     setTranscript([]);
+    setLiveNotes([]);
+    const freshDraftState = createInitialLiveDraftState();
+    liveDraftStateRef.current = freshDraftState;
+    setLiveDraftState(freshDraftState);
 
     const draftText = mainComposerRef.current?.text ?? "";
     const [session, { GeminiLiveCall: LiveCallCtor }] = await Promise.all([
@@ -428,16 +466,16 @@ function ProfiEngineerSidebar(props: {
           return [...prev, { role, text }];
         });
       },
-      onDraftToMain: (prompt) => draftPromptToMain(prompt),
-      onSendToMain: async (prompt) => {
+      onDraftToMain: (prompt, _summary, _terms, noteId) => draftPromptToMain(prompt, noteId),
+      onSendToMain: async (prompt, _summary, noteId) => {
         if (effectiveSendMode !== "send") {
-          const res = await draftPromptToMain(prompt);
+          const res = await draftPromptToMain(prompt, noteId);
           return {
             ok: false,
             message: `${res.message} Draft-only safety mode is enabled: tell the user to click 'Отправить слева' to submit.`,
           };
         }
-        return sendPromptToMain(prompt, false);
+        return sendPromptToMain(prompt, false, noteId);
       },
       onVisualNote: (note) => setLiveNotes((prev) => [note, ...prev]),
     });
@@ -590,39 +628,68 @@ function ProfiEngineerSidebar(props: {
 
           {liveNotes.length > 0 && (
             <div className="pe-live-notes">
-              {liveNotes.map((n) => (
-                <div key={n.id} className="pe-live-note">
-                  <strong>{n.title}</strong>
-                  {n.terms.length > 0 && (
-                    <div className="pe-live-terms">
-                      {n.terms.map((t, i) => (
-                        <span key={i} className="pe-term-chip">{t}</span>
-                      ))}
-                    </div>
-                  )}
-                  {n.before && <div style={{ opacity: 0.7, textDecoration: "line-through" }}>{n.before}</div>}
-                  {n.after && <div style={{ color: "#34d399" }}>{n.after}</div>}
-                  {n.prompt && !n.sent && (
-                    <div style={{ display: "flex", gap: "8px", marginTop: "6px" }}>
-                      <button
-                        type="button"
-                        className="pe-link-btn"
-                        disabled={sendingNoteId !== null}
-                        onClick={() => void handleSendLiveNote(n)}
-                      >
-                        {sendingNoteId === n.id ? "Отправляю…" : "⚡ Отправить слева"}
-                      </button>
-                      {liveDraftState.originalUserDraft !== null && (
-                        <button type="button" className="pe-link-btn" onClick={undoLiveDraft}>
-                          ↩ Вернуть мой черновик
+              {liveNotes.map((n) => {
+                const isActiveDraft = !n.sent && Boolean(n.prompt) && liveDraftState.activeNoteId === n.id;
+                return (
+                  <div key={n.id} className="pe-live-note">
+                    <strong>{n.title}</strong>
+                    {n.terms.length > 0 && (
+                      <div className="pe-live-terms">
+                        {n.terms.map((t, i) => (
+                          <span key={i} className="pe-term-chip">{t}</span>
+                        ))}
+                      </div>
+                    )}
+                    {n.before && <div style={{ opacity: 0.7, textDecoration: "line-through" }}>{n.before}</div>}
+                    {n.after && <div style={{ color: "#34d399" }}>{n.after}</div>}
+                    {isActiveDraft && (
+                      <div style={{ display: "flex", gap: "8px", marginTop: "6px" }}>
+                        <button
+                          type="button"
+                          className="pe-link-btn"
+                          disabled={sendingNoteId !== null}
+                          onClick={() => void handleSendLiveNote(n)}
+                        >
+                          {sendingNoteId === n.id ? "Отправляю…" : "⚡ Отправить слева"}
                         </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ))}
+                        {liveDraftState.originalUserDraft !== null && (
+                          <button type="button" className="pe-link-btn" onClick={undoLiveDraft}>
+                            ↩ Вернуть мой черновик
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {!isActiveDraft && !n.sent && n.prompt && (
+                      <div style={{ display: "flex", gap: "8px", marginTop: "6px" }}>
+                        <button
+                          type="button"
+                          className="pe-link-btn"
+                          onClick={() => void handleLoadOldNote(n)}
+                        >
+                          ↩ Подставить этот вариант
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
+        </div>
+      )}
+
+      {!isCallOpen && liveDraftState.originalUserDraft !== null && (
+        <div className="pe-status-row" style={{ padding: "6px 12px" }}>
+          <span>Голосовой черновик в поле слева</span>
+          <button type="button" className="pe-link-btn" onClick={undoLiveDraft}>
+            ↩ Вернуть мой черновик
+          </button>
+        </div>
+      )}
+
+      {startError && (
+        <div className="pe-starter-error" style={{ margin: "6px 12px 0" }}>
+          {startError}
         </div>
       )}
 
@@ -687,8 +754,6 @@ function ProfiEngineerSidebar(props: {
                 </button>
               </div>
             </div>
-
-            {startError && <div className="pe-starter-error">{startError}</div>}
 
             <div className="pe-starter-native-wrap">
               <NewThreadComposer
