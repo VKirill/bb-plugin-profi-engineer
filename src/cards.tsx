@@ -224,59 +224,62 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         )}
       </div>
 
-      {/* STYLE GALLERY */}
-      {card.kind === "style-gallery" && card.variants && card.variants.length > 0 && (
-        <div className="pe-style-grid">
-          {card.variants.map((v, idx) => {
-            const active = idx === selectedVariantIdx;
-            const svg = v.svgKey ? BUILTIN_SVGS[v.svgKey] : undefined;
-            return (
-              <div
-                key={`${v.title}-${idx}`}
-                role="button"
-                tabIndex={0}
-                className={`pe-style-card ${active ? "active" : ""}`}
-                onClick={() => setSelectedVariantIdx(idx)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    setSelectedVariantIdx(idx);
-                  }
-                }}
-              >
-                {v.mockupHtml ? (
-                  <div className="pe-style-preview">
-                    <iframe
-                      className="pe-style-frame"
-                      sandbox=""
-                      title={v.title}
-                      srcDoc={v.mockupHtml}
-                    />
+      {/* STYLE GALLERY (visual 2x2 grid when variants carry visuals; clean 1-col radio choices otherwise) */}
+      {card.kind === "style-gallery" && card.variants && card.variants.length > 0 && (() => {
+        const hasVisuals = card.variants.some((v) => Boolean(v.mockupHtml || v.svgKey || v.imageUrl));
+        return (
+          <div className={`pe-style-grid ${hasVisuals ? "" : "pe-text-choices"}`}>
+            {card.variants.map((v, idx) => {
+              const active = idx === selectedVariantIdx;
+              const svg = v.svgKey ? BUILTIN_SVGS[v.svgKey] : undefined;
+              return (
+                <div
+                  key={`${v.title}-${idx}`}
+                  role="button"
+                  tabIndex={0}
+                  className={`pe-style-card ${active ? "active" : ""}`}
+                  onClick={() => setSelectedVariantIdx(idx)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedVariantIdx(idx);
+                    }
+                  }}
+                >
+                  {v.mockupHtml ? (
+                    <div className="pe-style-preview">
+                      <iframe
+                        className="pe-style-frame"
+                        sandbox=""
+                        title={v.title}
+                        srcDoc={v.mockupHtml}
+                      />
+                    </div>
+                  ) : svg ? (
+                    <div className="pe-style-preview">
+                      <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
+                    </div>
+                  ) : v.imageUrl ? (
+                    <div className="pe-style-preview">
+                      <img className="pe-style-img" src={v.imageUrl} alt={v.title} loading="lazy" />
+                    </div>
+                  ) : null}
+                  <div className="pe-style-body">
+                    <div className="pe-style-head">
+                      <span className="pe-radio">{active ? "●" : ""}</span>
+                      <span className="pe-style-title">{v.title}</span>
+                      {(v.tag || v.recommended) && (
+                        <span className="pe-rec-tag">{v.tag ?? "Рекомендую"}</span>
+                      )}
+                    </div>
+                    <div className="pe-style-desc">{v.desc}</div>
                   </div>
-                ) : svg ? (
-                  <div className="pe-style-preview">
-                    <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
-                  </div>
-                ) : v.imageUrl ? (
-                  <div className="pe-style-preview">
-                    <img className="pe-style-img" src={v.imageUrl} alt={v.title} loading="lazy" />
-                  </div>
-                ) : null}
-                <div className="pe-style-body">
-                  <div className="pe-style-head">
-                    <span className="pe-radio">{active ? "●" : ""}</span>
-                    <span className="pe-style-title">{v.title}</span>
-                    {(v.tag || v.recommended) && (
-                      <span className="pe-rec-tag">{v.tag ?? "Рекомендую"}</span>
-                    )}
-                  </div>
-                  <div className="pe-style-desc">{v.desc}</div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+              );
+            })}
+          </div>
+        );
+      })()}
 
       {/* TERM PICKER */}
       {card.kind === "term-picker" && card.terms && (

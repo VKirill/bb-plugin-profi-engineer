@@ -69,6 +69,7 @@ test("buildCompanionInstructions strictly forbids executing tasks and requires p
   assert.ok(linkedInstr.includes("thr_abc123"));
   assert.ok(linkedInstr.includes("profi_read_main_thread"));
   assert.ok(linkedInstr.includes("style-gallery"));
+  assert.ok(linkedInstr.includes("НЕ рисуй бессмысленные декоративные HTML-баннеры"));
 });
 
 test("skills/profi-engineer/SKILL.md has valid BB YAML frontmatter", () => {

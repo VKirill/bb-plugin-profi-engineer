@@ -489,6 +489,11 @@
   gap: 8px;
 }
 
+.pe-style-grid.pe-text-choices {
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
 @media (max-width: 460px) {
   .pe-style-grid {
     grid-template-columns: 1fr;
