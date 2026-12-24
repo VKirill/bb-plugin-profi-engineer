@@ -37,6 +37,11 @@ import {
   type LiveComposerLike,
   type LiveDraftState,
 } from "./src/live-draft";
+import {
+  buildDraftCritiquePrompt,
+  buildSmartPullAction,
+  formatDraftPreview,
+} from "./src/smart-actions";
 
 const TAB_ID = "profi-engineer";
 const ICON_NAME = "profi-engineer";
@@ -196,6 +201,10 @@ function ProfiEngineerSidebar(props: {
 
   // Reconcile active voice draft when user manually submits or clears the left composer via BB.
   const mainDraftText = mainComposer?.text ?? "";
+  const smartAction = useMemo(
+    () => buildSmartPullAction({ mainThreadId: props.mainThreadId, mainDraftText }),
+    [props.mainThreadId, mainDraftText],
+  );
   useEffect(() => {
     const reconciled = reconcileDraftStateWithComposer(liveDraftStateRef.current, mainDraftText);
     if (reconciled !== liveDraftStateRef.current) {
@@ -359,18 +368,21 @@ function ProfiEngineerSidebar(props: {
   }, [companionId, rpc, savingPersona, scopeKey]);
 
   const handlePullLatest = useCallback(async () => {
-    if (!props.mainThreadId || pulling || starting) return;
+    const draftText = mainComposerRef.current?.text ?? "";
+    const action = buildSmartPullAction({
+      mainThreadId: props.mainThreadId,
+      mainDraftText: draftText,
+    });
+    if ((!props.mainThreadId && !action.hasDraft) || pulling || starting) return;
     setPulling(true);
     setStartError(null);
     try {
-      const draftText = mainComposerRef.current?.text ?? "";
       const res = await rpc.call("startCompanion", {
         scopeKey,
         mainThreadId: props.mainThreadId,
         projectId: props.projectId,
         sectionId: props.sectionId,
-        prompt:
-          "Прочитай последний ответ основного треда слева и объясни простыми словами, что изменилось и что лучше ответить дальше.",
+        prompt: action.prompt,
         mainDraftText: draftText,
       });
       writeCachedCompanion(scopeKey, res.companionThreadId);
@@ -811,51 +823,117 @@ function ProfiEngineerSidebar(props: {
           ) : (
             <div className="pe-starter">
               <div className="pe-starter-hero">
-                <div className="pe-starter-h">Обсудим задачу до отправки рабочему агенту</div>
-                <p className="pe-starter-p">
-                  Пишите простыми словами, диктуйте голосом, вставляйте скриншоты или нажмите «📞 Позвонить» — я сам подберу нужную профессию, переведу идею в точный промпт и пополню твой словарь.
-                </p>
+                {smartAction.hasDraft ? (
+                  <div className="pe-draft-spotlight">
+                    <div className="pe-draft-head">
+                      <span className="pe-draft-label">
+                        <span className="pe-draft-dot" />
+                        Вижу ваш черновик в поле слева
+                      </span>
+                      <span className="pe-draft-len">{mainDraftText.trim().length} симв.</span>
+                    </div>
+                    <div className="pe-draft-preview">«{formatDraftPreview(mainDraftText, 160)}»</div>
+                    <button
+                      type="button"
+                      className="pe-draft-cta"
+                      disabled={starting || pulling}
+                      onClick={() => void handlePullLatest()}
+                    >
+                      {starting || pulling ? smartAction.quickBusyLabel : smartAction.starterCtaLabel}
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="pe-starter-h">С чего начнём?</div>
+                    <p className="pe-starter-p">
+                      Нажмите кнопку ниже, напишите в поле внизу или нажмите «📞 Позвонить» — я прочитаю чат слева, подберу нужную роль и соберу точный промпт.
+                    </p>
+                  </>
+                )}
+
                 <div className="pe-starter-chips">
-                  <button
-                    type="button"
-                    className="pe-starter-chip"
-                    disabled={starting}
-                    onClick={() => {
-                      const draft = mainComposerRef.current?.text?.trim();
-                      void launchCompanionFromChip(
-                        draft
-                          ? `Вот мой черновик слева:\n«${draft}»\nПодбери к нему 3–4 точных профессиональных термина с пояснениями и собери готовый промпт.`
-                          : "Помоги сформулировать сильный стартовый промпт: сначала вытащи словарь терминов под мою задачу.",
-                      );
-                    }}
-                  >
-                    ✨ Подобрать термины к моему черновику слева
-                  </button>
-                  {props.mainThreadId && (
+                  {!smartAction.hasDraft && props.mainThreadId && (
+                    <button
+                      type="button"
+                      className="pe-starter-chip pe-starter-chip-primary"
+                      disabled={starting || pulling}
+                      onClick={() => void handlePullLatest()}
+                    >
+                      {starting || pulling ? smartAction.quickBusyLabel : smartAction.starterCtaLabel}
+                    </button>
+                  )}
+
+                  {smartAction.hasDraft && props.mainThreadId && (
                     <button
                       type="button"
                       className="pe-starter-chip"
-                      disabled={starting}
+                      disabled={starting || pulling}
                       onClick={() =>
                         void launchCompanionFromChip(
-                          "Прочитай последние сообщения основного треда слева и объясни простыми человеческими словами, что агент только что сделал и что лучше ответить дальше.",
+                          "Вызови profi_read_main_thread, прочитай последние сообщения основного треда слева и объясни простыми словами, что агент сделал и что лучше ответить дальше.",
                         )
                       }
                     >
-                      💡 Объяснить последний ответ слева простыми словами
+                      💡 Просто объяснить последний ответ слева
                     </button>
                   )}
+
+                  {!smartAction.hasDraft && props.mainThreadId && (
+                    <button
+                      type="button"
+                      className="pe-starter-chip"
+                      disabled={starting || pulling}
+                      onClick={() =>
+                        void launchCompanionFromChip(
+                          "Вызови profi_read_main_thread, прочитай последний ответ слева и помоги сформулировать следующий ответ с нужными профессиональными терминами (3–4 термина + готовый промпт карточкой).",
+                        )
+                      }
+                    >
+                      ✨ Подобрать термины для следующего ответа
+                    </button>
+                  )}
+
+                  {!smartAction.hasDraft && !props.mainThreadId && (
+                    <>
+                      <button
+                        type="button"
+                        className="pe-starter-chip pe-starter-chip-primary"
+                        disabled={starting || pulling}
+                        onClick={() => void launchCompanionFromChip(smartAction.prompt)}
+                      >
+                        {smartAction.starterCtaLabel}
+                      </button>
+                      <button
+                        type="button"
+                        className="pe-starter-chip"
+                        disabled={starting || pulling}
+                        onClick={() =>
+                          void launchCompanionFromChip(
+                            "Помоги выбрать визуальный стиль для моей задачи: уточни тему и предложи 3–4 наглядных варианта карточкой.",
+                          )
+                        }
+                      >
+                        🎨 Выбрать визуальный стиль (3–4 варианта)
+                      </button>
+                    </>
+                  )}
+
                   <button
                     type="button"
                     className="pe-starter-chip"
-                    disabled={starting}
+                    disabled={starting || pulling}
                     onClick={() =>
                       void launchCompanionFromChip(
-                        "Посмотри текущую задачу слева глазами жёсткого критика: поставь честную оценку из 10, назови 3 слабых места и собери промпт с правками.",
+                        buildDraftCritiquePrompt({
+                          mainThreadId: props.mainThreadId,
+                          mainDraftText: mainComposerRef.current?.text ?? "",
+                        }),
                       )
                     }
                   >
-                    🧪 Проверить задачу как жёсткий критик
+                    {smartAction.hasDraft
+                      ? "🧪 Проверить мой черновик как жёсткий критик"
+                      : "🧪 Проверить задачу как жёсткий критик"}
                   </button>
                 </div>
               </div>
@@ -884,15 +962,15 @@ function ProfiEngineerSidebar(props: {
 
           {/* Quick action bar right at the bottom of the chat (near user's eyes & composer) */}
           <div className="pe-quick-bar">
-            {props.mainThreadId && (
+            {(props.mainThreadId || smartAction.hasDraft) && (
               <button
                 type="button"
-                className="pe-q-btn pe-q-primary"
+                className={`pe-q-btn ${smartAction.hasDraft ? "pe-q-draft" : "pe-q-primary"}`}
                 disabled={pulling || starting}
-                title="Подтянуть последний ответ из основного чата слева и объяснить простыми словами"
+                title={smartAction.quickTooltip}
                 onClick={() => void handlePullLatest()}
               >
-                {pulling ? "↻ Читаю ответ слева…" : "↻ Подтянуть ответ слева"}
+                {pulling || starting ? smartAction.quickBusyLabel : smartAction.quickLabel}
               </button>
             )}
             <div className="pe-persona-anchor">

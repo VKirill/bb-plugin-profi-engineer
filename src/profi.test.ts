@@ -25,6 +25,11 @@ import {
   type LiveComposerLike,
 } from "./live-draft.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
+import {
+  buildDraftCritiquePrompt,
+  buildSmartPullAction,
+  formatDraftPreview,
+} from "./smart-actions.ts";
 import { DEFAULT_PREFS, normalizePrefs } from "./types.ts";
 import { BUILTIN_SVGS, isRelevantWikiTitle, matchBuiltinSvgKey } from "./visuals.ts";
 
@@ -831,4 +836,50 @@ test("server.ts integration: dynamic persona lens, manual pin protection, and au
   } finally {
     host.cleanup();
   }
+});
+
+test("buildSmartPullAction combines thread history + left draft automatically", () => {
+  // 1. Existing thread + dictated left draft -> reads main thread AND rewrites draft
+  const both = buildSmartPullAction({
+    mainThreadId: "thr_main",
+    mainDraftText: "  разберись с веткой main во всех плагинах  ",
+  });
+  assert.equal(both.hasThread, true);
+  assert.equal(both.hasDraft, true);
+  assert.equal(both.quickLabel, "✨ Чат + черновик слева");
+  assert.ok(both.prompt.includes("profi_read_main_thread"));
+  assert.ok(both.prompt.includes("разберись с веткой main во всех плагинах"));
+
+  // 2. Existing thread + empty left draft -> pulls & explains latest reply
+  const threadOnly = buildSmartPullAction({
+    mainThreadId: "thr_main",
+    mainDraftText: "   ",
+  });
+  assert.equal(threadOnly.hasThread, true);
+  assert.equal(threadOnly.hasDraft, false);
+  assert.equal(threadOnly.quickLabel, "↻ Подтянуть ответ слева");
+  assert.ok(threadOnly.prompt.includes("profi_read_main_thread"));
+
+  // 3. New Thread + left draft -> rewrites draft without calling main thread
+  const draftOnly = buildSmartPullAction({
+    mainThreadId: null,
+    mainDraftText: "сделай сайт для школы",
+  });
+  assert.equal(draftOnly.hasThread, false);
+  assert.equal(draftOnly.hasDraft, true);
+  assert.equal(draftOnly.quickLabel, "✨ Переписать черновик слева");
+  assert.ok(!draftOnly.prompt.includes("profi_read_main_thread"));
+  assert.ok(draftOnly.prompt.includes("сделай сайт для школы"));
+
+  // 4. Critique prompt also combines thread + draft when both exist
+  const critBoth = buildDraftCritiquePrompt({
+    mainThreadId: "thr_main",
+    mainDraftText: "мой план",
+  });
+  assert.ok(critBoth.includes("profi_read_main_thread"));
+  assert.ok(critBoth.includes("мой план"));
+
+  // 5. Preview truncation normalizes newlines/spaces
+  assert.equal(formatDraftPreview("  привет\n\nмир  ", 20), "привет мир");
+  assert.equal(formatDraftPreview("абвгдеёжзийклмнопрст", 10), "абвгдеёжз…");
 });
