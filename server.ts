@@ -1,0 +1,533 @@
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT, rpcContract } from "./src/contract";
+import {
+  buildLiveSystemInstruction,
+  createGeminiEphemeralToken,
+  normalizeLiveModelPath,
+  synthesizeGeminiTts,
+} from "./src/gemini";
+import { normalizePrefs, type ProfiCardPayload, type ProfiPrefs, type TermItem } from "./src/types";
+import { matchBuiltinSvgKey, searchWikimediaImage } from "./src/visuals";
+
+const PREFS_KEY = "prefs";
+const COMPANION_PREFIX = "companion:";
+const CARD_PREFIX = "card:";
+
+function secretFilePath(bb: BbPluginApi): string {
+  const dir = join(bb.server.experimental_dataDir, "secrets");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return join(dir, "gemini_api_key");
+}
+
+function readManualSecret(bb: BbPluginApi): string | null {
+  try {
+    const file = secretFilePath(bb);
+    if (!existsSync(file)) return null;
+    const val = readFileSync(file, "utf8").trim();
+    return val || null;
+  } catch {
+    return null;
+  }
+}
+
+function writeManualSecret(bb: BbPluginApi, value: string): void {
+  const file = secretFilePath(bb);
+  writeFileSync(file, value.trim(), { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(file, 0o600);
+  } catch {
+    // ignore on platforms without chmod
+  }
+}
+
+function clearManualSecret(bb: BbPluginApi): void {
+  try {
+    const file = secretFilePath(bb);
+    if (existsSync(file)) unlinkSync(file);
+  } catch {
+    // ignore
+  }
+}
+
+/** Extracts readable user/assistant turns from stored thread events. */
+function extractMessagesFromEvents(events: readonly unknown[], limit: number): Array<{ role: "user" | "assistant"; text: string }> {
+  const collected: Array<{ role: "user" | "assistant"; text: string }> = [];
+  for (const raw of events) {
+    if (!raw || typeof raw !== "object") continue;
+    const ev = raw as Record<string, unknown>;
+    const type = String(ev.type ?? ev.kind ?? "").toLowerCase();
+    const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : ev) as Record<string, unknown>;
+
+    let role: "user" | "assistant" | null = null;
+    if (type.includes("user") || payload.role === "user") {
+      role = "user";
+    } else if (type.includes("assistant") || type.includes("agent") || payload.role === "assistant") {
+      role = "assistant";
+    }
+    if (!role) continue;
+
+    let text = "";
+    if (typeof payload.text === "string") {
+      text = payload.text;
+    } else if (typeof payload.content === "string") {
+      text = payload.content;
+    } else if (typeof payload.prompt === "string") {
+      text = payload.prompt;
+    } else if (Array.isArray(payload.input)) {
+      text = payload.input
+        .map((part) => (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string"
+          ? String((part as Record<string, unknown>).text)
+          : ""))
+        .filter(Boolean)
+        .join("\n");
+    } else if (Array.isArray(payload.content)) {
+      text = payload.content
+        .map((part) => (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string"
+          ? String((part as Record<string, unknown>).text)
+          : ""))
+        .filter(Boolean)
+        .join("\n");
+    }
+
+    const cleaned = text.trim();
+    if (!cleaned) continue;
+    collected.push({ role, text: cleaned.slice(0, 1400) });
+    if (collected.length >= limit) break;
+  }
+  return collected.reverse();
+}
+
+export default async function plugin(bb: BbPluginApi) {
+  const readPrefs = async (): Promise<ProfiPrefs> => {
+    const raw = await bb.storage.kv.get<Record<string, unknown>>(PREFS_KEY);
+    return normalizePrefs(raw, Boolean(readManualSecret(bb)));
+  };
+
+  const listEnvCatalogKeys = async (): Promise<{ available: boolean; keys: string[] }> => {
+    try {
+      const res = await bb.sdk.plugins.callRpc({
+        pluginId: "env-catalog",
+        method: "env_list",
+        input: {},
+        outputSchema: z.object({
+          variables: z.array(z.object({ name: z.string() })),
+        }),
+      });
+      return {
+        available: true,
+        keys: res.variables.map((v) => v.name).sort(),
+      };
+    } catch {
+      return { available: false, keys: [] };
+    }
+  };
+
+  const resolveGeminiKey = async (prefs: ProfiPrefs): Promise<{ key: string | null; source: string }> => {
+    if (prefs.geminiKeyCatalog) {
+      try {
+        const res = await bb.sdk.plugins.callRpc({
+          pluginId: "env-catalog",
+          method: "env_get_value",
+          input: { name: prefs.geminiKeyCatalog },
+          outputSchema: z.object({ value: z.string().nullable().optional() }).passthrough(),
+        });
+        const val = typeof res.value === "string" ? res.value.trim() : "";
+        if (val) return { key: val, source: `env-catalog (${prefs.geminiKeyCatalog})` };
+      } catch {
+        // fall through to manual key or env
+      }
+    }
+    const manual = readManualSecret(bb);
+    if (manual) return { key: manual, source: "Настройки плагина (файл 0600)" };
+    const envVal = (process.env.GEMINI_API_KEY_AISTUDIO ?? process.env.GEMINI_API_KEY ?? "").trim();
+    if (envVal) return { key: envVal, source: "Переменная окружения сервера" };
+    return { key: null, source: "Не настроен" };
+  };
+
+  const readMainThreadSummary = async (mainThreadId: string | null, limit: number): Promise<string> => {
+    if (!mainThreadId) return "";
+    try {
+      const events = await bb.sdk.threads.events.list({
+        threadId: mainThreadId,
+        limit: Math.min(100, Math.max(25, limit * 5)),
+        order: "desc",
+      });
+      const msgs = extractMessagesFromEvents(events as unknown[], limit);
+      if (msgs.length === 0) return "";
+      return msgs
+        .map((m, i) => `[${i + 1}] ${m.role === "user" ? "Пользователь" : "Основной агент"}:\n${m.text}`)
+        .join("\n\n---\n\n");
+    } catch (err) {
+      bb.log.warn(`Failed to read main thread events (${mainThreadId}): ${String(err)}`);
+      return "";
+    }
+  };
+
+  const resolveFallbackProjectId = async (requested: string | null): Promise<string> => {
+    if (requested) return requested;
+    const projects = await bb.sdk.projects.list();
+    const list = Array.isArray(projects)
+      ? projects
+      : ((projects as unknown as { projects?: Array<{ id: string; kind?: string }> }).projects ?? []);
+    const personal = list.find((p) => p.kind === "personal") ?? list[0];
+    if (!personal?.id) {
+      throw new Error("Не найден проект BB для запуска Профи Инженера.");
+    }
+    return personal.id;
+  };
+
+  // ==================== AGENT TOOLS ====================
+
+  bb.agents.registerTool({
+    name: "profi_read_main_thread",
+    description:
+      "Читает последние сообщения основного рабочего треда слева, к которому привязан Профи Инженер. Используй, чтобы понять контекст задачи, переформулировать запрос или объяснить ответ рабочего агента простыми словами.",
+    parameters: z.object({
+      limit: z.number().int().min(3).max(20).optional().describe("Сколько последних сообщений прочитать (по умолчанию из настроек, обычно 12)."),
+    }),
+    execute: async (params, ctx) => {
+      const prefs = await readPrefs();
+      const meta = await bb.sdk.threads.getPluginMetadata({
+        pluginId: bb.pluginId,
+        threadId: ctx.threadId,
+      });
+      const metaObj = (meta && typeof meta === "object" && "metadata" in meta
+        ? (meta as { metadata?: Record<string, unknown> }).metadata
+        : meta) as Record<string, unknown> | undefined;
+      const mainThreadId = typeof metaObj?.mainThreadId === "string" ? metaObj.mainThreadId : null;
+      const savedDraft = typeof metaObj?.lastMainDraft === "string" ? metaObj.lastMainDraft : "";
+      const limit = params.limit ?? prefs.contextMessagesLimit;
+
+      if (!mainThreadId) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: savedDraft
+                ? `Основной тред ещё не создан (экран «Новый тред»). Текущий черновик пользователя слева:\n${savedDraft}`
+                : "Основной тред ещё не создан (открыт экран «Новый тред»). Помоги пользователю сформулировать первый стартовый промпт.",
+            },
+          ],
+        };
+      }
+
+      const summary = await readMainThreadSummary(mainThreadId, limit);
+      return {
+        content: [
+          {
+            type: "text",
+            text: summary
+              ? `Последние сообщения основного треда (${mainThreadId}):\n\n${summary}`
+              : `В основном треде (${mainThreadId}) пока нет текстовых сообщений.`,
+          },
+        ],
+      };
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "profi_emit_card",
+    description:
+      "Создаёт интерактивную UI-карточку в правом чате Профи Инженера (выбор терминов с картинками, визуальная схема/макет, сравнение Было→Стало, разбор критика или карточка отправки промпта в левый чат). Возвращает строку directive — ОБЯЗАТЕЛЬНО вставь её в свой ответ отдельной строкой без кавычек и бэктиков.",
+    parameters: z.object({
+      kind: z.enum(["term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
+      title: z.string().min(1).max(140),
+      subtitle: z.string().max(220).optional(),
+      terms: z
+        .array(
+          z.object({
+            name: z.string().min(1),
+            en: z.string().optional(),
+            desc: z.string().min(1),
+            recommended: z.boolean().optional(),
+            visualQuery: z.string().optional().describe("Короткий запрос на английском для автоподгрузки фото с Wikimedia Commons, если термин визуальный."),
+          }),
+        )
+        .max(10)
+        .optional(),
+      prompt: z.string().optional().describe("Готовый промпт для отправки в основной чат слева. В term-picker можно использовать плейсхолдер {{TERMS}}."),
+      before: z.string().optional(),
+      after: z.string().optional(),
+      visualQuery: z.string().optional().describe("Запрос на английском для поиска фото-образца (для visual-card)."),
+      mockupHtml: z.string().max(12000).optional().describe("Самодостаточный HTML/CSS набросок макета для безопасного превью (только для visual-card)."),
+      score: z.number().min(1).max(10).optional().describe("Оценка критика от 1 до 10."),
+      weaknesses: z.array(z.string()).max(5).optional().describe("До 5 конкретных слабых мест для карточки critic."),
+      speechText: z.string().max(1200).optional().describe("Короткий разговорный текст (2–4 фразы) для кнопки 1-клик озвучки через Gemini 3.8 TTS."),
+    }),
+    execute: async (params) => {
+      const id = `c_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      let enrichedTerms: TermItem[] | undefined = params.terms;
+
+      if (enrichedTerms && enrichedTerms.length > 0) {
+        enrichedTerms = await Promise.all(
+          enrichedTerms.map(async (item) => {
+            const svgKey = matchBuiltinSvgKey(`${item.name} ${item.en ?? ""} ${item.visualQuery ?? ""}`);
+            if (svgKey) {
+              return { ...item, svgKey };
+            }
+            if (item.visualQuery && item.recommended) {
+              const found = await searchWikimediaImage(item.visualQuery);
+              if (found.imageUrl) {
+                return { ...item, imageUrl: found.imageUrl, imageCaption: found.caption ?? item.name };
+              }
+            }
+            return item;
+          }),
+        );
+      }
+
+      let cardSvgKey: string | undefined;
+      let cardImageUrl: string | undefined;
+      let cardImageCaption: string | undefined;
+
+      if (params.kind === "visual-card" && !params.mockupHtml) {
+        cardSvgKey = matchBuiltinSvgKey(`${params.title} ${params.visualQuery ?? ""}`);
+        if (!cardSvgKey && params.visualQuery) {
+          const found = await searchWikimediaImage(params.visualQuery);
+          if (found.imageUrl) {
+            cardImageUrl = found.imageUrl;
+            cardImageCaption = found.caption ?? params.title;
+          }
+        }
+      }
+
+      const card: ProfiCardPayload = {
+        id,
+        kind: params.kind,
+        title: params.title,
+        subtitle: params.subtitle,
+        terms: enrichedTerms,
+        prompt: params.prompt,
+        before: params.before,
+        after: params.after,
+        svgKey: cardSvgKey,
+        imageUrl: cardImageUrl,
+        imageCaption: cardImageCaption,
+        mockupHtml: params.mockupHtml,
+        score: params.score,
+        weaknesses: params.weaknesses,
+        speechText: params.speechText,
+        createdAt: Date.now(),
+      };
+
+      await bb.storage.kv.set(`${CARD_PREFIX}${id}`, card);
+      const directive = `::profi-card[id="${id}"]`;
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Карточка создана. Вставь эту строку в свой ответ на отдельной строке (без кавычек и без бэктиков):\n\n${directive}`,
+          },
+        ],
+      };
+    },
+  });
+
+  // Scope skill + tools STRICTLY to our companion threads — normal BB threads stay 100% clean.
+  bb.agents.configure((ctx) => {
+    const isCompanion = ctx.pluginMetadata?.role === "profi-companion";
+    if (!isCompanion) {
+      return { tools: [], skills: [] };
+    }
+    const mainId = typeof ctx.pluginMetadata?.mainThreadId === "string" ? ctx.pluginMetadata.mainThreadId : null;
+    const scopeHint = mainId
+      ? `Ты привязан к основному рабочему треду слева: ${mainId}. Используй profi_read_main_thread, когда нужно прочитать его историю или объяснить последний ответ.`
+      : "Сейчас открыт экран «Новый тред» (основной чат слева ещё пуст). Помоги пользователю собрать первый сильный промпт и выведи его через profi_emit_card.";
+    return {
+      tools: ["profi_read_main_thread", "profi_emit_card"],
+      skills: ["profi-engineer"],
+      instructions: `${scopeHint}\nВсегда пиши по-русски, коротко и по делу. Если сформулировал промпт или набор терминов — обязательно покажи интерактивную карточку через profi_emit_card.`,
+    };
+  });
+
+  // ==================== RPC HANDLERS ====================
+
+  bb.rpc.register(rpcContract, {
+    getPrefs: () => readPrefs(),
+
+    setPrefs: async (patch) => {
+      if (patch.clearManualGeminiKey) {
+        clearManualSecret(bb);
+      } else if (typeof patch.manualGeminiKey === "string" && patch.manualGeminiKey.trim()) {
+        writeManualSecret(bb, patch.manualGeminiKey.trim());
+      }
+      const prev = await readPrefs();
+      const merged: Record<string, unknown> = {
+        providerId: patch.providerId ?? prev.providerId,
+        model: patch.model ?? prev.model,
+        geminiKeyCatalog:
+          patch.manualGeminiKey && patch.manualGeminiKey.trim()
+            ? ""
+            : (patch.geminiKeyCatalog ?? prev.geminiKeyCatalog),
+        liveModel: patch.liveModel ?? prev.liveModel,
+        voiceName: patch.voiceName ?? prev.voiceName,
+        autoOpenOnNewThread: patch.autoOpenOnNewThread ?? prev.autoOpenOnNewThread,
+        defaultSendMode: patch.defaultSendMode ?? prev.defaultSendMode,
+        contextMessagesLimit: patch.contextMessagesLimit ?? prev.contextMessagesLimit,
+      };
+      await bb.storage.kv.set(PREFS_KEY, merged);
+      const next = await readPrefs();
+      bb.realtime.publish(PREFS_CHANGED_EVENT, { global: true });
+      return next;
+    },
+
+    listSetupOptions: async () => {
+      const prefs = await readPrefs();
+      const [envInfo, keyInfo] = await Promise.all([listEnvCatalogKeys(), resolveGeminiKey(prefs)]);
+
+      const providersOut: Array<{ id: string; name: string; models: Array<{ id: string; label: string }> }> = [];
+      try {
+        const providerList = await bb.sdk.providers.list();
+        for (const prov of providerList) {
+          const pRec = prov as unknown as { id: string; name?: string; label?: string; displayName?: string };
+          const models: Array<{ id: string; label: string }> = [];
+          try {
+            const opts = await bb.sdk.providers.models({ providerId: pRec.id });
+            const rawModels = ((opts as unknown as { models?: Array<{ id?: string; value?: string; label?: string; name?: string }> }).models ?? []);
+            for (const m of rawModels) {
+              const id = m.id ?? m.value ?? "";
+              if (!id) continue;
+              models.push({ id, label: m.label ?? m.name ?? id });
+            }
+          } catch {
+            // provider may require host context; still list provider id
+          }
+          providersOut.push({
+            id: pRec.id,
+            name: pRec.displayName ?? pRec.name ?? pRec.label ?? pRec.id,
+            models,
+          });
+        }
+      } catch (err) {
+        bb.log.warn(`Failed to list BB providers: ${String(err)}`);
+      }
+
+      return {
+        providers: providersOut,
+        envCatalogAvailable: envInfo.available,
+        envCatalogKeys: envInfo.keys,
+        geminiKeyReady: Boolean(keyInfo.key),
+        geminiKeySource: keyInfo.source,
+      };
+    },
+
+    getCompanion: async ({ scopeKey }) => {
+      const saved = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
+      if (!saved) return { companionThreadId: null };
+      try {
+        await bb.sdk.threads.get({ threadId: saved });
+        return { companionThreadId: saved };
+      } catch {
+        await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
+        return { companionThreadId: null };
+      }
+    },
+
+    startCompanion: async ({ scopeKey, mainThreadId, projectId, prompt, mainDraftText }) => {
+      const prefs = await readPrefs();
+      const resolvedProjectId = await resolveFallbackProjectId(projectId);
+
+      // Reuse existing companion thread if still alive
+      const existingId = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
+      if (existingId) {
+        try {
+          await bb.sdk.threads.get({ threadId: existingId });
+          await bb.sdk.threads.send({
+            threadId: existingId,
+            input: [{ type: "text", text: prompt, mentions: [] }],
+            mode: "auto",
+          });
+          return { companionThreadId: existingId };
+        } catch {
+          // recreate below
+        }
+      }
+
+      const created = await bb.sdk.threads.spawn({
+        projectId: resolvedProjectId,
+        environment: { type: "project-default" },
+        title: "Профи Инженер",
+        visibility: "hidden",
+        ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
+        ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
+        ...(prefs.model ? { model: prefs.model } : {}),
+        pluginMetadata: {
+          role: "profi-companion",
+          mainThreadId: mainThreadId ?? null,
+          lastMainDraft: (mainDraftText ?? "").slice(0, 2000),
+          scopeKey,
+        },
+        prompt,
+      });
+
+      const newId = created.id;
+      await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, newId);
+      bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
+      return { companionThreadId: newId };
+    },
+
+    resetCompanion: async ({ scopeKey }) => {
+      await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
+      bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: null });
+      return { ok: true };
+    },
+
+    getCard: async ({ cardId }) => {
+      const card = await bb.storage.kv.get<ProfiCardPayload>(`${CARD_PREFIX}${cardId}`);
+      return { card: card ?? null };
+    },
+
+    createLiveSession: async ({ mainThreadId, mainDraftText, projectName }) => {
+      const prefs = await readPrefs();
+      const { key } = await resolveGeminiKey(prefs);
+      if (!key) {
+        return {
+          ok: false,
+          error: "Не задан ключ Gemini API. Выберите ключ из Env Catalog или введите вручную в настройках «Профи Инженер».",
+        };
+      }
+
+      const [tokenRes, mainSummary] = await Promise.all([
+        createGeminiEphemeralToken(key),
+        readMainThreadSummary(mainThreadId, prefs.contextMessagesLimit),
+      ]);
+
+      if (!tokenRes.ok) {
+        return { ok: false, error: tokenRes.error };
+      }
+
+      const systemInstruction = buildLiveSystemInstruction({
+        mainThreadSummary: mainSummary,
+        mainDraftText: mainDraftText ?? "",
+        projectName,
+        defaultSendMode: prefs.defaultSendMode,
+      });
+
+      return {
+        ok: true,
+        token: tokenRes.token,
+        model: normalizeLiveModelPath(prefs.liveModel),
+        voiceName: prefs.voiceName,
+        systemInstruction,
+        defaultSendMode: prefs.defaultSendMode,
+      };
+    },
+
+    synthesizeTts: async ({ text }) => {
+      const prefs = await readPrefs();
+      const { key } = await resolveGeminiKey(prefs);
+      if (!key) {
+        return { ok: false, error: "Не задан ключ Gemini API в настройках «Профи Инженер»." };
+      }
+      return synthesizeGeminiTts(key, text, prefs.voiceName);
+    },
+
+    searchTermImage: async ({ query }) => {
+      return searchWikimediaImage(query);
+    },
+  });
+}

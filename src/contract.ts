@@ -1,0 +1,167 @@
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+
+export const PREFS_CHANGED_EVENT = "prefs-changed";
+export const COMPANION_CHANGED_EVENT = "companion-changed";
+
+const prefsSchema = z.object({
+  providerId: z.string(),
+  model: z.string(),
+  geminiKeyCatalog: z.string(),
+  hasManualGeminiKey: z.boolean(),
+  liveModel: z.enum([
+    "gemini-3.8-live",
+    "gemini-4-live",
+    "gemini-3.8-live-extended-thinking",
+    "gemini-2.5-flash-native-audio-latest",
+  ]),
+  voiceName: z.enum(["Charon", "Puck", "Fenrir", "Kore", "Aoede"]),
+  autoOpenOnNewThread: z.boolean(),
+  defaultSendMode: z.enum(["draft", "send"]),
+  contextMessagesLimit: z.number(),
+});
+
+const termItemSchema = z.object({
+  name: z.string(),
+  en: z.string().optional(),
+  desc: z.string(),
+  recommended: z.boolean().optional(),
+  visualQuery: z.string().optional(),
+  svgKey: z.string().optional(),
+  imageUrl: z.string().optional(),
+  imageCaption: z.string().optional(),
+});
+
+const cardSchema = z.object({
+  id: z.string(),
+  kind: z.enum(["term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
+  title: z.string(),
+  subtitle: z.string().optional(),
+  terms: z.array(termItemSchema).optional(),
+  prompt: z.string().optional(),
+  before: z.string().optional(),
+  after: z.string().optional(),
+  svgKey: z.string().optional(),
+  imageUrl: z.string().optional(),
+  imageCaption: z.string().optional(),
+  mockupHtml: z.string().optional(),
+  score: z.number().optional(),
+  weaknesses: z.array(z.string()).optional(),
+  speechText: z.string().optional(),
+  createdAt: z.number(),
+});
+
+export const rpcContract = defineRpcContract({
+  getPrefs: {
+    input: z.object({}),
+    output: prefsSchema,
+  },
+  setPrefs: {
+    input: z.object({
+      providerId: z.string().optional(),
+      model: z.string().optional(),
+      geminiKeyCatalog: z.string().optional(),
+      manualGeminiKey: z.string().optional(),
+      clearManualGeminiKey: z.boolean().optional(),
+      liveModel: z
+        .enum([
+          "gemini-3.8-live",
+          "gemini-4-live",
+          "gemini-3.8-live-extended-thinking",
+          "gemini-2.5-flash-native-audio-latest",
+        ])
+        .optional(),
+      voiceName: z.enum(["Charon", "Puck", "Fenrir", "Kore", "Aoede"]).optional(),
+      autoOpenOnNewThread: z.boolean().optional(),
+      defaultSendMode: z.enum(["draft", "send"]).optional(),
+      contextMessagesLimit: z.number().optional(),
+    }),
+    output: prefsSchema,
+  },
+  listSetupOptions: {
+    input: z.object({}),
+    output: z.object({
+      providers: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          models: z.array(z.object({ id: z.string(), label: z.string() })),
+        }),
+      ),
+      envCatalogAvailable: z.boolean(),
+      envCatalogKeys: z.array(z.string()),
+      geminiKeyReady: z.boolean(),
+      geminiKeySource: z.string(),
+    }),
+  },
+  getCompanion: {
+    input: z.object({
+      scopeKey: z.string(),
+    }),
+    output: z.object({
+      companionThreadId: z.string().nullable(),
+    }),
+  },
+  startCompanion: {
+    input: z.object({
+      scopeKey: z.string(),
+      mainThreadId: z.string().nullable(),
+      projectId: z.string().nullable(),
+      prompt: z.string().min(1),
+      mainDraftText: z.string().optional(),
+    }),
+    output: z.object({
+      companionThreadId: z.string(),
+    }),
+  },
+  resetCompanion: {
+    input: z.object({
+      scopeKey: z.string(),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  getCard: {
+    input: z.object({
+      cardId: z.string(),
+    }),
+    output: z.object({
+      card: cardSchema.nullable(),
+    }),
+  },
+  createLiveSession: {
+    input: z.object({
+      mainThreadId: z.string().nullable(),
+      mainDraftText: z.string().optional(),
+      projectName: z.string().optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      token: z.string().optional(),
+      model: z.string().optional(),
+      voiceName: z.string().optional(),
+      systemInstruction: z.string().optional(),
+      defaultSendMode: z.enum(["draft", "send"]).optional(),
+    }),
+  },
+  synthesizeTts: {
+    input: z.object({
+      text: z.string().min(1).max(1600),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      audioBase64: z.string().optional(),
+      mimeType: z.string().optional(),
+    }),
+  },
+  searchTermImage: {
+    input: z.object({
+      query: z.string().min(2).max(120),
+    }),
+    output: z.object({
+      imageUrl: z.string().nullable(),
+      caption: z.string().nullable(),
+    }),
+  },
+});

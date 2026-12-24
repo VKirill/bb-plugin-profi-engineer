@@ -1,0 +1,411 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useComposers,
+  useRpc,
+  type PluginComposerApi,
+  type PluginMessageDirectiveProps,
+} from "@get-bb/plugin-sdk/app";
+import type { rpcContract } from "./contract";
+import type { ProfiCardPayload } from "./types";
+import { BUILTIN_SVGS } from "./visuals";
+
+/** Finds the left/main composer (not the companion's own compact composer). */
+export function findMainComposer(
+  composers: readonly PluginComposerApi[],
+  companionThreadId?: string | null,
+): PluginComposerApi | null {
+  // Prefer a thread composer that is NOT our companion thread
+  const mainThread = composers.find(
+    (c) => c.scope.kind === "thread" && (!companionThreadId || c.scope.threadId !== companionThreadId),
+  );
+  if (mainThread) return mainThread;
+  // Otherwise prefer the new-thread composer
+  const newThread = composers.find((c) => c.scope.kind === "new-thread");
+  if (newThread) return newThread;
+  return composers[0] ?? null;
+}
+
+function replaceComposerText(composer: PluginComposerApi, text: string): boolean {
+  const api = composer as unknown as {
+    replace?: (value: string) => void;
+    setText?: (value: string) => void;
+    insert?: (value: string, opts?: { at?: "cursor" | "end" }) => void;
+  };
+  if (typeof api.replace === "function") {
+    api.replace(text);
+    return true;
+  }
+  if (typeof api.setText === "function") {
+    api.setText(text);
+    return true;
+  }
+  if (typeof api.insert === "function") {
+    api.insert(text, { at: "end" });
+    return true;
+  }
+  return false;
+}
+
+export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
+  const rpc = useRpc<typeof rpcContract>();
+  const composers = useComposers();
+  const cardId = props.attributes.id ?? "";
+
+  const [card, setCard] = useState<ProfiCardPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [selectedTerms, setSelectedTerms] = useState<Record<number, boolean>>({});
+  const [loadedImages, setLoadedImages] = useState<Record<number, { url: string; caption: string }>>({});
+  const [loadingImageIdx, setLoadingImageIdx] = useState<number | null>(null);
+  const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [prevDraft, setPrevDraft] = useState<string | null>(null);
+  const [ttsState, setTtsState] = useState<"idle" | "loading" | "playing" | "error">("idle");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    if (!cardId) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    void rpc
+      .call("getCard", { cardId })
+      .then((res) => {
+        if (!alive) return;
+        setCard(res.card);
+        if (res.card?.terms) {
+          const init: Record<number, boolean> = {};
+          res.card.terms.forEach((t, i) => {
+            init[i] = t.recommended ?? i < 4;
+          });
+          setSelectedTerms(init);
+        }
+      })
+      .catch(() => {
+        if (alive) setCard(null);
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, [cardId, rpc]);
+
+  const companionThreadId = props.message.threadId;
+  const mainComposer = useMemo(
+    () => findMainComposer(composers, companionThreadId),
+    [composers, companionThreadId],
+  );
+
+  const selectedCount = useMemo(() => {
+    if (!card?.terms) return 0;
+    return card.terms.filter((_, i) => selectedTerms[i]).length;
+  }, [card, selectedTerms]);
+
+  const finalPrompt = useMemo(() => {
+    if (!card) return "";
+    const base = card.prompt ?? "";
+    if (card.kind !== "term-picker" || !card.terms) return base;
+    const chosen = card.terms
+      .filter((_, i) => selectedTerms[i])
+      .map((t) => (t.en ? `${t.name} (${t.en})` : t.name));
+    const joined = chosen.join(", ");
+    if (!base) return joined ? `Используй в решении: ${joined}.` : "";
+    if (base.includes("{{TERMS}}")) return base.replaceAll("{{TERMS}}", joined);
+    return chosen.length ? `${base}\n\nКлючевые термины: ${joined}.` : base;
+  }, [card, selectedTerms]);
+
+  const applyToMain = useCallback(
+    async (submitNow: boolean) => {
+      if (!finalPrompt.trim()) return;
+      if (!mainComposer) {
+        setStatusMsg("Не найдено поле ввода основного чата — скопируйте текст вручную.");
+        return;
+      }
+      const prev = (mainComposer as unknown as { text?: string }).text ?? "";
+      setPrevDraft(prev);
+      replaceComposerText(mainComposer, finalPrompt);
+      if (submitNow) {
+        try {
+          await mainComposer.submit();
+          setStatusMsg("✓ Отправлено в основной чат слева");
+        } catch (err) {
+          setStatusMsg(`Подставлено в поле ввода (отправка заблокирована: ${err instanceof Error ? err.message : String(err)})`);
+        }
+      } else {
+        setStatusMsg("✓ Подставлено в поле ввода слева");
+      }
+    },
+    [finalPrompt, mainComposer],
+  );
+
+  const undoDraft = useCallback(() => {
+    if (prevDraft === null || !mainComposer) return;
+    replaceComposerText(mainComposer, prevDraft);
+    setPrevDraft(null);
+    setStatusMsg("↩ Вернули прежний черновик слева");
+  }, [mainComposer, prevDraft]);
+
+  const handleLoadTermImage = useCallback(
+    async (idx: number, query: string) => {
+      setLoadingImageIdx(idx);
+      try {
+        const res = await rpc.call("searchTermImage", { query });
+        if (res.imageUrl) {
+          setLoadedImages((prev) => ({
+            ...prev,
+            [idx]: { url: res.imageUrl!, caption: res.caption ?? query },
+          }));
+        }
+      } finally {
+        setLoadingImageIdx(null);
+      }
+    },
+    [rpc],
+  );
+
+  const handlePlayTts = useCallback(async () => {
+    if (!card?.speechText) return;
+    if (ttsState === "playing" && audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+      setTtsState("idle");
+      return;
+    }
+    setTtsState("loading");
+    try {
+      const res = await rpc.call("synthesizeTts", { text: card.speechText });
+      if (!res.ok || !res.audioBase64) {
+        setTtsState("error");
+        setStatusMsg(res.error ?? "Не удалось озвучить через Gemini TTS.");
+        return;
+      }
+      const audio = new Audio(`data:${res.mimeType ?? "audio/wav"};base64,${res.audioBase64}`);
+      audioRef.current = audio;
+      audio.onended = () => setTtsState("idle");
+      audio.onerror = () => setTtsState("error");
+      await audio.play();
+      setTtsState("playing");
+    } catch {
+      setTtsState("error");
+    }
+  }, [card, rpc, ttsState]);
+
+  if (loading) {
+    return <div className="pe-card pe-card-loading">Загрузка карточки Профи Инженера…</div>;
+  }
+  if (!card) {
+    return <div className="pe-card pe-card-loading">Карточка `{cardId}` не найдена.</div>;
+  }
+
+  const cardSvg = card.svgKey ? BUILTIN_SVGS[card.svgKey] : undefined;
+
+  return (
+    <div className="pe-card" data-kind={card.kind}>
+      <div className="pe-card-head">
+        <div>
+          <div className="pe-card-title">{card.title}</div>
+          {card.subtitle && <div className="pe-card-sub">{card.subtitle}</div>}
+        </div>
+        {card.kind === "term-picker" && (
+          <span className={`pe-guard ${selectedCount > 4 ? "pe-guard-warn" : ""}`}>
+            {selectedCount} / 4 {selectedCount > 4 ? "пережарка" : "оптимум"}
+          </span>
+        )}
+        {card.kind === "critic" && typeof card.score === "number" && (
+          <span className="pe-score-badge">{card.score} / 10</span>
+        )}
+      </div>
+
+      {/* TERM PICKER */}
+      {card.kind === "term-picker" && card.terms && (
+        <div className="pe-term-list">
+          {card.terms.map((t, idx) => {
+            const checked = Boolean(selectedTerms[idx]);
+            const svg = t.svgKey ? BUILTIN_SVGS[t.svgKey] : undefined;
+            const img = t.imageUrl
+              ? { url: t.imageUrl, caption: t.imageCaption ?? t.name }
+              : loadedImages[idx];
+            return (
+              <div
+                key={`${t.name}-${idx}`}
+                className={`pe-term-item ${checked ? "pe-term-selected" : ""}`}
+                onClick={() => setSelectedTerms((prev) => ({ ...prev, [idx]: !prev[idx] }))}
+              >
+                <div className="pe-term-top">
+                  <span className="pe-checkbox">{checked ? "✓" : ""}</span>
+                  <div className="pe-term-names">
+                    <span className="pe-term-name">{t.name}</span>
+                    {t.en && <span className="pe-term-en">{t.en}</span>}
+                  </div>
+                  {t.recommended && <span className="pe-rec-tag">На старт</span>}
+                </div>
+                <div className="pe-term-desc">{t.desc}</div>
+                {svg && (
+                  <div className="pe-visual-wrap" onClick={(e) => e.stopPropagation()}>
+                    <div className="pe-visual-cap">{svg.caption}</div>
+                    <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
+                  </div>
+                )}
+                {!svg && img && (
+                  <div className="pe-visual-wrap" onClick={(e) => e.stopPropagation()}>
+                    <div className="pe-visual-cap">
+                      <span>{img.caption}</span>
+                      <button
+                        type="button"
+                        className="pe-link-btn"
+                        onClick={() => setZoomImage({ url: img.url, title: t.name })}
+                      >
+                        Увеличить
+                      </button>
+                    </div>
+                    <img className="pe-visual-img" src={img.url} alt={t.name} loading="lazy" />
+                  </div>
+                )}
+                {!svg && !img && t.visualQuery && (
+                  <button
+                    type="button"
+                    className="pe-find-img-btn"
+                    disabled={loadingImageIdx === idx}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleLoadTermImage(idx, t.visualQuery!);
+                    }}
+                  >
+                    {loadingImageIdx === idx ? "Ищу фото…" : "Показать фото-пример"}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* BEFORE / AFTER */}
+      {card.kind === "before-after" && (
+        <div className="pe-ba-grid">
+          {card.before && (
+            <div className="pe-ba-box pe-ba-bad">
+              <div className="pe-ba-label">Было</div>
+              <div>{card.before}</div>
+            </div>
+          )}
+          {card.after && (
+            <div className="pe-ba-box pe-ba-good">
+              <div className="pe-ba-label">Стало</div>
+              <div>{card.after}</div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* VISUAL CARD */}
+      {card.kind === "visual-card" && (
+        <div className="pe-visual-wrap">
+          {cardSvg && (
+            <>
+              <div className="pe-visual-cap">{cardSvg.caption}</div>
+              <div dangerouslySetInnerHTML={{ __html: cardSvg.svg }} />
+            </>
+          )}
+          {card.imageUrl && (
+            <>
+              <div className="pe-visual-cap">
+                <span>{card.imageCaption ?? card.title}</span>
+                <button
+                  type="button"
+                  className="pe-link-btn"
+                  onClick={() => setZoomImage({ url: card.imageUrl!, title: card.title })}
+                >
+                  Увеличить
+                </button>
+              </div>
+              <img className="pe-visual-img" src={card.imageUrl} alt={card.title} loading="lazy" />
+            </>
+          )}
+          {card.mockupHtml && (
+            <iframe
+              className="pe-mockup-frame"
+              sandbox=""
+              title={card.title}
+              srcDoc={card.mockupHtml}
+            />
+          )}
+        </div>
+      )}
+
+      {/* CRITIC */}
+      {card.kind === "critic" && card.weaknesses && card.weaknesses.length > 0 && (
+        <ul className="pe-critic-list">
+          {card.weaknesses.map((w, i) => (
+            <li key={i}>{w}</li>
+          ))}
+        </ul>
+      )}
+
+      {/* ON-DEMAND AUDIO EXPLAINER */}
+      {card.speechText && (
+        <div className="pe-tts-row">
+          <button
+            type="button"
+            className="pe-tts-btn"
+            disabled={ttsState === "loading"}
+            onClick={() => void handlePlayTts()}
+          >
+            {ttsState === "loading"
+              ? "Озвучиваю (Gemini 3.8 TTS)…"
+              : ttsState === "playing"
+                ? "❚❚ Пауза"
+                : "▶ Послушать объяснение"}
+          </button>
+        </div>
+      )}
+
+      {/* PROMPT BRIDGE FOOTER */}
+      {finalPrompt && (
+        <div className="pe-bridge">
+          <div className="pe-bridge-preview">{finalPrompt}</div>
+          <div className="pe-bridge-actions">
+            <button type="button" className="pe-btn-secondary" onClick={() => void applyToMain(false)}>
+              → В поле ввода слева
+            </button>
+            <button type="button" className="pe-btn-primary" onClick={() => void applyToMain(true)}>
+              ⚡ Отправить слева
+            </button>
+          </div>
+        </div>
+      )}
+
+      {statusMsg && (
+        <div className="pe-status-row">
+          <span>{statusMsg}</span>
+          {prevDraft !== null && (
+            <button type="button" className="pe-link-btn" onClick={undoDraft}>
+              ↩ Вернуть черновик
+            </button>
+          )}
+        </div>
+      )}
+
+      {zoomImage && (
+        <div className="pe-lightbox" onClick={() => setZoomImage(null)}>
+          <div className="pe-lightbox-inner" onClick={(e) => e.stopPropagation()}>
+            <div className="pe-visual-cap">
+              <strong>{zoomImage.title}</strong>
+              <button type="button" className="pe-link-btn" onClick={() => setZoomImage(null)}>
+                Закрыть ✕
+              </button>
+            </div>
+            <img className="pe-lightbox-img" src={zoomImage.url} alt={zoomImage.title} />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

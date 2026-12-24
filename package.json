@@ -1,0 +1,47 @@
+{
+  "name": "bb-plugin-profi-engineer",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Профи Инженер — личный диалоговый и голосовой инженер-переводчик в правом сайдбаре BB: переводит простые слова, сайты и скриншоты в точные промпты с терминами и объясняет ответы основного агента.",
+  "engines": {
+    "bb": ">=0.44",
+    "bbPluginSdk": ">=0.5.29"
+  },
+  "bb": {
+    "name": "Профи Инженер",
+    "description": "Личный инженер-переводчик в правом сайдбаре: нативный чат, живой голосовой звонок с показом экрана (Gemini Live), словарь терминов с картинками и отправка промптов в основной чат.",
+    "branding": {
+      "icon": "./assets/icon.svg"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": [
+      "skills"
+    ]
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0"
+  },
+  "keywords": [
+    "bb-plugin",
+    "profi-engineer",
+    "prompt",
+    "voice",
+    "gemini-live",
+    "companion"
+  ],
+  "license": "MIT",
+  "author": "Kirill Vechkasov",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test src/*.test.ts",
+    "build": "npm run typecheck && npm test && bb plugin build ."
+  }
+}

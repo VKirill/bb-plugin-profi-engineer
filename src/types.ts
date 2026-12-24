@@ -1,0 +1,133 @@
+export type SendMode = "draft" | "send";
+
+export type GeminiVoiceName = "Charon" | "Puck" | "Fenrir" | "Kore" | "Aoede";
+
+export type GeminiLiveModel =
+  | "gemini-3.8-live"
+  | "gemini-4-live"
+  | "gemini-3.8-live-extended-thinking"
+  | "gemini-2.5-flash-native-audio-latest";
+
+export interface ProfiPrefs {
+  /** Provider ID for the right-side companion ThreadChat (empty = BB default). */
+  providerId: string;
+  /** Model ID for the right-side companion ThreadChat (empty = provider default). */
+  model: string;
+  /** Env Catalog secret name for Gemini API key (used for Live Voice + TTS). */
+  geminiKeyCatalog: string;
+  /** Whether a manual fallback key is stored in plugin secrets (never sent raw to UI). */
+  hasManualGeminiKey: boolean;
+  /** Live Voice model (bidiGenerateContent). */
+  liveModel: GeminiLiveModel;
+  /** Voice name for Gemini Live & TTS explanations. */
+  voiceName: GeminiVoiceName;
+  /** Auto-open right sidebar on New Thread screen. */
+  autoOpenOnNewThread: boolean;
+  /** Default action when engineer pushes a prompt to the main chat. */
+  defaultSendMode: SendMode;
+  /** How many recent messages to read from the main thread (5..20). */
+  contextMessagesLimit: number;
+}
+
+export const DEFAULT_PREFS: ProfiPrefs = {
+  providerId: "",
+  model: "",
+  geminiKeyCatalog: "GEMINI_API_KEY_AISTUDIO",
+  hasManualGeminiKey: false,
+  liveModel: "gemini-3.8-live",
+  voiceName: "Charon",
+  autoOpenOnNewThread: false,
+  defaultSendMode: "draft",
+  contextMessagesLimit: 12,
+};
+
+export const LIVE_MODELS: readonly { id: GeminiLiveModel; label: string }[] = [
+  { id: "gemini-3.8-live", label: "Gemini 3.8 Live (рекомендуется)" },
+  { id: "gemini-4-live", label: "Gemini 4 Live" },
+  { id: "gemini-3.8-live-extended-thinking", label: "Gemini 3.8 Live · Thinking" },
+  { id: "gemini-2.5-flash-native-audio-latest", label: "Gemini 2.5 Flash Native Audio" },
+];
+
+export const GEMINI_VOICES: readonly { id: GeminiVoiceName; label: string }[] = [
+  { id: "Charon", label: "Charon — спокойный мужской (рекомендуется)" },
+  { id: "Fenrir", label: "Fenrir — глубокий уверенный мужской" },
+  { id: "Puck", label: "Puck — живой энергичный мужской" },
+  { id: "Kore", label: "Kore — чёткий женский" },
+  { id: "Aoede", label: "Aoede — мягкий женский" },
+];
+
+const VALID_LIVE_MODELS = new Set<string>(LIVE_MODELS.map((m) => m.id));
+const VALID_VOICES = new Set<string>(GEMINI_VOICES.map((v) => v.id));
+
+/** Field-by-field safe normalization so schema evolution never wipes user settings. */
+export function normalizePrefs(raw: Record<string, unknown> | null | undefined, hasManualKey = false): ProfiPrefs {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const providerId = typeof src.providerId === "string" ? src.providerId.trim() : DEFAULT_PREFS.providerId;
+  const model = typeof src.model === "string" ? src.model.trim() : DEFAULT_PREFS.model;
+  const geminiKeyCatalog =
+    typeof src.geminiKeyCatalog === "string" ? src.geminiKeyCatalog.trim() : DEFAULT_PREFS.geminiKeyCatalog;
+  const liveModel =
+    typeof src.liveModel === "string" && VALID_LIVE_MODELS.has(src.liveModel)
+      ? (src.liveModel as GeminiLiveModel)
+      : DEFAULT_PREFS.liveModel;
+  const voiceName =
+    typeof src.voiceName === "string" && VALID_VOICES.has(src.voiceName)
+      ? (src.voiceName as GeminiVoiceName)
+      : DEFAULT_PREFS.voiceName;
+  const autoOpenOnNewThread =
+    typeof src.autoOpenOnNewThread === "boolean" ? src.autoOpenOnNewThread : DEFAULT_PREFS.autoOpenOnNewThread;
+  const defaultSendMode: SendMode =
+    src.defaultSendMode === "send" || src.defaultSendMode === "draft"
+      ? src.defaultSendMode
+      : DEFAULT_PREFS.defaultSendMode;
+  const limitNum = typeof src.contextMessagesLimit === "number" ? Math.round(src.contextMessagesLimit) : DEFAULT_PREFS.contextMessagesLimit;
+  const contextMessagesLimit = Number.isFinite(limitNum) ? Math.min(20, Math.max(3, limitNum)) : DEFAULT_PREFS.contextMessagesLimit;
+
+  return {
+    providerId,
+    model,
+    geminiKeyCatalog,
+    hasManualGeminiKey: hasManualKey,
+    liveModel,
+    voiceName,
+    autoOpenOnNewThread,
+    defaultSendMode,
+    contextMessagesLimit,
+  };
+}
+
+export interface TermItem {
+  name: string;
+  en?: string;
+  desc: string;
+  recommended?: boolean;
+  visualQuery?: string;
+  svgKey?: string;
+  imageUrl?: string;
+  imageCaption?: string;
+}
+
+export interface ProfiCardPayload {
+  id: string;
+  kind: "term-picker" | "before-after" | "visual-card" | "prompt-bridge" | "critic";
+  title: string;
+  subtitle?: string;
+  /** Term picker items */
+  terms?: TermItem[];
+  /** Prompt template or ready-to-send prompt (supports {{TERMS}} placeholder for term-picker) */
+  prompt?: string;
+  /** Before / After comparison */
+  before?: string;
+  after?: string;
+  /** Visual card fields */
+  svgKey?: string;
+  imageUrl?: string;
+  imageCaption?: string;
+  mockupHtml?: string;
+  /** Critic fields */
+  score?: number;
+  weaknesses?: string[];
+  /** Optional concise Russian text for on-demand 1-click TTS playback */
+  speechText?: string;
+  createdAt: number;
+}
