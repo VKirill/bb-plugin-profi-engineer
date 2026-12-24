@@ -428,42 +428,72 @@ export default async function plugin(bb: BbPluginApi) {
       }
     },
 
-    startCompanion: async ({ scopeKey, mainThreadId, projectId, prompt, mainDraftText }) => {
+    startCompanion: async ({ scopeKey, mainThreadId, projectId, prompt, composerRequest, mainDraftText }) => {
       const prefs = await readPrefs();
-      const resolvedProjectId = await resolveFallbackProjectId(projectId);
+      const resolvedProjectId = composerRequest?.projectId ?? (await resolveFallbackProjectId(projectId));
 
       // Reuse existing companion thread if still alive
       const existingId = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
       if (existingId) {
         try {
           await bb.sdk.threads.get({ threadId: existingId });
-          await bb.sdk.threads.send({
-            threadId: existingId,
-            input: [{ type: "text", text: prompt, mentions: [] }],
-            mode: "auto",
-          });
+          const nextInput = composerRequest?.input
+            ? (composerRequest.input as Parameters<typeof bb.sdk.threads.send>[0]["input"])
+            : prompt
+              ? [{ type: "text" as const, text: prompt, mentions: [] }]
+              : null;
+          if (nextInput) {
+            await bb.sdk.threads.send({
+              threadId: existingId,
+              input: nextInput,
+              mode: "auto",
+            });
+          }
           return { companionThreadId: existingId };
         } catch {
           // recreate below
         }
       }
 
-      const created = await bb.sdk.threads.spawn({
-        projectId: resolvedProjectId,
-        environment: { type: "project-default" },
-        title: "Профи Инженер",
-        visibility: "hidden",
-        ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
-        ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
-        ...(prefs.model ? { model: prefs.model } : {}),
-        pluginMetadata: {
-          role: "profi-companion",
-          mainThreadId: mainThreadId ?? null,
-          lastMainDraft: (mainDraftText ?? "").slice(0, 2000),
-          scopeKey,
-        },
-        prompt,
-      });
+      const pluginMetadata = {
+        role: "profi-companion",
+        mainThreadId: mainThreadId ?? null,
+        lastMainDraft: (mainDraftText ?? "").slice(0, 2000),
+        scopeKey,
+      };
+
+      const created = composerRequest
+        ? await bb.sdk.threads.spawn({
+            projectId: resolvedProjectId,
+            providerId: composerRequest.providerId,
+            model: composerRequest.model,
+            reasoningLevel: composerRequest.reasoningLevel as never,
+            permissionMode: composerRequest.permissionMode as never,
+            ...(composerRequest.serviceTier ? { serviceTier: composerRequest.serviceTier as never } : {}),
+            ...(composerRequest.sessionOptions ? { sessionOptions: composerRequest.sessionOptions as never } : {}),
+            ...(composerRequest.executionInputSources
+              ? { executionInputSources: composerRequest.executionInputSources as never }
+              : {}),
+            environment: composerRequest.environment as never,
+            input: composerRequest.input as never,
+            ...(typeof composerRequest.sendAt === "number" ? { sendAt: composerRequest.sendAt } : {}),
+            ...(composerRequest.pluginSubmission ? { pluginSubmission: composerRequest.pluginSubmission as never } : {}),
+            title: "Профи Инженер",
+            visibility: "hidden",
+            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
+            pluginMetadata,
+          })
+        : await bb.sdk.threads.spawn({
+            projectId: resolvedProjectId,
+            environment: { type: "project-default" },
+            title: "Профи Инженер",
+            visibility: "hidden",
+            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
+            ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
+            ...(prefs.model ? { model: prefs.model } : {}),
+            pluginMetadata,
+            prompt: prompt?.trim() || "Помоги сформулировать задачу точными терминами.",
+          });
 
       const newId = created.id;
       await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, newId);

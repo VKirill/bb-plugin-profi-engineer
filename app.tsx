@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ThreadChat,
   definePluginApp,
+  experimental_NewThreadComposer as NewThreadComposer,
   experimental_useAppPanel,
   useBbContext,
   useComposer,
@@ -11,13 +12,20 @@ import {
   useRealtimeConnectionState,
   useRpc,
   type ExperimentalThreadTabProps,
+  type NewThreadRequest,
   type PluginNewThreadPanelProps,
 } from "@get-bb/plugin-sdk/app";
-import { ProfiCardDirective, findMainComposer } from "./src/cards";
+import {
+  PROFI_DRAFT_KEY_PREFIX,
+  ProfiCardDirective,
+  findMainComposer,
+  replaceComposerText,
+} from "./src/cards";
 import type { rpcContract } from "./src/contract";
 import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT } from "./src/events";
 import { GeminiLiveCall, type LiveCallStatus, type LiveVisualNote } from "./src/live-call";
 import { ProfiSettingsSection } from "./src/settings";
+import type { ProfiPrefs } from "./src/types";
 
 const TAB_ID = "profi-engineer";
 const ICON_NAME = "profi-engineer";
@@ -55,8 +63,8 @@ function ProfiEngineerSidebar(props: {
     : `new-thread:${props.projectId ?? "personal"}`;
 
   const [companionId, setCompanionId] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<ProfiPrefs | null>(null);
   const [loadingCompanion, setLoadingCompanion] = useState(true);
-  const [starterText, setStarterText] = useState("");
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
 
@@ -80,8 +88,12 @@ function ProfiEngineerSidebar(props: {
   const loadCompanion = useCallback(async () => {
     setLoadingCompanion(true);
     try {
-      const res = await rpc.call("getCompanion", { scopeKey });
+      const [res, loadedPrefs] = await Promise.all([
+        rpc.call("getCompanion", { scopeKey }),
+        rpc.call("getPrefs", {}),
+      ]);
       setCompanionId(res.companionThreadId);
+      setPrefs(loadedPrefs);
     } catch {
       setCompanionId(null);
     } finally {
@@ -100,6 +112,10 @@ function ProfiEngineerSidebar(props: {
     }
   });
 
+  useRealtime(PREFS_CHANGED_EVENT, () => {
+    void rpc.call("getPrefs", {}).then(setPrefs).catch(() => {});
+  });
+
   useEffect(() => {
     return () => {
       callRef.current?.stop();
@@ -107,14 +123,14 @@ function ProfiEngineerSidebar(props: {
     };
   }, []);
 
-  const launchCompanion = useCallback(
+  const launchCompanionFromChip = useCallback(
     async (text: string) => {
       const clean = text.trim();
       if (!clean || starting) return;
       setStarting(true);
       setStartError(null);
       try {
-        const draftText = (mainComposerRef.current as unknown as { text?: string } | null)?.text ?? "";
+        const draftText = mainComposerRef.current?.text ?? "";
         const res = await rpc.call("startCompanion", {
           scopeKey,
           mainThreadId: props.mainThreadId,
@@ -123,7 +139,6 @@ function ProfiEngineerSidebar(props: {
           mainDraftText: draftText,
         });
         setCompanionId(res.companionThreadId);
-        setStarterText("");
       } catch (err) {
         setStartError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -131,6 +146,44 @@ function ProfiEngineerSidebar(props: {
       }
     },
     [props.mainThreadId, props.projectId, rpc, scopeKey, starting],
+  );
+
+  const handleNativeComposerSubmit = useCallback(
+    async (request: NewThreadRequest) => {
+      setStarting(true);
+      setStartError(null);
+      try {
+        const draftText = mainComposerRef.current?.text ?? "";
+        const res = await rpc.call("startCompanion", {
+          scopeKey,
+          mainThreadId: props.mainThreadId,
+          projectId: request.projectId ?? props.projectId,
+          composerRequest: request as unknown as {
+            projectId: string;
+            providerId: string;
+            model: string;
+            reasoningLevel: string;
+            permissionMode: string;
+            environment: unknown;
+            input: unknown[];
+            serviceTier?: string;
+            sessionOptions?: Record<string, unknown>;
+            executionInputSources?: Record<string, unknown>;
+            sendAt?: number;
+            pluginSubmission?: { pluginId: string; data: unknown };
+          },
+          mainDraftText: draftText,
+        });
+        setCompanionId(res.companionThreadId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setStartError(msg);
+        throw err;
+      } finally {
+        setStarting(false);
+      }
+    },
+    [props.mainThreadId, props.projectId, rpc, scopeKey],
   );
 
   const handleReset = useCallback(async () => {
@@ -143,9 +196,7 @@ function ProfiEngineerSidebar(props: {
   const applyPromptToMain = useCallback(async (prompt: string, submit: boolean): Promise<string> => {
     const c = mainComposerRef.current;
     if (!c) return "Поле ввода основного чата не найдено на экране.";
-    const api = c as unknown as { replace?: (v: string) => void; setText?: (v: string) => void };
-    if (typeof api.replace === "function") api.replace(prompt);
-    else if (typeof api.setText === "function") api.setText(prompt);
+    replaceComposerText(c, prompt);
     if (submit) {
       try {
         await c.submit();
@@ -170,7 +221,7 @@ function ProfiEngineerSidebar(props: {
     setCallMessage("Получаю одноразовый токен Gemini Live…");
     setTranscript([]);
 
-    const draftText = (mainComposerRef.current as unknown as { text?: string } | null)?.text ?? "";
+    const draftText = mainComposerRef.current?.text ?? "";
     const session = await rpc.call("createLiveSession", {
       mainThreadId: props.mainThreadId,
       mainDraftText: draftText,
@@ -347,8 +398,8 @@ function ProfiEngineerSidebar(props: {
                   className="pe-starter-chip"
                   disabled={starting}
                   onClick={() => {
-                    const draft = (mainComposerRef.current as unknown as { text?: string } | null)?.text?.trim();
-                    void launchCompanion(
+                    const draft = mainComposerRef.current?.text?.trim();
+                    void launchCompanionFromChip(
                       draft
                         ? `Вот мой черновик слева:\n«${draft}»\nПодбери к нему 3–4 точных профессиональных термина с пояснениями и картинками, и собери готовый промпт.`
                         : "Помоги сформулировать сильный стартовый промпт: сначала вытащи словарь терминов под мою задачу.",
@@ -363,7 +414,7 @@ function ProfiEngineerSidebar(props: {
                     className="pe-starter-chip"
                     disabled={starting}
                     onClick={() =>
-                      void launchCompanion(
+                      void launchCompanionFromChip(
                         "Прочитай последние сообщения основного треда слева и объясни простыми человеческими словами, что агент только что сделал и что лучше ответить дальше.",
                       )
                     }
@@ -376,7 +427,7 @@ function ProfiEngineerSidebar(props: {
                   className="pe-starter-chip"
                   disabled={starting}
                   onClick={() =>
-                    void launchCompanion(
+                    void launchCompanionFromChip(
                       "Посмотри текущую задачу слева глазами жёсткого критика: поставь честную оценку из 10, назови 3 слабых места и собери промпт с правками.",
                     )
                   }
@@ -386,33 +437,20 @@ function ProfiEngineerSidebar(props: {
               </div>
             </div>
 
-            <div className="pe-starter-form">
-              <textarea
-                className="pe-starter-ta"
-                placeholder="Опишите идею своими словами или вставьте ссылку на сайт-референс…"
-                value={starterText}
-                disabled={starting}
-                onChange={(e) => setStarterText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void launchCompanion(starterText);
-                  }
-                }}
+            {startError && <div className="pe-starter-error">{startError}</div>}
+
+            <div className="pe-starter-native-wrap">
+              <NewThreadComposer
+                key={scopeKey}
+                defaultProjectId={props.projectId ?? undefined}
+                defaultProviderId={prefs?.providerId || undefined}
+                defaultModel={prefs?.model || undefined}
+                draftKey={`${PROFI_DRAFT_KEY_PREFIX}${scopeKey}`}
+                placeholder="Опишите идею своими словами, надиктуйте голосом или вставьте скриншот…"
+                layout="contained"
+                className="pe-native-composer"
+                onSubmit={handleNativeComposerSubmit}
               />
-              {startError && <div style={{ color: "#f87171", fontSize: 12 }}>{startError}</div>}
-              <div className="pe-starter-foot">
-                <span style={{ fontSize: 11, opacity: 0.65 }}>Enter — начать нативный чат BB</span>
-                <button
-                  type="button"
-                  className="pe-btn-primary"
-                  style={{ flex: "0 0 auto", padding: "6px 14px" }}
-                  disabled={starting || !starterText.trim()}
-                  onClick={() => void launchCompanion(starterText)}
-                >
-                  {starting ? "Запускаю…" : "Спросить →"}
-                </button>
-              </div>
             </div>
           </div>
         )}
@@ -430,7 +468,9 @@ function ThreadProfiPanel(props: ExperimentalThreadTabProps) {
 function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
   const page = useBbContext();
   const composers = useComposers();
-  const newComp = composers.find((c) => c.scope.kind === "new-thread");
+  const newComp = composers.find(
+    (c) => c.scope.kind === "new-thread" && !c.key.includes(PROFI_DRAFT_KEY_PREFIX),
+  );
   const projectId = newComp?.selection?.projectId ?? props.projectId ?? page.projectId ?? null;
   return <ProfiEngineerSidebar mainThreadId={null} projectId={projectId} />;
 }
@@ -441,6 +481,7 @@ function ProfiComposerButton() {
   const rpc = useRpc<typeof rpcContract>();
   const connection = useRealtimeConnectionState();
   const autoOpenedRef = useRef(false);
+  const isOwnProfiComposer = composer.key.includes(PROFI_DRAFT_KEY_PREFIX);
 
   const openPanel = useCallback(() => {
     panel.toggleTab({
@@ -448,23 +489,27 @@ function ProfiComposerButton() {
     });
   }, [panel]);
 
-  // Respect "autoOpenOnNewThread" setting on the New Thread composer
+  // Respect "autoOpenOnNewThread" setting on the main New Thread composer only
   useEffect(() => {
-    if (composer.scope.kind !== "new-thread" || connection !== "connected" || autoOpenedRef.current) return;
+    if (isOwnProfiComposer || composer.scope.kind !== "new-thread" || connection !== "connected" || autoOpenedRef.current) {
+      return;
+    }
     autoOpenedRef.current = true;
     void rpc
       .call("getPrefs", {})
-      .then((prefs) => {
-        if (prefs.autoOpenOnNewThread) {
+      .then((loadedPrefs) => {
+        if (loadedPrefs.autoOpenOnNewThread) {
           panel.openTab({
             tab: { id: TAB_ID, context: { kind: "thread" }, availability: "fixed" },
           });
         }
       })
       .catch(() => {});
-  }, [composer.scope.kind, connection, panel, rpc]);
+  }, [composer.scope.kind, connection, isOwnProfiComposer, panel, rpc]);
 
   useRealtime(PREFS_CHANGED_EVENT, () => {});
+
+  if (isOwnProfiComposer) return null;
 
   return (
     <button

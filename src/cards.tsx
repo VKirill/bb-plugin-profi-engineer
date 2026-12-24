@@ -9,38 +9,32 @@ import type { rpcContract } from "./contract";
 import type { ProfiCardPayload } from "./types";
 import { BUILTIN_SVGS } from "./visuals";
 
-/** Finds the left/main composer (not the companion's own compact composer). */
+export const PROFI_DRAFT_KEY_PREFIX = "profi-engineer:";
+
+/** Finds the left/main composer (never the companion's own ThreadChat or NewThreadComposer). */
 export function findMainComposer(
   composers: readonly PluginComposerApi[],
   companionThreadId?: string | null,
 ): PluginComposerApi | null {
-  // Prefer a thread composer that is NOT our companion thread
-  const mainThread = composers.find(
-    (c) => c.scope.kind === "thread" && (!companionThreadId || c.scope.threadId !== companionThreadId),
-  );
+  const isOwnComposer = (c: PluginComposerApi) =>
+    c.key.includes(PROFI_DRAFT_KEY_PREFIX) ||
+    (c.scope.kind === "thread" && Boolean(companionThreadId) && c.scope.threadId === companionThreadId);
+
+  const candidates = composers.filter((c) => !isOwnComposer(c));
+  const mainThread = candidates.find((c) => c.scope.kind === "thread");
   if (mainThread) return mainThread;
-  // Otherwise prefer the new-thread composer
-  const newThread = composers.find((c) => c.scope.kind === "new-thread");
+  const newThread = candidates.find((c) => c.scope.kind === "new-thread");
   if (newThread) return newThread;
-  return composers[0] ?? null;
+  return candidates[0] ?? null;
 }
 
-function replaceComposerText(composer: PluginComposerApi, text: string): boolean {
-  const api = composer as unknown as {
-    replace?: (value: string) => void;
-    setText?: (value: string) => void;
-    insert?: (value: string, opts?: { at?: "cursor" | "end" }) => void;
-  };
-  if (typeof api.replace === "function") {
-    api.replace(text);
+export function replaceComposerText(composer: PluginComposerApi, text: string): boolean {
+  if (typeof composer.replace === "function") {
+    composer.replace({ text, mentions: [] });
     return true;
   }
-  if (typeof api.setText === "function") {
-    api.setText(text);
-    return true;
-  }
-  if (typeof api.insert === "function") {
-    api.insert(text, { at: "end" });
+  if (typeof composer.insert === "function") {
+    composer.insert(text, { at: "end" });
     return true;
   }
   return false;
@@ -128,7 +122,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         setStatusMsg("Не найдено поле ввода основного чата — скопируйте текст вручную.");
         return;
       }
-      const prev = (mainComposer as unknown as { text?: string }).text ?? "";
+      const prev = mainComposer.text ?? "";
       setPrevDraft(prev);
       replaceComposerText(mainComposer, finalPrompt);
       if (submitNow) {

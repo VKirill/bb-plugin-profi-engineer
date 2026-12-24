@@ -202,7 +202,7 @@
   font-weight: 700;
 }
 
-/* Main ThreadChat container */
+/* Main ThreadChat & native NewThreadComposer container */
 .pe-chat-body {
   flex: 1;
   min-height: 0;
@@ -210,29 +210,41 @@
   flex-direction: column;
 }
 
+/* Keep the right-side native BB composer clean: hide other plugins' action buttons,
+   while preserving native BB voice dictation, attachments, model picker, and submit. */
+.pe-chat-body [data-plugin-composer-action],
+.pe-chat-body [data-plugin-composer-action-plugin],
+.pe-chat-body [data-plugin-composer-action-overflow],
+.pe-chat-body button[aria-label="More plugin actions"] {
+  display: none !important;
+}
+
 .pe-thread-chat {
   flex: 1;
   min-height: 0;
 }
 
-/* Minimal starter state before first message */
+/* Minimal starter state before first message — powered by native BB NewThreadComposer */
 .pe-starter {
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 16px 14px 14px;
-  gap: 14px;
+  gap: 10px;
 }
 
 .pe-starter-hero {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding: 14px 14px 4px;
+  overflow-y: auto;
+  min-height: 0;
 }
 
 .pe-starter-h {
-  font-size: 15px;
+  font-size: 14.5px;
   font-weight: 700;
 }
 
@@ -240,13 +252,14 @@
   font-size: 12.5px;
   opacity: 0.75;
   line-height: 1.5;
+  margin: 0;
 }
 
 .pe-starter-chips {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: 4px;
 }
 
 .pe-starter-chip {
@@ -264,34 +277,23 @@
   background: rgba(16, 185, 129, 0.1);
 }
 
-.pe-starter-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border-radius: 12px;
-  border: 1px solid rgba(128, 128, 128, 0.28);
-  background: rgba(128, 128, 128, 0.05);
+.pe-starter-error {
+  margin: 0 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(248, 113, 113, 0.12);
+  color: #f87171;
+  font-size: 12px;
 }
 
-.pe-starter-ta {
+.pe-starter-native-wrap {
+  flex-shrink: 0;
+  padding: 0 10px 10px;
+  min-width: 0;
+}
+
+.pe-native-composer {
   width: 100%;
-  min-height: 68px;
-  background: transparent;
-  border: none;
-  outline: none;
-  color: inherit;
-  font-family: inherit;
-  font-size: 13px;
-  resize: none;
-  line-height: 1.45;
-}
-
-.pe-starter-foot {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
 }
 
 .pe-topbar-icon {

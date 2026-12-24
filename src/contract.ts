@@ -51,6 +51,28 @@ const cardSchema = z.object({
   createdAt: z.number(),
 });
 
+const composerRequestSchema = z
+  .object({
+    projectId: z.string().min(1),
+    providerId: z.string().min(1),
+    model: z.string().min(1),
+    reasoningLevel: z.string().min(1),
+    permissionMode: z.string().min(1),
+    serviceTier: z.string().optional(),
+    sessionOptions: z.record(z.string(), z.unknown()).optional(),
+    executionInputSources: z.record(z.string(), z.unknown()).optional(),
+    environment: z.unknown(),
+    input: z.array(z.unknown()),
+    sendAt: z.number().optional(),
+    pluginSubmission: z
+      .object({
+        pluginId: z.string(),
+        data: z.unknown(),
+      })
+      .optional(),
+  })
+  .passthrough();
+
 export const rpcContract = defineRpcContract({
   getPrefs: {
     input: z.object({}),
@@ -107,7 +129,8 @@ export const rpcContract = defineRpcContract({
       scopeKey: z.string(),
       mainThreadId: z.string().nullable(),
       projectId: z.string().nullable(),
-      prompt: z.string().min(1),
+      prompt: z.string().min(1).optional(),
+      composerRequest: composerRequestSchema.optional(),
       mainDraftText: z.string().optional(),
     }),
     output: z.object({
