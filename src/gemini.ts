@@ -106,10 +106,10 @@ export function buildLiveSystemInstruction(opts: {
     parts.push(`Текущий проект: ${opts.projectName}.`);
   }
   if (opts.mainDraftText.trim()) {
-    parts.push(`Текущий черновик пользователя в левом поле ввода:\n"""\n${opts.mainDraftText.slice(0, 2000)}\n"""`);
+    parts.push(`Текущий черновик пользователя в левом поле ввода:\n"""\n${opts.mainDraftText}\n"""`);
   }
   if (opts.mainThreadSummary.trim()) {
-    parts.push(`Последние сообщения из основного рабочего треда слева:\n${opts.mainThreadSummary.slice(0, 6000)}`);
+    parts.push(`Последние сообщения из основного рабочего треда слева:\n${opts.mainThreadSummary}`);
   } else {
     parts.push("Сейчас открыт новый пустой тред — ты помогаешь сформировать самый первый стартовый промпт.");
   }

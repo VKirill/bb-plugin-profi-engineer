@@ -89,10 +89,11 @@ test("skills/profi-engineer/SKILL.md has valid BB YAML frontmatter", () => {
 });
 
 test("extractMessagesFromEvents reads real BB client/turn/requested and agentMessage events", () => {
+  const longBody = "Абзац ".repeat(2500);
   const realEventsDesc = [
     {
       type: "item/completed",
-      data: { item: { type: "agentMessage", id: "i20", text: "Готово, собрал первый видеоурок на 16 минут." } },
+      data: { item: { type: "agentMessage", id: "i20", text: `Готово, собрал первый видеоурок на 16 минут.\n${longBody}` } },
     },
     {
       type: "item/completed",
@@ -115,6 +116,7 @@ test("extractMessagesFromEvents reads real BB client/turn/requested and agentMes
   assert.equal(msgs[0].text, "Сделай первый урок презентации");
   assert.equal(msgs[1].role, "assistant");
   assert.ok(msgs[1].text.includes("16 минут"));
+  assert.equal(msgs[1].text.length, `Готово, собрал первый видеоурок на 16 минут.\n${longBody}`.trim().length);
 });
 
 test("resolveVariantsInput and resolveTermsInput parse JSON strings safely for bb_call_tool", () => {

@@ -664,7 +664,7 @@ export default async function plugin(bb: BbPluginApi) {
       const pluginMetadata = {
         role: "profi-companion",
         mainThreadId: mainThreadId ?? null,
-        lastMainDraft: (mainDraftText ?? "").slice(0, 2000),
+        lastMainDraft: mainDraftText ?? "",
         scopeKey,
       };
 
