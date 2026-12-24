@@ -8,6 +8,7 @@ import {
   experimental_lazy,
   experimental_useAppPanel,
   experimental_useRpcQuery,
+  experimental_useThread,
   useBbContext,
   useComposer,
   useComposers,
@@ -71,9 +72,24 @@ function ProfiEngineerIcon({ className = "size-4" }: { className?: string }) {
   );
 }
 
+function formatShortTime(ts: number): string {
+  try {
+    return new Date(ts).toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
 function ProfiEngineerSidebar(props: {
   mainThreadId: string | null;
   projectId: string | null;
+  sectionId: string | null;
+  environmentId: string | null;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const composers = useComposers();
@@ -86,7 +102,12 @@ function ProfiEngineerSidebar(props: {
   const companionQuery = experimental_useRpcQuery({
     contract: clientReadContract,
     method: "getCompanion",
-    input: { scopeKey },
+    input: { scopeKey, mainThreadId: props.mainThreadId },
+  });
+  const historyQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "listCompanions",
+    input: { scopeKey, mainThreadId: props.mainThreadId, projectId: props.projectId },
   });
   const prefsQuery = experimental_useRpcQuery({
     contract: clientReadContract,
@@ -99,6 +120,9 @@ function ProfiEngineerSidebar(props: {
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  const historyItems = historyQuery.data?.items ?? [];
 
   const companionId = useMemo(() => {
     if (localOverride && localOverride.scopeKey === scopeKey) {
@@ -164,6 +188,7 @@ function ProfiEngineerSidebar(props: {
           scopeKey,
           mainThreadId: props.mainThreadId,
           projectId: props.projectId,
+          sectionId: props.sectionId,
           prompt: clean,
           mainDraftText: draftText,
         });
@@ -175,7 +200,7 @@ function ProfiEngineerSidebar(props: {
         setStarting(false);
       }
     },
-    [props.mainThreadId, props.projectId, rpc, scopeKey, starting],
+    [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey, starting],
   );
 
   const handleNativeComposerSubmit = useCallback(
@@ -187,7 +212,8 @@ function ProfiEngineerSidebar(props: {
         const res = await rpc.call("startCompanion", {
           scopeKey,
           mainThreadId: props.mainThreadId,
-          projectId: request.projectId ?? props.projectId,
+          projectId: props.projectId ?? request.projectId,
+          sectionId: props.sectionId,
           composerRequest: request as unknown as {
             projectId: string;
             providerId: string;
@@ -214,16 +240,31 @@ function ProfiEngineerSidebar(props: {
         setStarting(false);
       }
     },
-    [props.mainThreadId, props.projectId, rpc, scopeKey],
+    [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey],
   );
 
   const handleReset = useCallback(async () => {
+    setHistoryOpen(false);
     writeCachedCompanion(scopeKey, null);
     setLocalOverride({ scopeKey, threadId: null });
     setLiveNotes([]);
     setTranscript([]);
     await rpc.call("resetCompanion", { scopeKey });
   }, [rpc, scopeKey]);
+
+  const handleSelectCompanion = useCallback(
+    async (threadId: string) => {
+      setHistoryOpen(false);
+      writeCachedCompanion(scopeKey, threadId);
+      setLocalOverride({ scopeKey, threadId });
+      try {
+        await rpc.call("selectCompanion", { scopeKey, companionThreadId: threadId });
+      } catch {
+        // ignore if thread was deleted
+      }
+    },
+    [rpc, scopeKey],
+  );
 
   const applyPromptToMain = useCallback(async (prompt: string, submit: boolean): Promise<string> => {
     const c = mainComposerRef.current;
@@ -326,7 +367,7 @@ function ProfiEngineerSidebar(props: {
         <div className="pe-topbar-left">
           <ProfiEngineerIcon className="pe-topbar-icon" />
           <span className="pe-title">Профи Инженер</span>
-          <span className="pe-scope-pill">{props.mainThreadId ? "Связан с чатом" : "Новый тред"}</span>
+          <span className="pe-scope-pill">{props.mainThreadId ? "Сабтред чата" : "Новый тред"}</span>
         </div>
         <div className="pe-topbar-actions">
           <button
@@ -336,6 +377,48 @@ function ProfiEngineerSidebar(props: {
           >
             {isCallOpen ? "✕ Завершить" : "📞 Позвонить"}
           </button>
+          <div className="pe-history-anchor">
+            <button
+              type="button"
+              className={`pe-icon-btn ${historyOpen ? "active" : ""}`}
+              title="История диалогов Профи Инженера"
+              aria-label="История диалогов"
+              onClick={() => setHistoryOpen((v) => !v)}
+            >
+              🕒{historyItems.length > 0 ? ` ${historyItems.length}` : ""}
+            </button>
+            {historyOpen && (
+              <div className="pe-history-menu">
+                <div className="pe-history-head">
+                  <span>{props.mainThreadId ? "Сабтреды этого чата" : "Диалоги проекта"}</span>
+                  <button
+                    type="button"
+                    className="pe-link-btn"
+                    onClick={() => void handleReset()}
+                  >
+                    + Новый
+                  </button>
+                </div>
+                {historyItems.length === 0 ? (
+                  <div className="pe-history-empty">Пока нет сохранённых диалогов.</div>
+                ) : (
+                  <div className="pe-history-list">
+                    {historyItems.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`pe-history-item ${item.id === companionId ? "active" : ""}`}
+                        onClick={() => void handleSelectCompanion(item.id)}
+                      >
+                        <span className="pe-history-title">{item.title}</span>
+                        <span className="pe-history-time">{formatShortTime(item.createdAt)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className={`pe-icon-btn ${settingsOpen ? "active" : ""}`}
@@ -349,11 +432,11 @@ function ProfiEngineerSidebar(props: {
             <button
               type="button"
               className="pe-icon-btn"
-              title="Начать новый диалог с Профи Инженером"
+              title="Новый диалог (предыдущий сохранится в истории 🕒)"
               aria-label="Новый диалог"
               onClick={() => void handleReset()}
             >
-              ↻
+              ＋
             </button>
           )}
         </div>
@@ -482,8 +565,13 @@ function ProfiEngineerSidebar(props: {
 
             <div className="pe-starter-native-wrap">
               <NewThreadComposer
-                key={scopeKey}
+                key={`${scopeKey}:${props.projectId ?? ""}:${props.environmentId ?? ""}`}
                 defaultProjectId={props.projectId ?? undefined}
+                defaultEnvironment={
+                  props.environmentId
+                    ? { type: "reuse", environmentId: props.environmentId }
+                    : undefined
+                }
                 defaultProviderId={prefs?.providerId || undefined}
                 defaultModel={prefs?.model || undefined}
                 draftKey={`${PROFI_DRAFT_KEY_PREFIX}${scopeKey}`}
@@ -537,8 +625,19 @@ function ProfiEngineerSidebar(props: {
 
 function ThreadProfiPanel(props: ExperimentalThreadTabProps) {
   const page = useBbContext();
-  const projectId = page.projectId ?? null;
-  return <ProfiEngineerSidebar mainThreadId={props.threadId} projectId={projectId} />;
+  const threadState = experimental_useThread(props.threadId);
+  const t = threadState.status === "ready" ? threadState.thread : null;
+  const projectId = t?.projectId ?? page.projectId ?? null;
+  const sectionId = t?.sectionId ?? null;
+  const environmentId = t?.environmentId ?? null;
+  return (
+    <ProfiEngineerSidebar
+      mainThreadId={props.threadId}
+      projectId={projectId}
+      sectionId={sectionId}
+      environmentId={environmentId}
+    />
+  );
 }
 
 function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
@@ -548,7 +647,14 @@ function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
     (c) => c.scope.kind === "new-thread" && !c.key.includes(PROFI_DRAFT_KEY_PREFIX),
   );
   const projectId = newComp?.selection?.projectId ?? props.projectId ?? page.projectId ?? null;
-  return <ProfiEngineerSidebar mainThreadId={null} projectId={projectId} />;
+  return (
+    <ProfiEngineerSidebar
+      mainThreadId={null}
+      projectId={projectId}
+      sectionId={null}
+      environmentId={null}
+    />
+  );
 }
 
 /** Silent watcher for the "autoOpenOnNewThread" preference (shares cached getPrefs query, renders nothing). */

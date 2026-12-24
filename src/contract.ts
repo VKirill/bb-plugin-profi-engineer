@@ -73,6 +73,13 @@ const composerRequestSchema = z
   })
   .passthrough();
 
+const companionSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  createdAt: z.number(),
+  isActive: z.boolean(),
+});
+
 export const rpcContract = defineRpcContract({
   getPrefs: {
     input: z.object({}),
@@ -114,17 +121,39 @@ export const rpcContract = defineRpcContract({
   getCompanion: {
     input: z.object({
       scopeKey: z.string(),
+      mainThreadId: z.string().nullable().optional(),
     }),
     output: z.object({
       companionThreadId: z.string().nullable(),
     }),
     tags: (input) => ["companion", `companion:${input.scopeKey}`],
   },
+  listCompanions: {
+    input: z.object({
+      scopeKey: z.string(),
+      mainThreadId: z.string().nullable().optional(),
+      projectId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      items: z.array(companionSummarySchema),
+    }),
+    tags: (input) => ["companion", `companion:${input.scopeKey}`, `history:${input.scopeKey}`],
+  },
+  selectCompanion: {
+    input: z.object({
+      scopeKey: z.string(),
+      companionThreadId: z.string().min(1),
+    }),
+    output: z.object({
+      companionThreadId: z.string(),
+    }),
+  },
   startCompanion: {
     input: z.object({
       scopeKey: z.string(),
       mainThreadId: z.string().nullable(),
       projectId: z.string().nullable(),
+      sectionId: z.string().nullable().optional(),
       prompt: z.string().min(1).optional(),
       composerRequest: composerRequestSchema.optional(),
       mainDraftText: z.string().optional(),

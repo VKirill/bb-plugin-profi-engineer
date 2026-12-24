@@ -17,9 +17,41 @@ import { matchBuiltinSvgKey, searchWikimediaImage } from "./src/visuals";
 
 const PREFS_KEY = "prefs";
 const COMPANION_PREFIX = "companion:";
+const HISTORY_PREFIX = "history:";
 const CARD_PREFIX = "card:";
 const MAX_CACHE_ENTRIES = 200;
+const MAX_HISTORY_ENTRIES = 30;
 const ENV_CATALOG_TTL_MS = 60_000;
+
+interface StoredHistoryEntry {
+  id: string;
+  title: string;
+  createdAt: number;
+}
+
+function makeCompanionTitle(rawText?: string | null): string {
+  const clean = (rawText ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "🔥 Профи Инженер";
+  const snippet = clean.length > 42 ? `${clean.slice(0, 41)}…` : clean;
+  return `🔥 Профи · ${snippet}`;
+}
+
+function extractFirstTextFromInput(input?: unknown[]): string {
+  if (!Array.isArray(input)) return "";
+  for (const part of input) {
+    if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+      const t = String((part as Record<string, unknown>).text).trim();
+      if (t) return t;
+    }
+  }
+  return "";
+}
+
+function isProfiThreadRow(row: Record<string, unknown>): boolean {
+  if (row.originPluginId === "profi-engineer") return true;
+  const title = typeof row.title === "string" ? row.title : "";
+  return title.startsWith("Профи Инженер") || title.startsWith("🔥 Профи");
+}
 
 function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V): void {
   if (map.has(key)) map.delete(key);
@@ -188,6 +220,73 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (err) {
       bb.log.warn(`Failed to read main thread events (${mainThreadId}): ${String(err)}`);
       return "";
+    }
+  };
+
+  const readHistoryEntries = async (scopeKey: string): Promise<StoredHistoryEntry[]> => {
+    const raw = await bb.storage.kv.get<StoredHistoryEntry[]>(`${HISTORY_PREFIX}${scopeKey}`);
+    return Array.isArray(raw) ? raw.filter((e) => e && typeof e.id === "string") : [];
+  };
+
+  const recordHistoryEntry = async (scopeKey: string, entry: StoredHistoryEntry): Promise<void> => {
+    const prev = await readHistoryEntries(scopeKey);
+    const next = [entry, ...prev.filter((e) => e.id !== entry.id)].slice(0, MAX_HISTORY_ENTRIES);
+    await bb.storage.kv.set(`${HISTORY_PREFIX}${scopeKey}`, next);
+  };
+
+  const listSubthreadCompanions = async (opts: {
+    mainThreadId?: string | null;
+    projectId?: string | null;
+  }): Promise<StoredHistoryEntry[]> => {
+    try {
+      const listRes = opts.mainThreadId
+        ? await bb.sdk.threads.list({
+            parentThreadId: opts.mainThreadId,
+            includeHidden: true,
+            limit: 30,
+          })
+        : opts.projectId
+          ? await bb.sdk.threads.list({
+              projectId: opts.projectId,
+              includeHidden: true,
+              limit: 40,
+            })
+          : null;
+      if (!listRes) return [];
+      const rows = Array.isArray(listRes)
+        ? listRes
+        : ((listRes as unknown as { threads?: unknown[] }).threads ?? []);
+      const out: StoredHistoryEntry[] = [];
+      for (const raw of rows) {
+        if (!raw || typeof raw !== "object") continue;
+        const r = raw as Record<string, unknown>;
+        if (!isProfiThreadRow(r)) continue;
+        if (typeof r.id !== "string") continue;
+        out.push({
+          id: r.id,
+          title: typeof r.title === "string" && r.title.trim() ? r.title : "🔥 Профи Инженер",
+          createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
+        });
+      }
+      return out.sort((a, b) => b.createdAt - a.createdAt);
+    } catch {
+      return [];
+    }
+  };
+
+  const resolveMainThreadContext = async (
+    mainThreadId: string | null,
+  ): Promise<{ projectId: string | null; sectionId: string | null; environmentId: string | null }> => {
+    if (!mainThreadId) return { projectId: null, sectionId: null, environmentId: null };
+    try {
+      const t = (await bb.sdk.threads.get({ threadId: mainThreadId })) as unknown as Record<string, unknown>;
+      return {
+        projectId: typeof t.projectId === "string" ? t.projectId : null,
+        sectionId: typeof t.sectionId === "string" ? t.sectionId : null,
+        environmentId: typeof t.environmentId === "string" ? t.environmentId : null,
+      };
+    } catch {
+      return { projectId: null, sectionId: null, environmentId: null };
     }
   };
 
@@ -416,29 +515,83 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
 
-    getCompanion: async ({ scopeKey }) => {
+    getCompanion: async ({ scopeKey, mainThreadId }) => {
       if (companionCache.has(scopeKey)) {
         return { companionThreadId: companionCache.get(scopeKey) ?? null };
       }
       const saved = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
-      if (!saved) {
-        setBoundedCache(companionCache, scopeKey, null);
-        return { companionThreadId: null };
+      if (saved) {
+        try {
+          await bb.sdk.threads.get({ threadId: saved });
+          setBoundedCache(companionCache, scopeKey, saved);
+          return { companionThreadId: saved };
+        } catch {
+          await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
+        }
       }
-      try {
-        await bb.sdk.threads.get({ threadId: saved });
-        setBoundedCache(companionCache, scopeKey, saved);
-        return { companionThreadId: saved };
-      } catch {
-        await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
-        setBoundedCache(companionCache, scopeKey, null);
-        return { companionThreadId: null };
+
+      // Self-healing fallback: if a subthread already exists under mainThreadId, recover it automatically.
+      if (mainThreadId) {
+        const children = await listSubthreadCompanions({ mainThreadId });
+        if (children.length > 0) {
+          const latest = children[0].id;
+          await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, latest);
+          setBoundedCache(companionCache, scopeKey, latest);
+          return { companionThreadId: latest };
+        }
       }
+
+      setBoundedCache(companionCache, scopeKey, null);
+      return { companionThreadId: null };
     },
 
-    startCompanion: async ({ scopeKey, mainThreadId, projectId, prompt, composerRequest, mainDraftText }) => {
-      const prefs = await readPrefs();
-      const resolvedProjectId = composerRequest?.projectId ?? (await resolveFallbackProjectId(projectId));
+    listCompanions: async ({ scopeKey, mainThreadId, projectId }) => {
+      const activeId = companionCache.has(scopeKey)
+        ? companionCache.get(scopeKey)
+        : await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
+
+      const [stored, live] = await Promise.all([
+        readHistoryEntries(scopeKey),
+        listSubthreadCompanions({ mainThreadId: mainThreadId ?? null, projectId: projectId ?? null }),
+      ]);
+
+      const merged = new Map<string, StoredHistoryEntry>();
+      for (const item of live) merged.set(item.id, item);
+      for (const item of stored) {
+        if (!merged.has(item.id)) merged.set(item.id, item);
+      }
+
+      const items = [...merged.values()]
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, MAX_HISTORY_ENTRIES)
+        .map((e) => ({
+          id: e.id,
+          title: e.title,
+          createdAt: e.createdAt,
+          isActive: e.id === activeId,
+        }));
+
+      return { items };
+    },
+
+    selectCompanion: async ({ scopeKey, companionThreadId }) => {
+      await bb.sdk.threads.get({ threadId: companionThreadId });
+      await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, companionThreadId);
+      setBoundedCache(companionCache, scopeKey, companionThreadId);
+      bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
+      bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId });
+      return { companionThreadId };
+    },
+
+    startCompanion: async ({ scopeKey, mainThreadId, projectId, sectionId, prompt, composerRequest, mainDraftText }) => {
+      const [prefs, parentCtx] = await Promise.all([readPrefs(), resolveMainThreadContext(mainThreadId)]);
+
+      // Always bind companion to the parent thread's project & section when launched inside a thread.
+      const resolvedProjectId =
+        parentCtx.projectId ??
+        composerRequest?.projectId ??
+        (await resolveFallbackProjectId(projectId));
+      const resolvedSectionId = parentCtx.sectionId ?? sectionId ?? null;
 
       // Reuse existing companion thread if still alive
       const existingId = companionCache.has(scopeKey)
@@ -466,6 +619,9 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
 
+      const firstText = prompt ?? extractFirstTextFromInput(composerRequest?.input);
+      const title = makeCompanionTitle(firstText);
+
       const pluginMetadata = {
         role: "profi-companion",
         mainThreadId: mainThreadId ?? null,
@@ -473,9 +629,15 @@ export default async function plugin(bb: BbPluginApi) {
         scopeKey,
       };
 
+      const defaultEnv = parentCtx.environmentId
+        ? ({ type: "reuse", environmentId: parentCtx.environmentId } as const)
+        : ({ type: "project-default" } as const);
+
       const created = composerRequest
         ? await bb.sdk.threads.spawn({
             projectId: resolvedProjectId,
+            ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
+            ...(mainThreadId ? { parentThreadId: mainThreadId } : {}),
             providerId: composerRequest.providerId,
             model: composerRequest.model,
             reasoningLevel: composerRequest.reasoningLevel as never,
@@ -489,17 +651,17 @@ export default async function plugin(bb: BbPluginApi) {
             input: composerRequest.input as never,
             ...(typeof composerRequest.sendAt === "number" ? { sendAt: composerRequest.sendAt } : {}),
             ...(composerRequest.pluginSubmission ? { pluginSubmission: composerRequest.pluginSubmission as never } : {}),
-            title: "Профи Инженер",
-            visibility: "hidden",
-            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
+            title,
+            visibility: "visible",
             pluginMetadata,
           })
         : await bb.sdk.threads.spawn({
             projectId: resolvedProjectId,
-            environment: { type: "project-default" },
-            title: "Профи Инженер",
-            visibility: "hidden",
-            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
+            ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
+            ...(mainThreadId ? { parentThreadId: mainThreadId } : {}),
+            environment: defaultEnv,
+            title,
+            visibility: "visible",
             ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
             ...(prefs.model ? { model: prefs.model } : {}),
             pluginMetadata,
@@ -507,17 +669,21 @@ export default async function plugin(bb: BbPluginApi) {
           });
 
       const newId = created.id;
-      await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, newId);
+      await Promise.all([
+        bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, newId),
+        recordHistoryEntry(scopeKey, { id: newId, title, createdAt: Date.now() }),
+      ]);
       setBoundedCache(companionCache, scopeKey, newId);
-      bb.rpc.experimental_invalidate([`companion:${scopeKey}`]);
+      bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
       bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
       return { companionThreadId: newId };
     },
 
     resetCompanion: async ({ scopeKey }) => {
+      // Clears only the active view so the user can start a fresh dialogue — history is preserved!
       await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
       setBoundedCache(companionCache, scopeKey, null);
-      bb.rpc.experimental_invalidate([`companion:${scopeKey}`]);
+      bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
       bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: null });
       return { ok: true };
     },

@@ -18,6 +18,13 @@ export interface SetupOptionsData {
   geminiKeySource: string;
 }
 
+export interface CompanionSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  isActive: boolean;
+}
+
 /**
  * Zero-dependency Standard Schema V1 read contract for frontend `experimental_useRpcQuery`.
  * Avoids bundling 198 KB of Zod into the browser while preserving exact TS types and BB cache tags.
@@ -35,9 +42,15 @@ export const clientReadContract = {
     tags: () => ["setup"] as const,
   },
   getCompanion: {
-    input: pass<{ scopeKey: string }>(),
+    input: pass<{ scopeKey: string; mainThreadId?: string | null }>(),
     output: pass<{ companionThreadId: string | null }>(),
     tags: (input: { scopeKey: string }) => ["companion", `companion:${input.scopeKey}`] as const,
+  },
+  listCompanions: {
+    input: pass<{ scopeKey: string; mainThreadId?: string | null; projectId?: string | null }>(),
+    output: pass<{ items: CompanionSummary[] }>(),
+    tags: (input: { scopeKey: string }) =>
+      ["companion", `companion:${input.scopeKey}`, `history:${input.scopeKey}`] as const,
   },
   getCard: {
     input: pass<{ cardId: string }>(),
