@@ -137,16 +137,16 @@ export class GeminiLiveCall {
                 {
                   name: "draft_to_main_chat",
                   description:
-                    "Подставляет готовый сформулированный промпт в поле ввода основного чата слева (без немедленной отправки), чтобы пользователь мог его посмотреть.",
+                    "Insert a refined prompt into the main chat composer on the left without submitting it, so the user can review first.",
                   parameters: {
                     type: "OBJECT",
                     properties: {
-                      prompt: { type: "STRING", description: "Чистый, точный промпт для основного агента слева." },
-                      summary: { type: "STRING", description: "Короткое название задачи (3-7 слов)." },
+                      prompt: { type: "STRING", description: "Clean, actionable prompt for the main agent on the left." },
+                      summary: { type: "STRING", description: "Short task title (3-7 words) in the user's language." },
                       terms: {
                         type: "ARRAY",
                         items: { type: "STRING" },
-                        description: "3-4 применённых профессиональных термина.",
+                        description: "2-4 key domain terms applied (empty array if none needed).",
                       },
                     },
                     required: ["prompt", "summary"],
@@ -155,12 +155,12 @@ export class GeminiLiveCall {
                 {
                   name: "send_to_main_chat",
                   description:
-                    "Подставляет и СРАЗУ отправляет готовый промпт основному рабочему агенту слева. Вызывай, когда пользователь сказал 'отправляй', 'запускай', 'поехали'.",
+                    "Insert and immediately submit the prompt to the main working agent on the left. Call ONLY after the user explicitly confirms sending this exact prompt during this call (agreement with an idea or style is NOT consent to send).",
                   parameters: {
                     type: "OBJECT",
                     properties: {
-                      prompt: { type: "STRING", description: "Финальный промпт для отправки рабочему агенту." },
-                      summary: { type: "STRING", description: "Короткое резюме того, что отправлено." },
+                      prompt: { type: "STRING", description: "Final prompt to submit to the main agent." },
+                      summary: { type: "STRING", description: "Short summary of what is being sent." },
                     },
                     required: ["prompt", "summary"],
                   },
@@ -168,14 +168,14 @@ export class GeminiLiveCall {
                 {
                   name: "show_visual_note",
                   description:
-                    "Показывает на экране звонка компактную шпаргалку с терминами и сравнением Было -> Стало.",
+                    "Display a compact visual cheat-sheet card on the call screen with terms and an optional Before -> After contrast.",
                   parameters: {
                     type: "OBJECT",
                     properties: {
-                      title: { type: "STRING", description: "Заголовок шпаргалки." },
-                      terms: { type: "ARRAY", items: { type: "STRING" }, description: "Ключевые термины." },
-                      before: { type: "STRING", description: "Как звучало размыто." },
-                      after: { type: "STRING", description: "Как звучит точно." },
+                      title: { type: "STRING", description: "Cheat-sheet title in the user's language." },
+                      terms: { type: "ARRAY", items: { type: "STRING" }, description: "Key domain terms." },
+                      before: { type: "STRING", description: "Original vague phrasing." },
+                      after: { type: "STRING", description: "Refined precise phrasing." },
                     },
                     required: ["title", "terms"],
                   },

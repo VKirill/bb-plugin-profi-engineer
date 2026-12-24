@@ -73,9 +73,10 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
     if (!card || initializedCardRef.current === card.id) return;
     initializedCardRef.current = card.id;
     if (card.terms) {
+      const hasExplicit = card.terms.some((t) => typeof t.recommended === "boolean");
       const init: Record<number, boolean> = {};
       card.terms.forEach((t, i) => {
-        init[i] = t.recommended ?? i < 4;
+        init[i] = hasExplicit ? Boolean(t.recommended) : i < 4;
       });
       setSelectedTerms(init);
     }
@@ -110,6 +111,9 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
     if (card.kind === "style-gallery" && card.variants && card.variants.length > 0) {
       const chosen = card.variants[selectedVariantIdx] ?? card.variants[0];
       return chosen?.prompt ?? card.prompt ?? "";
+    }
+    if (card.kind === "before-after") {
+      return card.prompt?.trim() || card.after?.trim() || "";
     }
     const base = card.prompt ?? "";
     if (card.kind !== "term-picker" || !card.terms) return base;

@@ -152,6 +152,7 @@ function ProfiEngineerSidebar(props: {
   const [screenOn, setScreenOn] = useState(false);
   const [transcript, setTranscript] = useState<Array<{ role: "user" | "agent"; text: string }>>([]);
   const [liveNotes, setLiveNotes] = useState<LiveVisualNote[]>([]);
+  const [prevLiveDraft, setPrevLiveDraft] = useState<string | null>(null);
 
   const mainComposer = useMemo(
     () => findMainComposer(composers, companionId),
@@ -268,18 +269,27 @@ function ProfiEngineerSidebar(props: {
 
   const applyPromptToMain = useCallback(async (prompt: string, submit: boolean): Promise<string> => {
     const c = mainComposerRef.current;
-    if (!c) return "Поле ввода основного чата не найдено на экране.";
+    if (!c) return "Error: main chat composer is not mounted on screen; prompt was NOT drafted or sent.";
+    const previousText = c.text ?? "";
+    setPrevLiveDraft(previousText);
     replaceComposerText(c, prompt);
     if (submit) {
       try {
         await c.submit();
-        return "Промпт успешно отправлен основному агенту слева.";
+        return "Prompt submitted to the main working agent on the left.";
       } catch (err) {
-        return `Промпт подставлен в поле ввода слева, но авто-отправка заблокирована: ${err instanceof Error ? err.message : String(err)}`;
+        return `Error: prompt inserted into the left composer, but auto-submit failed (${err instanceof Error ? err.message : String(err)}). Tell the user to click Send manually.`;
       }
     }
-    return "Промпт подставлен в поле ввода основного чата слева.";
+    return "Prompt inserted into the left composer for review (previous draft saved for undo).";
   }, []);
+
+  const undoLiveDraft = useCallback(() => {
+    const c = mainComposerRef.current;
+    if (prevLiveDraft === null || !c) return;
+    replaceComposerText(c, prevLiveDraft);
+    setPrevLiveDraft(null);
+  }, [prevLiveDraft]);
 
   const toggleCall = useCallback(async () => {
     if (callStatus === "connected" || callStatus === "connecting") {
@@ -298,6 +308,7 @@ function ProfiEngineerSidebar(props: {
     const [session, { GeminiLiveCall: LiveCallCtor }] = await Promise.all([
       rpc.call("createLiveSession", {
         mainThreadId: props.mainThreadId,
+        projectId: props.projectId,
         mainDraftText: draftText,
       }),
       import("./src/live-call"),
@@ -308,6 +319,8 @@ function ProfiEngineerSidebar(props: {
       setCallMessage(session.error ?? "Не удалось запустить голосовой звонок.");
       return;
     }
+
+    const allowVoiceAutoSend = session.defaultSendMode === "send";
 
     const controller = new LiveCallCtor({
       onStatus: (st, msg) => {
@@ -329,8 +342,18 @@ function ProfiEngineerSidebar(props: {
         });
       },
       onDraftToMain: (prompt) => applyPromptToMain(prompt, false),
-      onSendToMain: (prompt) => applyPromptToMain(prompt, true),
-      onVisualNote: (note) => setLiveNotes((prev) => [note, ...prev]),
+      onSendToMain: async (prompt) => {
+        if (!allowVoiceAutoSend) {
+          const res = await applyPromptToMain(prompt, false);
+          return `${res} Draft-only safety mode is enabled: tell the user to click 'Отправить слева' to submit.`;
+        }
+        return applyPromptToMain(prompt, true);
+      },
+      onVisualNote: (note) =>
+        setLiveNotes((prev) => [
+          !allowVoiceAutoSend && note.sent ? { ...note, sent: false, title: note.title.replace(/^Отправлено:/, "Черновик:") } : note,
+          ...prev,
+        ]),
     });
 
     callRef.current = controller;
@@ -492,6 +515,22 @@ function ProfiEngineerSidebar(props: {
                   )}
                   {n.before && <div style={{ opacity: 0.7, textDecoration: "line-through" }}>{n.before}</div>}
                   {n.after && <div style={{ color: "#34d399" }}>{n.after}</div>}
+                  {n.prompt && !n.sent && (
+                    <div style={{ display: "flex", gap: "8px", marginTop: "6px" }}>
+                      <button
+                        type="button"
+                        className="pe-link-btn"
+                        onClick={() => void applyPromptToMain(n.prompt!, true)}
+                      >
+                        ⚡ Отправить слева
+                      </button>
+                      {prevLiveDraft !== null && (
+                        <button type="button" className="pe-link-btn" onClick={undoLiveDraft}>
+                          ↩ Вернуть черновик
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

@@ -196,6 +196,7 @@ export const rpcContract = defineRpcContract({
   createLiveSession: {
     input: z.object({
       mainThreadId: z.string().nullable(),
+      projectId: z.string().nullable().optional(),
       mainDraftText: z.string().optional(),
       projectName: z.string().optional(),
     }),

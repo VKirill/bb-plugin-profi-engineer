@@ -2,15 +2,30 @@ import type { StyleVariant, TermItem } from "./types";
 
 const HINDSIGHT_RE = /<hindsight-memory[\s\S]*?<\/hindsight-memory>/gi;
 
+export interface ExtractedMessage {
+  role: "user" | "assistant" | "agent_initiator";
+  text: string;
+}
+
+/**
+ * Escapes closing XML/HTML tags matching `tagName` (or all known wrapper tags)
+ * so untrusted thread text / drafts cannot break out of data boundaries.
+ */
+export function escapeBoundaryTag(text: string, tagName: string): string {
+  const re = new RegExp(`</(${tagName})>`, "gi");
+  return text.replace(re, "<\\/$1>");
+}
+
 /**
  * Extracts readable user/assistant turns from real BB thread events
  * (`client/turn/requested` and `item/completed` with `item.type === "agentMessage"`).
+ * Preserves agent-initiated prompts and flags non-text attachments instead of dropping them.
  */
 export function extractMessagesFromEvents(
   events: readonly unknown[],
   limit: number,
-): Array<{ role: "user" | "assistant"; text: string }> {
-  const collected: Array<{ role: "user" | "assistant"; text: string }> = [];
+): ExtractedMessage[] {
+  const collected: ExtractedMessage[] = [];
 
   for (const raw of events) {
     if (!raw || typeof raw !== "object") continue;
@@ -24,22 +39,28 @@ export function extractMessagesFromEvents(
           : ev
     ) as Record<string, unknown>;
 
-    let role: "user" | "assistant" | null = null;
+    let role: ExtractedMessage["role"] | null = null;
     let text = "";
 
     if (type === "client/turn/requested") {
-      if (data.initiator && data.initiator !== "user") continue;
-      role = "user";
+      role = data.initiator && data.initiator !== "user" ? "agent_initiator" : "user";
       if (Array.isArray(data.input)) {
-        text = data.input
-          .map((part) => {
-            if (!part || typeof part !== "object") return "";
-            const rec = part as Record<string, unknown>;
-            if (typeof rec.text !== "string") return "";
-            return rec.text.replace(HINDSIGHT_RE, "").trim();
-          })
-          .filter(Boolean)
-          .join("\n");
+        const parts: string[] = [];
+        let attachmentCount = 0;
+        for (const part of data.input) {
+          if (!part || typeof part !== "object") continue;
+          const rec = part as Record<string, unknown>;
+          if (typeof rec.text === "string") {
+            const clean = rec.text.replace(HINDSIGHT_RE, "").trim();
+            if (clean) parts.push(clean);
+          } else {
+            attachmentCount += 1;
+          }
+        }
+        if (attachmentCount > 0) {
+          parts.push(attachmentCount === 1 ? "[attachment omitted]" : `[${attachmentCount} attachments omitted]`);
+        }
+        text = parts.join("\n");
       } else if (typeof data.prompt === "string") {
         text = data.prompt.replace(HINDSIGHT_RE, "").trim();
       }
@@ -67,69 +88,223 @@ export function extractMessagesFromEvents(
   return collected.reverse();
 }
 
+function validateVariantList(rawList: unknown[]): { ok: true; value: StyleVariant[] } | { ok: false; error: string } {
+  const out: StyleVariant[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== "object") {
+      return {
+        ok: false,
+        error: `variants[${i}] is null or not an object (when calling via bb_call_tool, pass variantsJson as a JSON string instead of variants).`,
+      };
+    }
+    const v = item as Record<string, unknown>;
+    const title = typeof v.title === "string" ? v.title.trim() : "";
+    const desc = typeof v.desc === "string" ? v.desc.trim() : "";
+    const prompt = typeof v.prompt === "string" ? v.prompt.trim() : "";
+    if (!title) return { ok: false, error: `variants[${i}].title is required and must be non-empty.` };
+    if (!desc) return { ok: false, error: `variants[${i}].desc is required and must be non-empty.` };
+    if (!prompt) return { ok: false, error: `variants[${i}].prompt is required and must be non-empty.` };
+    out.push({
+      title,
+      desc,
+      prompt,
+      tag: typeof v.tag === "string" && v.tag.trim() ? v.tag.trim() : undefined,
+      recommended: typeof v.recommended === "boolean" ? v.recommended : undefined,
+      mockupHtml: typeof v.mockupHtml === "string" && v.mockupHtml.trim() ? v.mockupHtml : undefined,
+      visualQuery: typeof v.visualQuery === "string" && v.visualQuery.trim() ? v.visualQuery.trim() : undefined,
+    });
+  }
+  return { ok: true, value: out };
+}
+
+function validateTermList(rawList: unknown[]): { ok: true; value: TermItem[] } | { ok: false; error: string } {
+  const out: TermItem[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== "object") {
+      return {
+        ok: false,
+        error: `terms[${i}] is null or not an object (when calling via bb_call_tool, pass termsJson as a JSON string instead of terms).`,
+      };
+    }
+    const t = item as Record<string, unknown>;
+    const name = typeof t.name === "string" ? t.name.trim() : "";
+    const desc = typeof t.desc === "string" ? t.desc.trim() : "";
+    if (!name) return { ok: false, error: `terms[${i}].name is required and must be non-empty.` };
+    if (!desc) return { ok: false, error: `terms[${i}].desc is required and must be non-empty.` };
+    out.push({
+      name,
+      desc,
+      en: typeof t.en === "string" && t.en.trim() ? t.en.trim() : undefined,
+      recommended: typeof t.recommended === "boolean" ? t.recommended : undefined,
+      visualQuery: typeof t.visualQuery === "string" && t.visualQuery.trim() ? t.visualQuery.trim() : undefined,
+    });
+  }
+  return { ok: true, value: out };
+}
+
 /**
  * Parses `variants` / `terms` from either native arrays or JSON strings
  * (`variantsJson` / `termsJson` — required because Antigravity's `bb_call_tool`
- * protobuf bridge nulls nested arrays of objects).
+ * protobuf bridge nulls nested arrays of objects). Never silently drops malformed items.
  */
 export function resolveVariantsInput(
-  variants?: StyleVariant[],
+  variants?: unknown[],
   variantsJson?: string,
 ): { ok: true; value: StyleVariant[] | undefined } | { ok: false; error: string } {
   if (typeof variantsJson === "string" && variantsJson.trim()) {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(variantsJson);
-      if (!Array.isArray(parsed)) {
-        return { ok: false, error: "variantsJson должен быть JSON-массивом объектов." };
-      }
-      const clean = parsed.filter(
-        (v): v is StyleVariant =>
-          Boolean(v) &&
-          typeof v === "object" &&
-          typeof (v as Record<string, unknown>).title === "string" &&
-          typeof (v as Record<string, unknown>).desc === "string" &&
-          typeof (v as Record<string, unknown>).prompt === "string",
-      );
-      if (clean.length < 1) {
-        return { ok: false, error: "variantsJson должен содержать минимум 1 вариант с полями title, desc, prompt." };
-      }
-      return { ok: true, value: clean };
+      parsed = JSON.parse(variantsJson);
     } catch (err) {
-      return { ok: false, error: `Некорректный JSON в variantsJson: ${err instanceof Error ? err.message : String(err)}` };
+      return { ok: false, error: `Invalid JSON in variantsJson: ${err instanceof Error ? err.message : String(err)}` };
     }
+    if (!Array.isArray(parsed)) {
+      return { ok: false, error: "variantsJson must be a JSON array of objects." };
+    }
+    return validateVariantList(parsed);
   }
   if (Array.isArray(variants)) {
-    const clean = variants.filter((v): v is StyleVariant => Boolean(v) && typeof v === "object");
-    return { ok: true, value: clean.length > 0 ? clean : undefined };
+    return validateVariantList(variants);
   }
   return { ok: true, value: undefined };
 }
 
 export function resolveTermsInput(
-  terms?: TermItem[],
+  terms?: unknown[],
   termsJson?: string,
 ): { ok: true; value: TermItem[] | undefined } | { ok: false; error: string } {
   if (typeof termsJson === "string" && termsJson.trim()) {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(termsJson);
-      if (!Array.isArray(parsed)) {
-        return { ok: false, error: "termsJson должен быть JSON-массивом объектов." };
-      }
-      const clean = parsed.filter(
-        (t): t is TermItem =>
-          Boolean(t) &&
-          typeof t === "object" &&
-          typeof (t as Record<string, unknown>).name === "string" &&
-          typeof (t as Record<string, unknown>).desc === "string",
-      );
-      return { ok: true, value: clean };
+      parsed = JSON.parse(termsJson);
     } catch (err) {
-      return { ok: false, error: `Некорректный JSON в termsJson: ${err instanceof Error ? err.message : String(err)}` };
+      return { ok: false, error: `Invalid JSON in termsJson: ${err instanceof Error ? err.message : String(err)}` };
     }
+    if (!Array.isArray(parsed)) {
+      return { ok: false, error: "termsJson must be a JSON array of objects." };
+    }
+    return validateTermList(parsed);
   }
   if (Array.isArray(terms)) {
-    const clean = terms.filter((t): t is TermItem => Boolean(t) && typeof t === "object");
-    return { ok: true, value: clean.length > 0 ? clean : undefined };
+    return validateTermList(terms);
   }
   return { ok: true, value: undefined };
+}
+
+export interface NormalizedCardInput {
+  kind: "style-gallery" | "term-picker" | "before-after" | "visual-card" | "prompt-bridge" | "critic";
+  title: string;
+  subtitle?: string;
+  variants?: StyleVariant[];
+  terms?: TermItem[];
+  prompt?: string;
+  before?: string;
+  after?: string;
+  visualQuery?: string;
+  mockupHtml?: string;
+  score?: number;
+  weaknesses?: string[];
+  speechText?: string;
+}
+
+/**
+ * Enforces per-kind required fields before saving a card so models never receive
+ * "Card created" for a broken or empty card.
+ */
+export function validateCardByKind(
+  input: NormalizedCardInput,
+): { ok: true; value: NormalizedCardInput } | { ok: false; error: string } {
+  const title = input.title.trim();
+  if (!title) return { ok: false, error: "title is required and must be non-empty." };
+
+  const prompt = input.prompt?.trim() || undefined;
+  const before = input.before?.trim() || undefined;
+  const after = input.after?.trim() || undefined;
+  const mockupHtml = input.mockupHtml?.trim() || undefined;
+  const visualQuery = input.visualQuery?.trim() || undefined;
+  const weaknesses = input.weaknesses?.map((w) => w.trim()).filter(Boolean);
+
+  switch (input.kind) {
+    case "style-gallery": {
+      if (!input.variants || input.variants.length < 2) {
+        return {
+          ok: false,
+          error: "style-gallery requires 2-4 variants (each with title, desc, prompt). Pass variantsJson when using bb_call_tool.",
+        };
+      }
+      if (input.variants.length > 4) {
+        return {
+          ok: false,
+          error: `style-gallery accepts at most 4 variants (got ${input.variants.length}). Keep the top 2-4 choices.`,
+        };
+      }
+      break;
+    }
+    case "term-picker": {
+      if (!input.terms || input.terms.length < 1) {
+        return {
+          ok: false,
+          error: "term-picker requires at least 1 term (with name, desc, recommended: true/false). Pass termsJson when using bb_call_tool.",
+        };
+      }
+      if (!prompt) {
+        return {
+          ok: false,
+          error: "term-picker requires a non-empty prompt template containing {{TERMS}}.",
+        };
+      }
+      if (!prompt.includes("{{TERMS}}")) {
+        return {
+          ok: false,
+          error: "term-picker prompt must include the {{TERMS}} placeholder so checked terms substitute into the final prompt.",
+        };
+      }
+      break;
+    }
+    case "prompt-bridge": {
+      if (!prompt) {
+        return { ok: false, error: "prompt-bridge requires a non-empty prompt field." };
+      }
+      break;
+    }
+    case "before-after": {
+      if (!before) return { ok: false, error: "before-after requires a non-empty before field." };
+      if (!after) return { ok: false, error: "before-after requires a non-empty after field." };
+      break;
+    }
+    case "critic": {
+      if (typeof input.score !== "number" || input.score < 1 || input.score > 10) {
+        return { ok: false, error: "critic requires score (number from 1 to 10)." };
+      }
+      if (!weaknesses || weaknesses.length < 1) {
+        return { ok: false, error: "critic requires at least 1 item in weaknesses." };
+      }
+      if (!prompt) {
+        return { ok: false, error: "critic requires a non-empty prompt with the fix instructions." };
+      }
+      break;
+    }
+    case "visual-card": {
+      if (!mockupHtml && !visualQuery) {
+        return { ok: false, error: "visual-card requires either mockupHtml or visualQuery." };
+      }
+      break;
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      ...input,
+      title,
+      prompt: input.kind === "before-after" ? (prompt ?? after) : prompt,
+      before,
+      after,
+      mockupHtml,
+      visualQuery,
+      weaknesses: weaknesses && weaknesses.length > 0 ? weaknesses : undefined,
+    },
+  };
 }
