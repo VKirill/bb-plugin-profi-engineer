@@ -42,6 +42,7 @@ import {
   parseScoutOutput,
 } from "./src/modules/session-brief/index.ts";
 import { buildCompanionInstructions } from "./src/prompts.ts";
+import { formatCompanionTitle } from "./src/smart-actions.ts";
 import {
   normalizePrefs,
   type CardGlossaryEntry,
@@ -108,10 +109,7 @@ interface MainThreadReadResult {
 }
 
 function makeCompanionTitle(rawText?: string | null): string {
-  const clean = (rawText ?? "").replace(/\s+/g, " ").trim();
-  if (!clean) return "🔥 Профи Инженер";
-  const snippet = clean.length > 42 ? `${clean.slice(0, 41)}…` : clean;
-  return `🔥 Профи · ${snippet}`;
+  return formatCompanionTitle(rawText);
 }
 
 function extractFirstTextFromInput(input?: unknown[]): string {

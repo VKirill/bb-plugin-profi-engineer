@@ -39,6 +39,7 @@ import { buildCompanionInstructions } from "./prompts.ts";
 import {
   buildDraftCritiquePrompt,
   buildSmartPullAction,
+  formatCompanionTitle,
   formatDraftPreview,
 } from "./smart-actions.ts";
 import { DEFAULT_PREFS, normalizePrefs } from "./types.ts";
@@ -926,6 +927,16 @@ test("buildSmartPullAction combines thread history + left draft automatically", 
   // 5. Preview truncation normalizes newlines/spaces
   assert.equal(formatDraftPreview("  привет\n\nмир  ", 20), "привет мир");
   assert.equal(formatDraftPreview("абвгдеёжзийклмнопрст", 10), "абвгдеёжз…");
+
+  // 6. Companion history titles stay human-readable (never expose profi_read_main_thread)
+  assert.equal(formatCompanionTitle(threadOnly.prompt), "🔥 Профи · Разбор ответа слева");
+  assert.equal(
+    formatCompanionTitle(both.prompt),
+    "🔥 Профи · Правка: разберись с веткой main во всех…",
+  );
+  assert.equal(formatCompanionTitle(critBoth), "🔥 Профи · Критика: мой план");
+  assert.equal(formatCompanionTitle("Собери лендинг для школы"), "🔥 Профи · Собери лендинг для школы");
+  assert.ok(!formatCompanionTitle(threadOnly.prompt).includes("profi_read_main_thread"));
 });
 
 test("classifyAndPartitionGlossary deduplicates across domains & abbreviations and parses fenced JSON", () => {

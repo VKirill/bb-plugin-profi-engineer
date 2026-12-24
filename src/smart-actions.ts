@@ -16,6 +16,38 @@ export function formatDraftPreview(raw: string, maxChars = 150): string {
 }
 
 /**
+ * Produces a clean human-readable companion thread title for BB's history dropdown (🕒),
+ * stripping internal tool instructions like "Вызови profi_read_main_thread..." and surfacing
+ * the user's actual draft or intent instead.
+ */
+export function formatCompanionTitle(rawText?: string | null): string {
+  const raw = (rawText ?? "").trim();
+  if (!raw) return "🔥 Профи Инженер";
+
+  // Extract quoted user draft («...») when launched from a draft-rewrite or draft-critique button
+  const draftMatch = raw.match(/«([^»]+)»/);
+  const draftSnippet = draftMatch ? formatDraftPreview(draftMatch[1], 32) : "";
+
+  const lower = raw.toLowerCase();
+  if (lower.includes("глазами жёсткого критика")) {
+    return draftSnippet ? `🔥 Профи · Критика: ${draftSnippet}` : "🔥 Профи · Критика задачи слева";
+  }
+  if (lower.includes("мой черновик из поля ввода слева") || lower.includes("вот мой черновик слева")) {
+    return draftSnippet ? `🔥 Профи · Правка: ${draftSnippet}` : "🔥 Профи · Правка черновика";
+  }
+  if (lower.includes("profi_read_main_thread")) {
+    if (lower.includes("следующий ответ с нужными профессиональными терминами")) {
+      return "🔥 Профи · Подбор терминов";
+    }
+    return "🔥 Профи · Разбор ответа слева";
+  }
+
+  const clean = raw.replace(/\s+/g, " ").trim();
+  const snippet = clean.length > 42 ? `${clean.slice(0, 41).trimEnd()}…` : clean;
+  return `🔥 Профи · ${snippet}`;
+}
+
+/**
  * Single context-aware action for both the empty-state spotlight CTA and the bottom quick bar.
  * Automatically combines main-thread history reading + unsent left-composer draft rewriting
  * whenever the user has dictated or typed text in the left input box.
