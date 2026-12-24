@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRealtime, useRealtimeConnectionState, useRpc } from "@get-bb/plugin-sdk/app";
-import { PREFS_CHANGED_EVENT, rpcContract } from "./contract";
+import type { rpcContract } from "./contract";
+import { PREFS_CHANGED_EVENT } from "./events";
 import { GEMINI_VOICES, LIVE_MODELS, type GeminiLiveModel, type GeminiVoiceName, type ProfiPrefs, type SendMode } from "./types";
 
 interface SetupOptions {

@@ -14,7 +14,8 @@ import {
   type PluginNewThreadPanelProps,
 } from "@get-bb/plugin-sdk/app";
 import { ProfiCardDirective, findMainComposer } from "./src/cards";
-import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT, rpcContract } from "./src/contract";
+import type { rpcContract } from "./src/contract";
+import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT } from "./src/events";
 import { GeminiLiveCall, type LiveCallStatus, type LiveVisualNote } from "./src/live-call";
 import { ProfiSettingsSection } from "./src/settings";
 

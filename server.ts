@@ -3,7 +3,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT, rpcContract } from "./src/contract";
+import { rpcContract } from "./src/contract";
+import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT } from "./src/events";
 import {
   buildLiveSystemInstruction,
   createGeminiEphemeralToken,
