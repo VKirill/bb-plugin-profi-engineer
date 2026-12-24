@@ -73,18 +73,24 @@
 }
 
 .pe-icon-btn {
-  padding: 5px 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
   border-radius: 7px;
-  border: 1px solid rgba(128, 128, 128, 0.24);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.24));
   background: transparent;
   color: inherit;
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
   opacity: 0.85;
 }
-.pe-icon-btn:hover {
+.pe-icon-btn:hover,
+.pe-icon-btn.active {
   opacity: 1;
-  background: rgba(128, 128, 128, 0.12);
+  background: rgba(128, 128, 128, 0.14);
 }
 
 /* Live Call Panel */
@@ -212,10 +218,10 @@
 
 /* Keep the right-side native BB composer clean: hide other plugins' action buttons,
    while preserving native BB voice dictation, attachments, model picker, and submit. */
-.pe-chat-body [data-plugin-composer-action],
-.pe-chat-body [data-plugin-composer-action-plugin],
-.pe-chat-body [data-plugin-composer-action-overflow],
-.pe-chat-body button[aria-label="More plugin actions"] {
+:root .pe-shell .pe-chat-body [data-plugin-composer-action],
+:root .pe-shell .pe-chat-body [data-plugin-composer-action-plugin],
+:root .pe-shell .pe-chat-body [data-plugin-composer-action-overflow],
+:root .pe-shell .pe-chat-body button[aria-label="More plugin actions"] {
   display: none !important;
 }
 
@@ -670,11 +676,58 @@
   object-fit: contain;
 }
 
+/* Settings modal (in-chat quick settings over BB light & dark themes) */
+.pe-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  background: rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.pe-modal-card {
+  width: min(640px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+  background: var(--background, #ffffff);
+  color: var(--foreground, #111827);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.pe-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  flex-shrink: 0;
+}
+
+.pe-modal-title {
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.pe-modal-body {
+  padding: 16px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
 /* Settings section */
 .pe-settings {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   max-width: 680px;
 }
 
@@ -686,7 +739,8 @@
 .pe-settings-block {
   padding: 14px 16px;
   border-radius: 12px;
-  border: 1px solid rgba(128, 128, 128, 0.22);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.24));
+  background: var(--card, transparent);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -719,8 +773,8 @@
   width: 100%;
   padding: 7px 10px;
   border-radius: 8px;
-  border: 1px solid rgba(128, 128, 128, 0.3);
-  background: rgba(128, 128, 128, 0.08);
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  background: var(--background, rgba(128, 128, 128, 0.08));
   color: inherit;
   font-size: 12.5px;
 }

@@ -1,5 +1,6 @@
 import "./app.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ThreadChat,
   definePluginApp,
@@ -67,6 +68,7 @@ function ProfiEngineerSidebar(props: {
   const [loadingCompanion, setLoadingCompanion] = useState(true);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Live Call state
   const callRef = useRef<GeminiLiveCall | null>(null);
@@ -122,6 +124,15 @@ function ProfiEngineerSidebar(props: {
       callRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSettingsOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen]);
 
   const launchCompanionFromChip = useCallback(
     async (text: string) => {
@@ -301,11 +312,21 @@ function ProfiEngineerSidebar(props: {
           >
             {isCallOpen ? "✕ Завершить" : "📞 Позвонить"}
           </button>
+          <button
+            type="button"
+            className={`pe-icon-btn ${settingsOpen ? "active" : ""}`}
+            title="Настройки Профи Инженера"
+            aria-label="Настройки Профи Инженера"
+            onClick={() => setSettingsOpen(true)}
+          >
+            ⚙
+          </button>
           {companionId && (
             <button
               type="button"
               className="pe-icon-btn"
               title="Начать новый диалог с Профи Инженером"
+              aria-label="Новый диалог"
               onClick={() => void handleReset()}
             >
               ↻
@@ -455,6 +476,39 @@ function ProfiEngineerSidebar(props: {
           </div>
         )}
       </div>
+
+      {settingsOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="pe-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Настройки Профи Инженера"
+            onClick={() => setSettingsOpen(false)}
+          >
+            <div className="pe-modal-card" onClick={(e) => e.stopPropagation()}>
+              <div className="pe-modal-head">
+                <div className="pe-topbar-left">
+                  <ProfiEngineerIcon className="pe-topbar-icon" />
+                  <span className="pe-modal-title">Настройки Профи Инженера</span>
+                </div>
+                <button
+                  type="button"
+                  className="pe-icon-btn"
+                  aria-label="Закрыть настройки"
+                  onClick={() => setSettingsOpen(false)}
+                >
+                  ✕
+                </button>
+              </div>
+              <div className="pe-modal-body">
+                <ProfiSettingsSection />
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -475,7 +529,8 @@ function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
   return <ProfiEngineerSidebar mainThreadId={null} projectId={projectId} />;
 }
 
-function ProfiComposerButton() {
+/** Silent watcher for the "autoOpenOnNewThread" preference (renders no button in composer). */
+function ProfiAutoOpenWatcher() {
   const panel = experimental_useAppPanel();
   const composer = useComposer();
   const rpc = useRpc<typeof rpcContract>();
@@ -483,13 +538,6 @@ function ProfiComposerButton() {
   const autoOpenedRef = useRef(false);
   const isOwnProfiComposer = composer.key.includes(PROFI_DRAFT_KEY_PREFIX);
 
-  const openPanel = useCallback(() => {
-    panel.toggleTab({
-      tab: { id: TAB_ID, context: { kind: "thread" }, availability: "fixed" },
-    });
-  }, [panel]);
-
-  // Respect "autoOpenOnNewThread" setting on the main New Thread composer only
   useEffect(() => {
     if (isOwnProfiComposer || composer.scope.kind !== "new-thread" || connection !== "connected" || autoOpenedRef.current) {
       return;
@@ -507,22 +555,7 @@ function ProfiComposerButton() {
       .catch(() => {});
   }, [composer.scope.kind, connection, isOwnProfiComposer, panel, rpc]);
 
-  useRealtime(PREFS_CHANGED_EVENT, () => {});
-
-  if (isOwnProfiComposer) return null;
-
-  return (
-    <button
-      type="button"
-      className="pe-composer-btn"
-      title="Профи Инженер — открыть собеседника и голосовой звонок справа"
-      aria-label="Профи Инженер"
-      onClick={openPanel}
-    >
-      <ProfiEngineerIcon className="pe-composer-icon" />
-      <span className="pe-composer-dot" />
-    </button>
-  );
+  return null;
 }
 
 export default definePluginApp((app) => {
@@ -566,9 +599,9 @@ export default definePluginApp((app) => {
   });
 
   app.composer.customize({
-    id: "profi-engineer-composer",
-    scopes: ["thread", "new-thread"],
-    actions: [{ id: "open-profi-engineer", component: ProfiComposerButton }],
+    id: "profi-engineer-auto-open",
+    scopes: ["new-thread"],
+    banners: [{ id: "auto-open-new-thread", chrome: "bare", component: ProfiAutoOpenWatcher }],
   });
 
   app.slots.messageDirective({
