@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Markdown,
   experimental_useRpcQuery,
   useComposers,
   useRpc,
@@ -350,13 +351,13 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           {card.before && (
             <div className="pe-ba-box pe-ba-bad">
               <div className="pe-ba-label">Было</div>
-              <div>{card.before}</div>
+              <Markdown content={card.before} className="pe-md" />
             </div>
           )}
           {card.after && (
             <div className="pe-ba-box pe-ba-good">
               <div className="pe-ba-label">Стало</div>
-              <div>{card.after}</div>
+              <Markdown content={card.after} className="pe-md" />
             </div>
           )}
         </div>
@@ -446,7 +447,11 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                   </span>
                   <span>{promptExpanded ? "▴ свернуть" : "▾ показать"}</span>
                 </button>
-                {promptExpanded && <div className="pe-bridge-preview">{finalPrompt}</div>}
+                {promptExpanded && (
+                  <div className="pe-bridge-preview">
+                    <Markdown content={finalPrompt} className="pe-md" />
+                  </div>
+                )}
               </>
             )}
             <div className="pe-bridge-actions">

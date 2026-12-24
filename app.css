@@ -1382,15 +1382,25 @@
 }
 
 .pe-bridge-preview {
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: 8px;
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
-  background: var(--muted, rgba(128, 128, 128, 0.1));
-  font-size: 12px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  max-height: 140px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+  background: var(--background, rgba(128, 128, 128, 0.06));
+  font-size: 12.5px;
+  line-height: 1.5;
+  max-height: 360px;
   overflow-y: auto;
+}
+
+.pe-md {
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.pe-md > :first-child {
+  margin-top: 0;
+}
+.pe-md > :last-child {
+  margin-bottom: 0;
 }
 
 .pe-bridge-actions {
