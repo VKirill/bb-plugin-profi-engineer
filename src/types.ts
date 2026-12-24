@@ -132,6 +132,8 @@ export interface ProfiCardPayload {
   kind: "style-gallery" | "term-picker" | "before-after" | "visual-card" | "prompt-bridge" | "critic";
   title: string;
   subtitle?: string;
+  /** Linked main thread ID (when emitted from a thread-bound companion) so composer actions target the exact thread. */
+  mainThreadId?: string | null;
   /** Style gallery variants (2-4 clickable visual options with mini-mockups or photos) */
   variants?: StyleVariant[];
   /** Term picker items */

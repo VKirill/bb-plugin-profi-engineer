@@ -26,6 +26,15 @@ import {
 import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
 import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-call";
+import {
+  applyAiDraftToComposer,
+  createInitialLiveDraftState,
+  restoreOriginalUserDraft,
+  submitLivePrompt,
+  type LiveActionResult,
+  type LiveComposerLike,
+  type LiveDraftState,
+} from "./src/live-draft";
 
 const TAB_ID = "profi-engineer";
 const ICON_NAME = "profi-engineer";
@@ -152,14 +161,37 @@ function ProfiEngineerSidebar(props: {
   const [screenOn, setScreenOn] = useState(false);
   const [transcript, setTranscript] = useState<Array<{ role: "user" | "agent"; text: string }>>([]);
   const [liveNotes, setLiveNotes] = useState<LiveVisualNote[]>([]);
-  const [prevLiveDraft, setPrevLiveDraft] = useState<string | null>(null);
+  const [liveDraftState, setLiveDraftState] = useState<LiveDraftState>(createInitialLiveDraftState);
+  const liveDraftStateRef = useRef<LiveDraftState>(liveDraftState);
+  liveDraftStateRef.current = liveDraftState;
+  const [sendingNoteId, setSendingNoteId] = useState<string | null>(null);
 
   const mainComposer = useMemo(
-    () => findMainComposer(composers, companionId),
-    [composers, companionId],
+    () => findMainComposer(composers, companionId, props.mainThreadId),
+    [composers, companionId, props.mainThreadId],
   );
   const mainComposerRef = useRef(mainComposer);
   mainComposerRef.current = mainComposer;
+
+  // Debounced live sync of left composer draft into companion metadata so
+  // profi_read_main_thread stays up to date across multi-turn ThreadChat sessions.
+  const mainDraftText = mainComposer?.text ?? "";
+  const lastSyncedDraftRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!companionId) {
+      lastSyncedDraftRef.current = null;
+      return;
+    }
+    const key = `${companionId}:${mainDraftText}`;
+    if (lastSyncedDraftRef.current === key) return;
+    const timer = window.setTimeout(() => {
+      lastSyncedDraftRef.current = key;
+      void rpc
+        .call("syncMainDraft", { companionThreadId: companionId, mainDraftText })
+        .catch(() => undefined);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [companionId, mainDraftText, rpc]);
 
   useEffect(() => {
     return () => {
@@ -256,40 +288,95 @@ function ProfiEngineerSidebar(props: {
   const handleSelectCompanion = useCallback(
     async (threadId: string) => {
       setHistoryOpen(false);
+      setStartError(null);
+      const prevId = companionId;
       writeCachedCompanion(scopeKey, threadId);
       setLocalOverride({ scopeKey, threadId });
       try {
         await rpc.call("selectCompanion", { scopeKey, companionThreadId: threadId });
-      } catch {
-        // ignore if thread was deleted
+      } catch (err) {
+        writeCachedCompanion(scopeKey, prevId);
+        setLocalOverride({ scopeKey, threadId: prevId });
+        setStartError(err instanceof Error ? err.message : String(err));
       }
     },
-    [rpc, scopeKey],
+    [companionId, rpc, scopeKey],
   );
 
-  const applyPromptToMain = useCallback(async (prompt: string, submit: boolean): Promise<string> => {
+  const toLiveComposer = useCallback((): LiveComposerLike | null => {
     const c = mainComposerRef.current;
-    if (!c) return "Error: main chat composer is not mounted on screen; prompt was NOT drafted or sent.";
-    const previousText = c.text ?? "";
-    setPrevLiveDraft(previousText);
-    replaceComposerText(c, prompt);
-    if (submit) {
-      try {
+    if (!c) return null;
+    return {
+      text: c.text,
+      replace: (text: string) => {
+        replaceComposerText(c, text);
+      },
+      submit: async () => {
         await c.submit();
-        return "Prompt submitted to the main working agent on the left.";
-      } catch (err) {
-        return `Error: prompt inserted into the left composer, but auto-submit failed (${err instanceof Error ? err.message : String(err)}). Tell the user to click Send manually.`;
-      }
-    }
-    return "Prompt inserted into the left composer for review (previous draft saved for undo).";
+      },
+    };
   }, []);
 
+  const draftPromptToMain = useCallback(async (prompt: string): Promise<LiveActionResult> => {
+    const { nextState, result } = applyAiDraftToComposer(
+      liveDraftStateRef.current,
+      toLiveComposer(),
+      prompt,
+    );
+    liveDraftStateRef.current = nextState;
+    setLiveDraftState(nextState);
+    return result;
+  }, [toLiveComposer]);
+
+  const sendPromptToMain = useCallback(
+    async (prompt: string, preserveComposerEdits: boolean): Promise<LiveActionResult> => {
+      const { nextState, result } = await submitLivePrompt(
+        liveDraftStateRef.current,
+        toLiveComposer(),
+        prompt,
+        { preserveComposerEdits },
+      );
+      liveDraftStateRef.current = nextState;
+      setLiveDraftState(nextState);
+      return result;
+    },
+    [toLiveComposer],
+  );
+
+  const handleSendLiveNote = useCallback(
+    async (note: LiveVisualNote) => {
+      if (!note.prompt || note.sent || sendingNoteId) return;
+      setSendingNoteId(note.id);
+      try {
+        const res = await sendPromptToMain(note.prompt, true);
+        if (res.ok) {
+          setLiveNotes((prev) =>
+            prev.map((item) =>
+              item.id === note.id
+                ? {
+                    ...item,
+                    sent: true,
+                    prompt: res.submittedText ?? item.prompt,
+                    title: item.title.replace(/^Черновик:/, "Отправлено:"),
+                  }
+                : item,
+            ),
+          );
+        } else {
+          setCallMessage(res.message);
+        }
+      } finally {
+        setSendingNoteId(null);
+      }
+    },
+    [sendPromptToMain, sendingNoteId],
+  );
+
   const undoLiveDraft = useCallback(() => {
-    const c = mainComposerRef.current;
-    if (prevLiveDraft === null || !c) return;
-    replaceComposerText(c, prevLiveDraft);
-    setPrevLiveDraft(null);
-  }, [prevLiveDraft]);
+    const { nextState } = restoreOriginalUserDraft(liveDraftStateRef.current, toLiveComposer());
+    liveDraftStateRef.current = nextState;
+    setLiveDraftState(nextState);
+  }, [toLiveComposer]);
 
   const toggleCall = useCallback(async () => {
     if (callStatus === "connected" || callStatus === "connecting") {
@@ -320,7 +407,7 @@ function ProfiEngineerSidebar(props: {
       return;
     }
 
-    const allowVoiceAutoSend = session.defaultSendMode === "send";
+    const effectiveSendMode = session.defaultSendMode === "send" ? "send" : "draft";
 
     const controller = new LiveCallCtor({
       onStatus: (st, msg) => {
@@ -341,19 +428,18 @@ function ProfiEngineerSidebar(props: {
           return [...prev, { role, text }];
         });
       },
-      onDraftToMain: (prompt) => applyPromptToMain(prompt, false),
+      onDraftToMain: (prompt) => draftPromptToMain(prompt),
       onSendToMain: async (prompt) => {
-        if (!allowVoiceAutoSend) {
-          const res = await applyPromptToMain(prompt, false);
-          return `${res} Draft-only safety mode is enabled: tell the user to click 'Отправить слева' to submit.`;
+        if (effectiveSendMode !== "send") {
+          const res = await draftPromptToMain(prompt);
+          return {
+            ok: false,
+            message: `${res.message} Draft-only safety mode is enabled: tell the user to click 'Отправить слева' to submit.`,
+          };
         }
-        return applyPromptToMain(prompt, true);
+        return sendPromptToMain(prompt, false);
       },
-      onVisualNote: (note) =>
-        setLiveNotes((prev) => [
-          !allowVoiceAutoSend && note.sent ? { ...note, sent: false, title: note.title.replace(/^Отправлено:/, "Черновик:") } : note,
-          ...prev,
-        ]),
+      onVisualNote: (note) => setLiveNotes((prev) => [note, ...prev]),
     });
 
     callRef.current = controller;
@@ -362,8 +448,9 @@ function ProfiEngineerSidebar(props: {
       model: session.model,
       voiceName: session.voiceName,
       systemInstruction: session.systemInstruction,
+      defaultSendMode: effectiveSendMode,
     });
-  }, [applyPromptToMain, callStatus, props.mainThreadId, rpc]);
+  }, [callStatus, draftPromptToMain, props.mainThreadId, props.projectId, rpc, sendPromptToMain]);
 
   const toggleMute = useCallback(() => {
     const next = !muted;
@@ -520,13 +607,14 @@ function ProfiEngineerSidebar(props: {
                       <button
                         type="button"
                         className="pe-link-btn"
-                        onClick={() => void applyPromptToMain(n.prompt!, true)}
+                        disabled={sendingNoteId !== null}
+                        onClick={() => void handleSendLiveNote(n)}
                       >
-                        ⚡ Отправить слева
+                        {sendingNoteId === n.id ? "Отправляю…" : "⚡ Отправить слева"}
                       </button>
-                      {prevLiveDraft !== null && (
+                      {liveDraftState.originalUserDraft !== null && (
                         <button type="button" className="pe-link-btn" onClick={undoLiveDraft}>
-                          ↩ Вернуть черновик
+                          ↩ Вернуть мой черновик
                         </button>
                       )}
                     </div>

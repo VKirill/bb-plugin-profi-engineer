@@ -51,6 +51,7 @@ const cardSchema = z.object({
   kind: z.enum(["style-gallery", "term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
   title: z.string(),
   subtitle: z.string().optional(),
+  mainThreadId: z.string().nullable().optional(),
   variants: z.array(styleVariantSchema).optional(),
   terms: z.array(termItemSchema).optional(),
   prompt: z.string().optional(),
@@ -181,6 +182,13 @@ export const rpcContract = defineRpcContract({
   resetCompanion: {
     input: z.object({
       scopeKey: z.string(),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  syncMainDraft: {
+    input: z.object({
+      companionThreadId: z.string().min(1),
+      mainDraftText: z.string(),
     }),
     output: z.object({ ok: z.boolean() }),
   },

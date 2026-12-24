@@ -1,6 +1,8 @@
 // Browser-side Gemini Live API WebSocket controller:
 // real-time bidirectional voice + optional screen share + mid-call tool calling.
 
+import type { LiveActionResult } from "./live-draft";
+
 export type LiveCallStatus = "idle" | "connecting" | "connected" | "error";
 
 export interface LiveVisualNote {
@@ -17,8 +19,8 @@ export interface LiveCallCallbacks {
   onStatus: (status: LiveCallStatus, message?: string) => void;
   onAudioLevel: (level: number) => void;
   onTranscript: (role: "user" | "agent", text: string) => void;
-  onDraftToMain: (prompt: string, summary: string, terms: string[]) => Promise<string>;
-  onSendToMain: (prompt: string, summary: string) => Promise<string>;
+  onDraftToMain: (prompt: string, summary: string, terms: string[]) => Promise<LiveActionResult>;
+  onSendToMain: (prompt: string, summary: string) => Promise<LiveActionResult>;
   onVisualNote: (note: LiveVisualNote) => void;
 }
 
@@ -27,6 +29,7 @@ export interface LiveStartConfig {
   model: string;
   voiceName: string;
   systemInstruction: string;
+  defaultSendMode: "draft" | "send";
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -152,19 +155,23 @@ export class GeminiLiveCall {
                     required: ["prompt", "summary"],
                   },
                 },
-                {
-                  name: "send_to_main_chat",
-                  description:
-                    "Insert and immediately submit the prompt to the main working agent on the left. Call ONLY after the user explicitly confirms sending this exact prompt during this call (agreement with an idea or style is NOT consent to send).",
-                  parameters: {
-                    type: "OBJECT",
-                    properties: {
-                      prompt: { type: "STRING", description: "Final prompt to submit to the main agent." },
-                      summary: { type: "STRING", description: "Short summary of what is being sent." },
-                    },
-                    required: ["prompt", "summary"],
-                  },
-                },
+                ...(config.defaultSendMode === "send"
+                  ? [
+                      {
+                        name: "send_to_main_chat",
+                        description:
+                          "Insert and immediately submit the prompt to the main working agent on the left. Call ONLY after the user explicitly confirms sending this exact prompt during this call (agreement with an idea or style is NOT consent to send).",
+                        parameters: {
+                          type: "OBJECT",
+                          properties: {
+                            prompt: { type: "STRING", description: "Final prompt to submit to the main agent." },
+                            summary: { type: "STRING", description: "Short summary of what is being sent." },
+                          },
+                          required: ["prompt", "summary"],
+                        },
+                      },
+                    ]
+                  : []),
                 {
                   name: "show_visual_note",
                   description:
@@ -236,24 +243,26 @@ export class GeminiLiveCall {
                 const prompt = String(args.prompt ?? "").trim();
                 const summary = String(args.summary ?? "Черновик промпта");
                 const terms = Array.isArray(args.terms) ? args.terms.map(String) : [];
-                resultText = await this.callbacks.onDraftToMain(prompt, summary, terms);
+                const res = await this.callbacks.onDraftToMain(prompt, summary, terms);
+                resultText = res.message;
                 this.callbacks.onVisualNote({
                   id: `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                  title: `Черновик: ${summary}`,
+                  title: res.ok ? `Черновик: ${summary}` : `Ошибка черновика: ${summary}`,
                   terms,
-                  prompt,
+                  prompt: res.ok ? prompt : undefined,
                   sent: false,
                 });
               } else if (fc.name === "send_to_main_chat") {
                 const prompt = String(args.prompt ?? "").trim();
                 const summary = String(args.summary ?? "Отправлено агенту");
-                resultText = await this.callbacks.onSendToMain(prompt, summary);
+                const res = await this.callbacks.onSendToMain(prompt, summary);
+                resultText = res.message;
                 this.callbacks.onVisualNote({
                   id: `n_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                  title: `Отправлено: ${summary}`,
+                  title: res.ok ? `Отправлено: ${summary}` : `Не отправлено: ${summary}`,
                   terms: [],
                   prompt,
-                  sent: true,
+                  sent: res.ok,
                 });
               } else if (fc.name === "show_visual_note") {
                 this.callbacks.onVisualNote({

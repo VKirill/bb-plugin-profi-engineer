@@ -8,11 +8,11 @@ export interface ExtractedMessage {
 }
 
 /**
- * Escapes closing XML/HTML tags matching `tagName` (or all known wrapper tags)
- * so untrusted thread text / drafts cannot break out of data boundaries.
+ * Escapes closing XML/HTML tags matching `tagName` (including optional whitespace/newlines
+ * inside `</ tagName >`) so untrusted thread text / drafts cannot break out of data boundaries.
  */
 export function escapeBoundaryTag(text: string, tagName: string): string {
-  const re = new RegExp(`</(${tagName})>`, "gi");
+  const re = new RegExp(`</\\s*(${tagName})\\s*>`, "gi");
   return text.replace(re, "<\\/$1>");
 }
 
@@ -70,7 +70,6 @@ export function extractMessagesFromEvents(
       role = "assistant";
       if (typeof item.text === "string") text = item.text;
     } else {
-      // Legacy fallback shape
       const lower = type.toLowerCase();
       if (lower.includes("user") || data.role === "user") role = "user";
       else if (lower.includes("assistant") || lower.includes("agent") || data.role === "assistant") role = "assistant";
@@ -150,8 +149,8 @@ function validateTermList(rawList: unknown[]): { ok: true; value: TermItem[] } |
  * protobuf bridge nulls nested arrays of objects). Never silently drops malformed items.
  */
 export function resolveVariantsInput(
-  variants?: unknown[],
-  variantsJson?: string,
+  variants?: unknown[] | null,
+  variantsJson?: string | null,
 ): { ok: true; value: StyleVariant[] | undefined } | { ok: false; error: string } {
   if (typeof variantsJson === "string" && variantsJson.trim()) {
     let parsed: unknown;
@@ -172,8 +171,8 @@ export function resolveVariantsInput(
 }
 
 export function resolveTermsInput(
-  terms?: unknown[],
-  termsJson?: string,
+  terms?: unknown[] | null,
+  termsJson?: string | null,
 ): { ok: true; value: TermItem[] | undefined } | { ok: false; error: string } {
   if (typeof termsJson === "string" && termsJson.trim()) {
     let parsed: unknown;
@@ -243,10 +242,22 @@ export function validateCardByKind(
       break;
     }
     case "term-picker": {
-      if (!input.terms || input.terms.length < 1) {
+      if (!input.terms || input.terms.length < 2) {
         return {
           ok: false,
-          error: "term-picker requires at least 1 term (with name, desc, recommended: true/false). Pass termsJson when using bb_call_tool.",
+          error: "term-picker requires 2-10 terms (3-6 recommended by default, each with name, desc, recommended: true/false). Pass termsJson when using bb_call_tool.",
+        };
+      }
+      if (input.terms.length > 10) {
+        return {
+          ok: false,
+          error: `term-picker accepts at most 10 terms (got ${input.terms.length}). Keep 3-6 focused terms by default.`,
+        };
+      }
+      if (!input.terms.some((t) => t.recommended === true)) {
+        return {
+          ok: false,
+          error: "term-picker requires at least 1 term with recommended: true (and explicit false on the rest) so {{TERMS}} is pre-populated.",
         };
       }
       if (!prompt) {

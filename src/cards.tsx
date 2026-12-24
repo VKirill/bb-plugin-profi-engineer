@@ -8,25 +8,18 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
+import { PROFI_DRAFT_KEY_PREFIX, selectMainComposer } from "./live-draft";
 import { BUILTIN_SVGS } from "./visuals";
 
-export const PROFI_DRAFT_KEY_PREFIX = "profi-engineer:";
+export { PROFI_DRAFT_KEY_PREFIX };
 
 /** Finds the left/main composer (never the companion's own ThreadChat or NewThreadComposer). */
 export function findMainComposer(
   composers: readonly PluginComposerApi[],
   companionThreadId?: string | null,
+  mainThreadId?: string | null,
 ): PluginComposerApi | null {
-  const isOwnComposer = (c: PluginComposerApi) =>
-    c.key.includes(PROFI_DRAFT_KEY_PREFIX) ||
-    (c.scope.kind === "thread" && Boolean(companionThreadId) && c.scope.threadId === companionThreadId);
-
-  const candidates = composers.filter((c) => !isOwnComposer(c));
-  const mainThread = candidates.find((c) => c.scope.kind === "thread");
-  if (mainThread) return mainThread;
-  const newThread = candidates.find((c) => c.scope.kind === "new-thread");
-  if (newThread) return newThread;
-  return candidates[0] ?? null;
+  return selectMainComposer(composers, companionThreadId, mainThreadId);
 }
 
 export function replaceComposerText(composer: PluginComposerApi, text: string): boolean {
@@ -97,8 +90,8 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
   const companionThreadId = props.message.threadId;
   const mainComposer = useMemo(
-    () => findMainComposer(composers, companionThreadId),
-    [composers, companionThreadId],
+    () => findMainComposer(composers, companionThreadId, card?.mainThreadId),
+    [composers, companionThreadId, card?.mainThreadId],
   );
 
   const selectedCount = useMemo(() => {
@@ -430,19 +423,34 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       )}
 
       {/* PROMPT BRIDGE FOOTER */}
-      {finalPrompt && (
-        <div className="pe-bridge">
-          <div className="pe-bridge-preview">{finalPrompt}</div>
-          <div className="pe-bridge-actions">
-            <button type="button" className="pe-btn-secondary" onClick={() => void applyToMain(false)}>
-              → В поле ввода слева
-            </button>
-            <button type="button" className="pe-btn-primary" onClick={() => void applyToMain(true)}>
-              ⚡ Отправить слева
-            </button>
+      {finalPrompt && (() => {
+        const noTermsSelected = card.kind === "term-picker" && selectedCount === 0;
+        return (
+          <div className="pe-bridge">
+            <div className="pe-bridge-preview">
+              {noTermsSelected ? "Отметьте хотя бы один термин выше, чтобы собрать промпт." : finalPrompt}
+            </div>
+            <div className="pe-bridge-actions">
+              <button
+                type="button"
+                className="pe-btn-secondary"
+                disabled={noTermsSelected}
+                onClick={() => void applyToMain(false)}
+              >
+                → В поле ввода слева
+              </button>
+              <button
+                type="button"
+                className="pe-btn-primary"
+                disabled={noTermsSelected}
+                onClick={() => void applyToMain(true)}
+              >
+                ⚡ Отправить слева
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {statusMsg && (
         <div className="pe-status-row">
