@@ -521,6 +521,7 @@ export default async function plugin(bb: BbPluginApi) {
       const merged: Record<string, unknown> = {
         providerId: patch.providerId ?? prev.providerId,
         model: patch.model ?? prev.model,
+        reasoningLevel: patch.reasoningLevel ?? prev.reasoningLevel,
         geminiKeyCatalog:
           patch.manualGeminiKey && patch.manualGeminiKey.trim()
             ? ""
@@ -699,6 +700,7 @@ export default async function plugin(bb: BbPluginApi) {
             visibility: "visible",
             ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
             ...(prefs.model ? { model: prefs.model } : {}),
+            ...(prefs.reasoningLevel ? { reasoningLevel: prefs.reasoningLevel as never } : {}),
             pluginMetadata,
             prompt: prompt?.trim() || "Помоги сформулировать задачу точными терминами.",
           });

@@ -7,6 +7,7 @@ export const COMPANION_CHANGED_EVENT = "companion-changed";
 const prefsSchema = z.object({
   providerId: z.string(),
   model: z.string(),
+  reasoningLevel: z.string(),
   geminiKeyCatalog: z.string(),
   hasManualGeminiKey: z.boolean(),
   liveModel: z.enum([
@@ -104,6 +105,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       providerId: z.string().optional(),
       model: z.string().optional(),
+      reasoningLevel: z.string().optional(),
       geminiKeyCatalog: z.string().optional(),
       manualGeminiKey: z.string().optional(),
       clearManualGeminiKey: z.boolean().optional(),

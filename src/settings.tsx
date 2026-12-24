@@ -1,10 +1,13 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   experimental_ProviderModelPicker as ProviderModelPicker,
   experimental_useProviders,
   experimental_useRpcQuery,
+  useComposers,
   useRpc,
+  type ExperimentalProviderModelPickerValue,
 } from "@get-bb/plugin-sdk/app";
+import { PROFI_DRAFT_KEY_PREFIX } from "./cards";
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
 import {
@@ -19,6 +22,7 @@ import {
 export function ProfiSettingsSection() {
   const rpc = useRpc<typeof rpcContract>();
   const providersState = experimental_useProviders();
+  const composers = useComposers();
 
   const prefsQuery = experimental_useRpcQuery({
     contract: clientReadContract,
@@ -38,6 +42,23 @@ export function ProfiSettingsSection() {
   const prefs = prefsQuery.data ?? DEFAULT_PREFS;
   const setup = setupQuery.data;
 
+  // Live BB default model from the active composer (synced automatically with BB).
+  const bbDefaultSelection = useMemo(() => {
+    const main = composers.find((c) => !c.key.includes(PROFI_DRAFT_KEY_PREFIX) && c.selection?.providerId);
+    return main?.selection ?? null;
+  }, [composers]);
+
+  const pickerValue: ExperimentalProviderModelPickerValue | null = useMemo(() => {
+    const providerId =
+      prefs.providerId || bbDefaultSelection?.providerId || providersState.providers[0]?.id || "";
+    if (!providerId) return null;
+    const model = prefs.model || (prefs.providerId ? "" : bbDefaultSelection?.model || "");
+    const reasoningLevel = (prefs.reasoningLevel ||
+      bbDefaultSelection?.reasoningLevel ||
+      "medium") as ExperimentalProviderModelPickerValue["reasoningLevel"];
+    return { providerId, model, reasoningLevel };
+  }, [bbDefaultSelection, prefs.model, prefs.providerId, prefs.reasoningLevel, providersState.providers]);
+
   const savePatch = useCallback(
     async (patch: Parameters<typeof rpc.call<"setPrefs">>[1]) => {
       setSaving(true);
@@ -53,7 +74,7 @@ export function ProfiSettingsSection() {
     [rpc],
   );
 
-  const hasCustomModel = Boolean(prefs.providerId);
+  const isPinnedCustom = Boolean(prefs.providerId);
   const useManualKeyInput = setup ? !setup.envCatalogAvailable || !prefs.geminiKeyCatalog : false;
 
   return (
@@ -61,50 +82,39 @@ export function ProfiSettingsSection() {
       <div className="pe-settings-block">
         <div className="pe-settings-h">1. Текстовый помощник (правый чат)</div>
         <p className="pe-settings-hint">
-          Модель, с которой стартует новый диалог Профи Инженера. По умолчанию берётся модель текущего проекта BB.
+          По умолчанию синхронизируется с моделью BB. Кликните по пикеру ниже, чтобы задать свою стартовую модель для Профи Инженера.
         </p>
 
-        {hasCustomModel ? (
-          <div className="pe-picker-row">
+        <div className="pe-picker-row">
+          {pickerValue ? (
             <ProviderModelPicker
-              value={{
-                providerId: prefs.providerId,
-                model: prefs.model,
-                reasoningLevel: "medium",
-              }}
+              value={pickerValue}
               disabled={saving}
-              onChange={(next) => void savePatch({ providerId: next.providerId, model: next.model })}
+              onChange={(next) =>
+                void savePatch({
+                  providerId: next.providerId,
+                  model: next.model,
+                  reasoningLevel: next.reasoningLevel,
+                })
+              }
             />
+          ) : (
+            <span className="pe-settings-hint">Загрузка каталога моделей BB…</span>
+          )}
+
+          {isPinnedCustom ? (
             <button
               type="button"
-              className="pe-btn-secondary"
-              style={{ flex: "0 0 auto" }}
+              className="pe-link-btn"
               disabled={saving}
-              onClick={() => void savePatch({ providerId: "", model: "" })}
+              onClick={() => void savePatch({ providerId: "", model: "", reasoningLevel: "" })}
             >
-              Сбросить на default BB
+              Синхронизировать с BB
             </button>
-          </div>
-        ) : (
-          <div className="pe-picker-row">
-            <span className="pe-settings-hint" style={{ opacity: 0.9 }}>
-              Сейчас: <strong>По умолчанию BB</strong>
-            </span>
-            <button
-              type="button"
-              className="pe-btn-secondary"
-              style={{ flex: "0 0 auto" }}
-              disabled={saving || providersState.providers.length === 0}
-              onClick={() => {
-                const first = providersState.providers[0];
-                if (!first) return;
-                void savePatch({ providerId: first.id, model: "" });
-              }}
-            >
-              Выбрать свою модель…
-            </button>
-          </div>
-        )}
+          ) : (
+            <span className="pe-sync-pill">Синхронизировано с BB</span>
+          )}
+        </div>
       </div>
 
       <div className="pe-settings-block">

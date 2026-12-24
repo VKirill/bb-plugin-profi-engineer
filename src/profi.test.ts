@@ -58,18 +58,19 @@ test("buildLiveSystemInstruction embeds draft and thread context", () => {
   assert.equal(normalizeLiveModelPath("gemini-3.8-live"), "models/gemini-3.8-live");
 });
 
-test("buildCompanionInstructions strictly forbids executing tasks and requires profi_emit_card", () => {
+test("buildCompanionInstructions uses XML boundaries, keeps execution on main agent, and forbids fake mockups", () => {
   const newThreadInstr = buildCompanionInstructions(null);
-  assert.ok(newThreadInstr.includes("НЕ ВЫПОЛНЯЙ задачу пользователя сам"));
-  assert.ok(newThreadInstr.includes("НЕ запускай bash/shell-команды"));
+  assert.ok(newThreadInstr.includes("<boundaries>"));
+  assert.ok(newThreadInstr.includes("main agent on the left owns execution"));
   assert.ok(newThreadInstr.includes("profi_emit_card"));
-  assert.ok(newThreadInstr.includes("Новый тред"));
+  assert.ok(newThreadInstr.includes("New Thread screen"));
+  assert.ok(newThreadInstr.includes("Match the user's language"));
 
   const linkedInstr = buildCompanionInstructions("thr_abc123");
   assert.ok(linkedInstr.includes("thr_abc123"));
   assert.ok(linkedInstr.includes("profi_read_main_thread"));
   assert.ok(linkedInstr.includes("style-gallery"));
-  assert.ok(linkedInstr.includes("НЕ рисуй бессмысленные декоративные HTML-баннеры"));
+  assert.ok(linkedInstr.includes("omit mockupHtml and images"));
 });
 
 test("skills/profi-engineer/SKILL.md has valid BB YAML frontmatter", () => {

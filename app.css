@@ -862,11 +862,13 @@
   object-fit: contain;
 }
 
-/* Settings modal (in-chat quick settings over BB light & dark themes) */
+/* Settings modal (in-chat quick settings over BB light & dark themes).
+   z-index: 40 stays ABOVE BB content but BELOW Radix UI popovers (z-50) so native
+   ProviderModelPicker popovers open cleanly on top of the modal! */
 .pe-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 9998;
+  z-index: 40;
   background: rgba(0, 0, 0, 0.48);
   backdrop-filter: blur(3px);
   display: flex;
@@ -955,6 +957,15 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.pe-sync-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.12);
+  color: #10b981;
 }
 
 .pe-label {

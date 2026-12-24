@@ -9,10 +9,12 @@ export type GeminiLiveModel =
   | "gemini-2.5-flash-native-audio-latest";
 
 export interface ProfiPrefs {
-  /** Provider ID for the right-side companion ThreadChat (empty = BB default). */
+  /** Provider ID for the right-side companion ThreadChat (empty = synced with BB default). */
   providerId: string;
-  /** Model ID for the right-side companion ThreadChat (empty = provider default). */
+  /** Model ID for the right-side companion ThreadChat (empty = synced with BB default). */
   model: string;
+  /** Reasoning level for the right-side companion ThreadChat (empty = synced with BB default). */
+  reasoningLevel: string;
   /** Env Catalog secret name for Gemini API key (used for Live Voice + TTS). */
   geminiKeyCatalog: string;
   /** Whether a manual fallback key is stored in plugin secrets (never sent raw to UI). */
@@ -32,6 +34,7 @@ export interface ProfiPrefs {
 export const DEFAULT_PREFS: ProfiPrefs = {
   providerId: "",
   model: "",
+  reasoningLevel: "",
   geminiKeyCatalog: "GEMINI_API_KEY_AISTUDIO",
   hasManualGeminiKey: false,
   liveModel: "gemini-3.8-live",
@@ -64,6 +67,7 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
   const src = raw && typeof raw === "object" ? raw : {};
   const providerId = typeof src.providerId === "string" ? src.providerId.trim() : DEFAULT_PREFS.providerId;
   const model = typeof src.model === "string" ? src.model.trim() : DEFAULT_PREFS.model;
+  const reasoningLevel = typeof src.reasoningLevel === "string" ? src.reasoningLevel.trim() : DEFAULT_PREFS.reasoningLevel;
   const geminiKeyCatalog =
     typeof src.geminiKeyCatalog === "string" ? src.geminiKeyCatalog.trim() : DEFAULT_PREFS.geminiKeyCatalog;
   const liveModel =
@@ -86,6 +90,7 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
   return {
     providerId,
     model,
+    reasoningLevel,
     geminiKeyCatalog,
     hasManualGeminiKey: hasManualKey,
     liveModel,

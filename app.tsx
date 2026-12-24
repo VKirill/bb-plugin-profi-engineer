@@ -574,6 +574,7 @@ function ProfiEngineerSidebar(props: {
                 }
                 defaultProviderId={prefs?.providerId || undefined}
                 defaultModel={prefs?.model || undefined}
+                defaultReasoningLevel={(prefs?.reasoningLevel || undefined) as never}
                 draftKey={`${PROFI_DRAFT_KEY_PREFIX}${scopeKey}`}
                 placeholder="Опишите идею своими словами, надиктуйте голосом или вставьте скриншот…"
                 layout="contained"
