@@ -54,6 +54,10 @@ function isProfiThreadRow(row: Record<string, unknown>): boolean {
   return title.startsWith("Профи Инженер") || title.startsWith("🔥 Профи");
 }
 
+function stripUndefined<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V): void {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
@@ -452,7 +456,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
 
-      const card: ProfiCardPayload = {
+      const card: ProfiCardPayload = stripUndefined({
         id,
         kind: params.kind,
         title: params.title,
@@ -470,7 +474,7 @@ export default async function plugin(bb: BbPluginApi) {
         weaknesses: params.weaknesses,
         speechText: params.speechText,
         createdAt: Date.now(),
-      };
+      });
 
       await bb.storage.kv.set(`${CARD_PREFIX}${id}`, card);
       setBoundedCache(cardCache, id, card);
@@ -725,10 +729,14 @@ export default async function plugin(bb: BbPluginApi) {
 
     getCard: async ({ cardId }) => {
       const cached = cardCache.get(cardId);
-      if (cached) return { card: cached };
+      if (cached) return { card: stripUndefined(cached) };
       const card = await bb.storage.kv.get<ProfiCardPayload>(`${CARD_PREFIX}${cardId}`);
-      if (card) setBoundedCache(cardCache, cardId, card);
-      return { card: card ?? null };
+      if (card) {
+        const clean = stripUndefined(card);
+        setBoundedCache(cardCache, cardId, clean);
+        return { card: clean };
+      }
+      return { card: null };
     },
 
     createLiveSession: async ({ mainThreadId, mainDraftText, projectName }) => {
