@@ -107,10 +107,10 @@ export class GeminiLiveCall {
       return;
     }
 
+    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl =
-      "wss://generativelanguage.googleapis.com/ws/" +
-      "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained" +
-      `?access_token=${encodeURIComponent(config.token)}`;
+      `${wsProto}//${window.location.host}/api/v1/plugins/profi-engineer/http/live-ws` +
+      `?session=${encodeURIComponent(config.token)}`;
 
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
@@ -479,12 +479,17 @@ export class GeminiLiveCall {
 
   public stop(): void {
     if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
       try {
-        this.ws.close();
+        sock.close(1000, "Client ended call");
       } catch {
         // ignore
       }
-      this.ws = null;
     }
     this.cleanupMedia();
     this.callbacks.onStatus("idle");

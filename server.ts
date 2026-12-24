@@ -31,8 +31,14 @@ const CARD_PREFIX = "card:";
 const MAX_CACHE_ENTRIES = 200;
 const MAX_HISTORY_ENTRIES = 200;
 const ENV_CATALOG_TTL_MS = 60_000;
+const LIVE_SESSION_TTL_MS = 90_000;
 const MAX_EVENT_PAGES = 5;
 const EVENT_PAGE_SIZE = 100;
+
+interface PendingLiveRelay {
+  ephemeralToken: string;
+  expiresAt: number;
+}
 
 interface StoredHistoryEntry {
   id: string;
@@ -147,6 +153,120 @@ export default async function plugin(bb: BbPluginApi) {
   let cachedEnvCatalog: { expiresAt: number; available: boolean; keys: string[] } | null = null;
   const companionCache = new Map<string, string | null>();
   const cardCache = new Map<string, ProfiCardPayload>();
+  const pendingLiveRelays = new Map<string, PendingLiveRelay>();
+
+  // Server-side WebSocket relay for Gemini Live so browsers behind geo-blocks (e.g. RU)
+  // connect natively to BB (Frankfurt) instead of directly to generativelanguage.googleapis.com.
+  bb.http?.experimental_websocket(
+    "live-ws",
+    (ctx) => {
+      const sessionId = ctx.url.searchParams.get("session") ?? "";
+      const entry = sessionId ? pendingLiveRelays.get(sessionId) : undefined;
+      if (sessionId) pendingLiveRelays.delete(sessionId);
+
+      let upstream: WebSocket | null = null;
+      const pendingToUpstream: Array<string | Uint8Array> = [];
+      let closed = false;
+
+      return {
+        onOpen(clientSocket) {
+          if (!entry || entry.expiresAt < Date.now()) {
+            clientSocket.close(4401, "Invalid or expired live session");
+            return;
+          }
+          const upstreamUrl =
+            "wss://generativelanguage.googleapis.com/ws/" +
+            "google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained" +
+            `?access_token=${encodeURIComponent(entry.ephemeralToken)}`;
+
+          const ws = new WebSocket(upstreamUrl);
+          upstream = ws;
+
+          ws.onopen = () => {
+            if (closed) {
+              try {
+                ws.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            for (const msg of pendingToUpstream) {
+              try {
+                ws.send(msg);
+              } catch {
+                // ignore
+              }
+            }
+            pendingToUpstream.length = 0;
+          };
+
+          ws.onmessage = async (ev) => {
+            if (closed || clientSocket.readyState !== 1) return;
+            try {
+              if (typeof ev.data === "string") {
+                clientSocket.send(ev.data);
+              } else if (ev.data instanceof Blob) {
+                const text = await ev.data.text();
+                if (!closed && clientSocket.readyState === 1) clientSocket.send(text);
+              } else if (ev.data instanceof ArrayBuffer) {
+                clientSocket.send(new Uint8Array(ev.data));
+              }
+            } catch {
+              // ignore relay send race on close
+            }
+          };
+
+          ws.onerror = () => {
+            if (!closed && clientSocket.readyState === 1) {
+              clientSocket.close(1011, "Upstream Gemini Live error");
+            }
+          };
+
+          ws.onclose = (ev) => {
+            upstream = null;
+            if (!closed && clientSocket.readyState <= 1) {
+              const code = ev.code >= 1000 && ev.code <= 4999 && ev.code !== 1005 && ev.code !== 1006 ? ev.code : 1011;
+              clientSocket.close(code, ev.reason || "Upstream closed");
+            }
+          };
+        },
+        onMessage(_clientSocket, data) {
+          if (closed) return;
+          if (upstream && upstream.readyState === WebSocket.OPEN) {
+            upstream.send(data);
+          } else if (pendingToUpstream.length < 64) {
+            pendingToUpstream.push(data);
+          }
+        },
+        onClose() {
+          closed = true;
+          pendingToUpstream.length = 0;
+          if (upstream) {
+            try {
+              upstream.close();
+            } catch {
+              // ignore
+            }
+            upstream = null;
+          }
+        },
+        onError() {
+          closed = true;
+          pendingToUpstream.length = 0;
+          if (upstream) {
+            try {
+              upstream.close();
+            } catch {
+              // ignore
+            }
+            upstream = null;
+          }
+        },
+      };
+    },
+    { auth: "local" },
+  );
 
   const readPrefs = async (): Promise<ProfiPrefs> => {
     if (cachedPrefs) return cachedPrefs;
@@ -784,7 +904,8 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       if (mainThreadId) {
-        const children = await listSubthreadCompanions({ mainThreadId });
+        const parentCtx = await resolveMainThreadContext(mainThreadId);
+        const children = await listSubthreadCompanions({ mainThreadId, projectId: parentCtx.projectId });
         if (children.length > 0) {
           const latest = children[0].id;
           await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, latest);
@@ -941,7 +1062,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? await bb.sdk.threads.spawn({
             projectId: resolvedProjectId,
             ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-            ...(mainThreadId ? { parentThreadId: mainThreadId, parentNotifications: "off" } : {}),
+            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
             providerId: composerRequest.providerId,
             model: composerRequest.model,
             reasoningLevel: composerRequest.reasoningLevel as never,
@@ -956,16 +1077,16 @@ export default async function plugin(bb: BbPluginApi) {
             ...(typeof composerRequest.sendAt === "number" ? { sendAt: composerRequest.sendAt } : {}),
             ...(composerRequest.pluginSubmission ? { pluginSubmission: composerRequest.pluginSubmission as never } : {}),
             title,
-            visibility: "visible",
+            visibility: "hidden",
             pluginMetadata,
           })
         : await bb.sdk.threads.spawn({
             projectId: resolvedProjectId,
             ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-            ...(mainThreadId ? { parentThreadId: mainThreadId, parentNotifications: "off" } : {}),
+            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
             environment: defaultEnv,
             title,
-            visibility: "visible",
+            visibility: "hidden",
             ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
             ...(prefs.model ? { model: prefs.model } : {}),
             ...(prefs.reasoningLevel ? { reasoningLevel: prefs.reasoningLevel as never } : {}),
@@ -1053,9 +1174,20 @@ export default async function plugin(bb: BbPluginApi) {
         defaultSendMode: prefs.defaultSendMode,
       });
 
+      // Prune expired relay tickets and issue a single-use server-side WS relay session ID.
+      const now = Date.now();
+      for (const [k, v] of pendingLiveRelays) {
+        if (v.expiresAt < now) pendingLiveRelays.delete(k);
+      }
+      const relaySessionId = randomUUID().replace(/-/g, "");
+      pendingLiveRelays.set(relaySessionId, {
+        ephemeralToken: tokenRes.token,
+        expiresAt: now + LIVE_SESSION_TTL_MS,
+      });
+
       return {
         ok: true,
-        token: tokenRes.token,
+        token: relaySessionId,
         model: normalizeLiveModelPath(prefs.liveModel),
         voiceName: prefs.voiceName,
         systemInstruction,

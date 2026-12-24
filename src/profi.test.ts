@@ -43,6 +43,8 @@ function createMockBb(opts?: {
   const failMetadataFor = opts?.failMetadataFor ?? new Set<string>();
 
   const tools = new Map<string, { reg: Record<string, unknown> }>();
+  const wsRoutes = new Map<string, { opts?: unknown }>();
+  const spawnedCalls: Array<Record<string, unknown>> = [];
   let rpcHandlers: Record<string, (input: unknown) => Promise<unknown>> = {};
   let configureFn: ((ctx: Record<string, unknown>) => unknown) | null = null;
 
@@ -50,6 +52,11 @@ function createMockBb(opts?: {
     pluginId: "profi-engineer",
     server: { experimental_dataDir: dataDir },
     log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    http: {
+      experimental_websocket: (path: string, _handler: unknown, opts?: unknown) => {
+        wsRoutes.set(path, { opts });
+      },
+    },
     storage: {
       kv: {
         get: async (k: string) => kv.get(k),
@@ -92,6 +99,13 @@ function createMockBb(opts?: {
           return t;
         },
         list: async () => Object.values(threads),
+        spawn: async (args: Record<string, unknown>) => {
+          spawnedCalls.push(args);
+          const id = `thr_spawned_${spawnedCalls.length}`;
+          threads[id] = { id, ...args };
+          return { id };
+        },
+        send: async () => ({ ok: true }),
         getPluginMetadata: async ({ threadId }: { threadId: string }) => {
           if (failMetadataFor.has(threadId)) throw new Error("metadata read failed");
           return { metadata: metadata[threadId] ?? {} };
@@ -132,6 +146,8 @@ function createMockBb(opts?: {
   return {
     bb: bb as unknown as BbPluginApi,
     tools,
+    wsRoutes,
+    spawnedCalls,
     getRpc: () => rpcHandlers,
     getConfigure: () => configureFn,
     metadata,
@@ -668,6 +684,36 @@ test("server.ts integration: profi_emit_card returns isError on [null] arrays, r
     }
   } finally {
     globalThis.fetch = origFetch;
+    host.cleanup();
+  }
+});
+
+test("server.ts integration: startCompanion uses lifecycleOwnerThreadId (not parentThreadId) and registers live-ws relay", async () => {
+  const host = createMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", sectionId: "sec_1", environmentId: "env_1" },
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    assert.ok(host.wsRoutes.has("live-ws"), "must register server-side Gemini Live WebSocket relay");
+
+    const res = (await host.getRpc().startCompanion({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      projectId: "proj_1",
+      prompt: "Объясни последний ответ",
+    })) as { companionThreadId: string };
+    assert.ok(res.companionThreadId.startsWith("thr_spawned_"));
+    assert.equal(host.spawnedCalls.length, 1);
+    const spawnArg = host.spawnedCalls[0];
+    assert.equal(spawnArg.parentThreadId, undefined, "must NOT set parentThreadId (avoids Active child threads & AI Factory lock)");
+    assert.equal(spawnArg.lifecycleOwnerThreadId, "thr_main");
+    assert.equal(spawnArg.visibility, "hidden");
+    assert.equal(spawnArg.projectId, "proj_1");
+    assert.equal(spawnArg.sectionId, "sec_1");
+  } finally {
     host.cleanup();
   }
 });
