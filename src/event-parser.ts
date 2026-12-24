@@ -60,7 +60,9 @@ export function extractMessagesFromEvents(
     if (!role) continue;
     const cleaned = text.trim();
     if (!cleaned) continue;
-    collected.push({ role, text: cleaned.slice(0, 1500) });
+    // Keep the most recent 3 messages full enough (up to 6,000 chars) so long replies aren't truncated mid-list.
+    const maxLen = collected.length < 3 ? 6000 : 2000;
+    collected.push({ role, text: cleaned.slice(0, maxLen) });
     if (collected.length >= limit) break;
   }
 
