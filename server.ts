@@ -239,36 +239,60 @@ export default async function plugin(bb: BbPluginApi) {
     projectId?: string | null;
   }): Promise<StoredHistoryEntry[]> => {
     try {
-      const listRes = opts.mainThreadId
-        ? await bb.sdk.threads.list({
+      const merged = new Map<string, StoredHistoryEntry>();
+      const ingest = (listRes: unknown, requireParentOrOwner?: string | null) => {
+        if (!listRes) return;
+        const rows = Array.isArray(listRes)
+          ? listRes
+          : ((listRes as unknown as { threads?: unknown[] }).threads ?? []);
+        for (const raw of rows) {
+          if (!raw || typeof raw !== "object") continue;
+          const r = raw as Record<string, unknown>;
+          if (!isProfiThreadRow(r) || typeof r.id !== "string") continue;
+          if (
+            requireParentOrOwner &&
+            r.parentThreadId !== requireParentOrOwner &&
+            r.lifecycleOwnerThreadId !== requireParentOrOwner
+          ) {
+            continue;
+          }
+          if (!merged.has(r.id)) {
+            merged.set(r.id, {
+              id: r.id,
+              title: typeof r.title === "string" && r.title.trim() ? r.title : "🔥 Профи Инженер",
+              createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
+            });
+          }
+        }
+      };
+
+      if (opts.mainThreadId) {
+        const [childrenRes, projectRes] = await Promise.all([
+          bb.sdk.threads.list({
             parentThreadId: opts.mainThreadId,
             includeHidden: true,
             limit: 30,
-          })
-        : opts.projectId
-          ? await bb.sdk.threads.list({
-              projectId: opts.projectId,
-              includeHidden: true,
-              limit: 40,
-            })
-          : null;
-      if (!listRes) return [];
-      const rows = Array.isArray(listRes)
-        ? listRes
-        : ((listRes as unknown as { threads?: unknown[] }).threads ?? []);
-      const out: StoredHistoryEntry[] = [];
-      for (const raw of rows) {
-        if (!raw || typeof raw !== "object") continue;
-        const r = raw as Record<string, unknown>;
-        if (!isProfiThreadRow(r)) continue;
-        if (typeof r.id !== "string") continue;
-        out.push({
-          id: r.id,
-          title: typeof r.title === "string" && r.title.trim() ? r.title : "🔥 Профи Инженер",
-          createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
+          }),
+          opts.projectId
+            ? bb.sdk.threads.list({
+                projectId: opts.projectId,
+                includeHidden: true,
+                limit: 50,
+              })
+            : Promise.resolve(null),
+        ]);
+        ingest(childrenRes, null);
+        ingest(projectRes, opts.mainThreadId);
+      } else if (opts.projectId) {
+        const projectRes = await bb.sdk.threads.list({
+          projectId: opts.projectId,
+          includeHidden: true,
+          limit: 40,
         });
+        ingest(projectRes, null);
       }
-      return out.sort((a, b) => b.createdAt - a.createdAt);
+
+      return [...merged.values()].sort((a, b) => b.createdAt - a.createdAt);
     } catch {
       return [];
     }
