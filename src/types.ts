@@ -101,6 +101,36 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
   };
 }
 
+export interface PersonaLens {
+  /** "auto" = chosen dynamically by the agent; "manual" = pinned by the user. */
+  mode: "auto" | "manual";
+  /** Human-readable specialist title (e.g. "Архитектор систем", "Прораб отделочных работ"). */
+  role: string;
+  /** Broad shelf name for grouping terms in the personal glossary (e.g. "Архитектура", "Ремонт и отделка"). */
+  domain: string;
+  /** 1-2 line craft vocabulary & standards focus injected into the companion's lens. */
+  vocabularyFocus: string;
+  updatedAt: number;
+}
+
+export interface CardGlossaryEntry {
+  term: string;
+  en?: string;
+  /** Plain 1-sentence explanation ("что это"). */
+  meaning: string;
+  /** Concrete effect or when to say it to an agent ("что делает / зачем говорить"). */
+  action?: string;
+}
+
+export interface StoredGlossaryItem extends CardGlossaryEntry {
+  id: string;
+  domain: string;
+  role: string;
+  usedCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TermItem {
   name: string;
   en?: string;
@@ -135,6 +165,12 @@ export interface ProfiCardPayload {
   subtitle?: string;
   /** Linked main thread ID (when emitted from a thread-bound companion) so composer actions target the exact thread. */
   mainThreadId?: string | null;
+  /** Active specialist role badge declared by the agent for this card (e.g. "UI/UX-дизайнер", "Прораб"). */
+  role?: string;
+  /** Domain shelf name used to file glossary items (e.g. "UI и дизайн", "Ремонт и отделка"). */
+  domain?: string;
+  /** Compact learning terms from this reply (rendered in inline C-strip & auto-saved to personal glossary). */
+  glossary?: CardGlossaryEntry[];
   /** Style gallery variants (2-4 clickable visual options with mini-mockups or photos) */
   variants?: StyleVariant[];
   /** Term picker items */

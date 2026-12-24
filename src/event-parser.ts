@@ -1,4 +1,4 @@
-import type { StyleVariant, TermItem } from "./types";
+import type { CardGlossaryEntry, StyleVariant, TermItem } from "./types";
 
 const HINDSIGHT_RE = /<hindsight-memory[\s\S]*?<\/hindsight-memory>/gi;
 
@@ -189,6 +189,55 @@ export function resolveTermsInput(
   }
   if (Array.isArray(terms)) {
     return validateTermList(terms);
+  }
+  return { ok: true, value: undefined };
+}
+
+function validateGlossaryList(rawList: unknown[]): { ok: true; value: CardGlossaryEntry[] } | { ok: false; error: string } {
+  const out: CardGlossaryEntry[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    if (!item || typeof item !== "object") {
+      return {
+        ok: false,
+        error: `glossary[${i}] is null or not an object (via bb_call_tool, pass glossaryJson as a JSON string).`,
+      };
+    }
+    const g = item as Record<string, unknown>;
+    const term = typeof g.term === "string" ? g.term.trim() : typeof g.name === "string" ? g.name.trim() : "";
+    const meaning =
+      typeof g.meaning === "string"
+        ? g.meaning.trim()
+        : typeof g.desc === "string"
+          ? g.desc.trim()
+          : "";
+    if (!term) return { ok: false, error: `glossary[${i}].term is required and must be non-empty.` };
+    if (!meaning) return { ok: false, error: `glossary[${i}].meaning is required and must be non-empty.` };
+    const action = typeof g.action === "string" && g.action.trim() ? g.action.trim() : undefined;
+    const en = typeof g.en === "string" && g.en.trim() ? g.en.trim() : undefined;
+    out.push({ term, en, meaning, action });
+  }
+  return { ok: true, value: out };
+}
+
+export function resolveGlossaryInput(
+  glossary?: unknown[] | null,
+  glossaryJson?: string | null,
+): { ok: true; value: CardGlossaryEntry[] | undefined } | { ok: false; error: string } {
+  if (typeof glossaryJson === "string" && glossaryJson.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(glossaryJson);
+    } catch (err) {
+      return { ok: false, error: `Invalid JSON in glossaryJson: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (!Array.isArray(parsed)) {
+      return { ok: false, error: "glossaryJson must be a JSON array of objects." };
+    }
+    return validateGlossaryList(parsed);
+  }
+  if (Array.isArray(glossary)) {
+    return validateGlossaryList(glossary);
   }
   return { ok: true, value: undefined };
 }

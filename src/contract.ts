@@ -3,6 +3,32 @@ import { z } from "zod";
 
 export const PREFS_CHANGED_EVENT = "prefs-changed";
 export const COMPANION_CHANGED_EVENT = "companion-changed";
+export const GLOSSARY_CHANGED_EVENT = "glossary-changed";
+export const PERSONA_CHANGED_EVENT = "persona-changed";
+
+const personaLensSchema = z.object({
+  mode: z.enum(["auto", "manual"]),
+  role: z.string(),
+  domain: z.string(),
+  vocabularyFocus: z.string(),
+  updatedAt: z.number(),
+});
+
+const cardGlossaryEntrySchema = z.object({
+  term: z.string(),
+  en: z.string().optional(),
+  meaning: z.string(),
+  action: z.string().optional(),
+});
+
+const storedGlossaryItemSchema = cardGlossaryEntrySchema.extend({
+  id: z.string(),
+  domain: z.string(),
+  role: z.string(),
+  usedCount: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
 
 const prefsSchema = z.object({
   providerId: z.string(),
@@ -53,6 +79,9 @@ const cardSchema = z.object({
   title: z.string(),
   subtitle: z.string().optional(),
   mainThreadId: z.string().nullable().optional(),
+  role: z.string().optional(),
+  domain: z.string().optional(),
+  glossary: z.array(cardGlossaryEntrySchema).optional(),
   variants: z.array(styleVariantSchema).optional(),
   terms: z.array(termItemSchema).optional(),
   prompt: z.string().optional(),
@@ -238,5 +267,47 @@ export const rpcContract = defineRpcContract({
       imageUrl: z.string().nullable(),
       caption: z.string().nullable(),
     }),
+  },
+  getPersona: {
+    input: z.object({
+      scopeKey: z.string(),
+      companionThreadId: z.string().nullable().optional(),
+    }),
+    output: z.object({
+      persona: personaLensSchema.nullable(),
+    }),
+    tags: (input) => [`persona:${input.scopeKey}`],
+  },
+  setPersona: {
+    input: z.object({
+      scopeKey: z.string(),
+      companionThreadId: z.string().nullable().optional(),
+      mode: z.enum(["auto", "manual"]),
+      role: z.string().optional(),
+      domain: z.string().optional(),
+      vocabularyFocus: z.string().optional(),
+    }),
+    output: z.object({
+      persona: personaLensSchema.nullable(),
+    }),
+  },
+  listGlossary: {
+    input: z.object({}),
+    output: z.object({
+      items: z.array(storedGlossaryItemSchema),
+    }),
+    tags: () => ["glossary"],
+  },
+  deleteGlossaryTerm: {
+    input: z.object({
+      id: z.string().min(1),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  recordGlossaryUse: {
+    input: z.object({
+      terms: z.array(z.string().min(1)),
+    }),
+    output: z.object({ ok: z.boolean() }),
   },
 });

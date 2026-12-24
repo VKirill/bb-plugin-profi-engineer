@@ -1,5 +1,5 @@
 import type { StandardSchemaV1 } from "@get-bb/plugin-sdk/app";
-import type { ProfiCardPayload, ProfiPrefs } from "./types";
+import type { PersonaLens, ProfiCardPayload, ProfiPrefs, StoredGlossaryItem } from "./types";
 
 function pass<T>(): StandardSchemaV1<T, T> {
   return {
@@ -56,5 +56,15 @@ export const clientReadContract = {
     input: pass<{ cardId: string }>(),
     output: pass<{ card: ProfiCardPayload | null }>(),
     tags: (input: { cardId: string }) => [`card:${input.cardId}`] as const,
+  },
+  getPersona: {
+    input: pass<{ scopeKey: string; companionThreadId?: string | null }>(),
+    output: pass<{ persona: PersonaLens | null }>(),
+    tags: (input: { scopeKey: string }) => [`persona:${input.scopeKey}`] as const,
+  },
+  listGlossary: {
+    input: pass<Record<string, never>>(),
+    output: pass<{ items: StoredGlossaryItem[] }>(),
+    tags: () => ["glossary"] as const,
   },
 } as const;

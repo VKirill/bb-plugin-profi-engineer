@@ -25,6 +25,7 @@ import {
 } from "./src/cards";
 import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
+import { ProfiGlossaryTab } from "./src/glossary";
 import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-call";
 import {
   applyAiDraftToComposer,
@@ -124,9 +125,19 @@ function ProfiEngineerSidebar(props: {
     method: "getPrefs",
     input: {},
   });
+  const glossaryQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "listGlossary",
+    input: {},
+  });
 
   // Optimistic local override + synchronous sessionStorage fallback for 0ms first frame (zero spinner).
   const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
+  const [activeTab, setActiveTab] = useState<"chat" | "glossary">("chat");
+  const [personaOpen, setPersonaOpen] = useState(false);
+  const [customRoleInput, setCustomRoleInput] = useState("");
+  const [customDomainInput, setCustomDomainInput] = useState("");
+  const [savingPersona, setSavingPersona] = useState(false);
   const [starting, setStarting] = useState(false);
   const [pulling, setPulling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
@@ -134,6 +145,7 @@ function ProfiEngineerSidebar(props: {
   const [historyOpen, setHistoryOpen] = useState(false);
 
   const historyItems = historyQuery.data?.items ?? [];
+  const glossaryCount = glossaryQuery.data?.items?.length ?? 0;
 
   const companionId = useMemo(() => {
     if (localOverride && localOverride.scopeKey === scopeKey) {
@@ -144,6 +156,13 @@ function ProfiEngineerSidebar(props: {
     }
     return readCachedCompanion(scopeKey);
   }, [companionQuery.data, localOverride, scopeKey]);
+
+  const personaQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getPersona",
+    input: { scopeKey, companionThreadId: companionId },
+  });
+  const activePersona = personaQuery.data?.persona ?? null;
 
   const prefs = prefsQuery.data ?? null;
 
@@ -300,6 +319,44 @@ function ProfiEngineerSidebar(props: {
     },
     [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey],
   );
+
+  const handleSaveCustomPersona = useCallback(async () => {
+    const cleanRole = customRoleInput.trim();
+    if (!cleanRole || savingPersona) return;
+    setSavingPersona(true);
+    setStartError(null);
+    try {
+      await rpc.call("setPersona", {
+        scopeKey,
+        companionThreadId: companionId,
+        mode: "manual",
+        role: cleanRole,
+        domain: customDomainInput.trim() || cleanRole,
+      });
+      setCustomRoleInput("");
+      setCustomDomainInput("");
+      setPersonaOpen(false);
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPersona(false);
+    }
+  }, [companionId, customDomainInput, customRoleInput, rpc, savingPersona, scopeKey]);
+
+  const handleResetPersonaToAuto = useCallback(async () => {
+    if (savingPersona) return;
+    setSavingPersona(true);
+    try {
+      await rpc.call("setPersona", {
+        scopeKey,
+        companionThreadId: companionId,
+        mode: "auto",
+      });
+      setPersonaOpen(false);
+    } finally {
+      setSavingPersona(false);
+    }
+  }, [companionId, rpc, savingPersona, scopeKey]);
 
   const handlePullLatest = useCallback(async () => {
     if (!props.mainThreadId || pulling || starting) return;
@@ -539,21 +596,28 @@ function ProfiEngineerSidebar(props: {
       <div className="pe-topbar">
         <div className="pe-topbar-left">
           <ProfiEngineerIcon className="pe-topbar-icon" />
-          <span className="pe-title">Профи Инженер</span>
-          <span className="pe-scope-pill">{props.mainThreadId ? "Сабтред чата" : "Новый тред"}</span>
-        </div>
-        <div className="pe-topbar-actions">
-          {props.mainThreadId && (
+          <div className="pe-seg-tabs" role="tablist" aria-label="Разделы Профи Инженера">
             <button
               type="button"
-              className="pe-pull-btn"
-              disabled={pulling || starting}
-              title="Подтянуть последний ответ из основного чата слева и разобрать простыми словами"
-              onClick={() => void handlePullLatest()}
+              role="tab"
+              aria-selected={activeTab === "chat"}
+              className={`pe-seg-tab ${activeTab === "chat" ? "active" : ""}`}
+              onClick={() => setActiveTab("chat")}
             >
-              {pulling ? "↻ Читаю…" : "↻ Ответ слева"}
+              💬 Чат
             </button>
-          )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "glossary"}
+              className={`pe-seg-tab ${activeTab === "glossary" ? "active" : ""}`}
+              onClick={() => setActiveTab("glossary")}
+            >
+              📚 Словарь{glossaryCount > 0 ? ` · ${glossaryCount}` : ""}
+            </button>
+          </div>
+        </div>
+        <div className="pe-topbar-actions">
           <button
             type="button"
             className={`pe-call-btn ${isCallOpen ? "active" : ""}`}
@@ -729,90 +793,192 @@ function ProfiEngineerSidebar(props: {
         </div>
       )}
 
-      <div className="pe-chat-body">
-        {companionId ? (
-          <ThreadChat
-            key={companionId}
-            threadId={companionId}
-            variant="compact"
-            layout="contained"
-            permissionPolicy="editable"
-            className="pe-thread-chat"
-          />
-        ) : (
-          <div className="pe-starter">
-            <div className="pe-starter-hero">
-              <div className="pe-starter-h">Обсудим задачу до отправки рабочему агенту</div>
-              <p className="pe-starter-p">
-                Пишите простыми словами, диктуйте голосом, вставляйте скриншоты или нажмите «📞 Позвонить» — я переведу идею в точный промпт с терминами.
-              </p>
-              <div className="pe-starter-chips">
-                <button
-                  type="button"
-                  className="pe-starter-chip"
-                  disabled={starting}
-                  onClick={() => {
-                    const draft = mainComposerRef.current?.text?.trim();
-                    void launchCompanionFromChip(
-                      draft
-                        ? `Вот мой черновик слева:\n«${draft}»\nПодбери к нему 3–4 точных профессиональных термина с пояснениями и картинками, и собери готовый промпт.`
-                        : "Помоги сформулировать сильный стартовый промпт: сначала вытащи словарь терминов под мою задачу.",
-                    );
-                  }}
-                >
-                  ✨ Подобрать термины к моему черновику слева
-                </button>
-                {props.mainThreadId && (
+      {activeTab === "glossary" ? (
+        <div className="pe-chat-body">
+          <ProfiGlossaryTab mainComposer={mainComposer} />
+        </div>
+      ) : (
+        <div className="pe-chat-body">
+          {companionId ? (
+            <ThreadChat
+              key={companionId}
+              threadId={companionId}
+              variant="compact"
+              layout="contained"
+              permissionPolicy="editable"
+              className="pe-thread-chat"
+            />
+          ) : (
+            <div className="pe-starter">
+              <div className="pe-starter-hero">
+                <div className="pe-starter-h">Обсудим задачу до отправки рабочему агенту</div>
+                <p className="pe-starter-p">
+                  Пишите простыми словами, диктуйте голосом, вставляйте скриншоты или нажмите «📞 Позвонить» — я сам подберу нужную профессию, переведу идею в точный промпт и пополню твой словарь.
+                </p>
+                <div className="pe-starter-chips">
+                  <button
+                    type="button"
+                    className="pe-starter-chip"
+                    disabled={starting}
+                    onClick={() => {
+                      const draft = mainComposerRef.current?.text?.trim();
+                      void launchCompanionFromChip(
+                        draft
+                          ? `Вот мой черновик слева:\n«${draft}»\nПодбери к нему 3–4 точных профессиональных термина с пояснениями и собери готовый промпт.`
+                          : "Помоги сформулировать сильный стартовый промпт: сначала вытащи словарь терминов под мою задачу.",
+                      );
+                    }}
+                  >
+                    ✨ Подобрать термины к моему черновику слева
+                  </button>
+                  {props.mainThreadId && (
+                    <button
+                      type="button"
+                      className="pe-starter-chip"
+                      disabled={starting}
+                      onClick={() =>
+                        void launchCompanionFromChip(
+                          "Прочитай последние сообщения основного треда слева и объясни простыми человеческими словами, что агент только что сделал и что лучше ответить дальше.",
+                        )
+                      }
+                    >
+                      💡 Объяснить последний ответ слева простыми словами
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="pe-starter-chip"
                     disabled={starting}
                     onClick={() =>
                       void launchCompanionFromChip(
-                        "Прочитай последние сообщения основного треда слева и объясни простыми человеческими словами, что агент только что сделал и что лучше ответить дальше.",
+                        "Посмотри текущую задачу слева глазами жёсткого критика: поставь честную оценку из 10, назови 3 слабых места и собери промпт с правками.",
                       )
                     }
                   >
-                    💡 Объяснить последний ответ слева простыми словами
+                    🧪 Проверить задачу как жёсткий критик
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="pe-starter-chip"
-                  disabled={starting}
-                  onClick={() =>
-                    void launchCompanionFromChip(
-                      "Посмотри текущую задачу слева глазами жёсткого критика: поставь честную оценку из 10, назови 3 слабых места и собери промпт с правками.",
-                    )
+                </div>
+              </div>
+
+              <div className="pe-starter-native-wrap">
+                <NewThreadComposer
+                  key={`${scopeKey}:${props.projectId ?? ""}:${props.environmentId ?? ""}`}
+                  defaultProjectId={props.projectId ?? undefined}
+                  defaultEnvironment={
+                    props.environmentId
+                      ? { type: "reuse", environmentId: props.environmentId }
+                      : undefined
                   }
-                >
-                  🧪 Проверить задачу как жёсткий критик
-                </button>
+                  defaultProviderId={prefs?.providerId || undefined}
+                  defaultModel={prefs?.model || undefined}
+                  defaultReasoningLevel={(prefs?.reasoningLevel || undefined) as never}
+                  draftKey={`${PROFI_DRAFT_KEY_PREFIX}${scopeKey}`}
+                  placeholder="Опишите идею своими словами, надиктуйте голосом или вставьте скриншот…"
+                  layout="contained"
+                  className="pe-native-composer"
+                  onSubmit={handleNativeComposerSubmit}
+                />
               </div>
             </div>
+          )}
 
-            <div className="pe-starter-native-wrap">
-              <NewThreadComposer
-                key={`${scopeKey}:${props.projectId ?? ""}:${props.environmentId ?? ""}`}
-                defaultProjectId={props.projectId ?? undefined}
-                defaultEnvironment={
-                  props.environmentId
-                    ? { type: "reuse", environmentId: props.environmentId }
-                    : undefined
-                }
-                defaultProviderId={prefs?.providerId || undefined}
-                defaultModel={prefs?.model || undefined}
-                defaultReasoningLevel={(prefs?.reasoningLevel || undefined) as never}
-                draftKey={`${PROFI_DRAFT_KEY_PREFIX}${scopeKey}`}
-                placeholder="Опишите идею своими словами, надиктуйте голосом или вставьте скриншот…"
-                layout="contained"
-                className="pe-native-composer"
-                onSubmit={handleNativeComposerSubmit}
-              />
+          {/* Quick action bar right at the bottom of the chat (near user's eyes & composer) */}
+          <div className="pe-quick-bar">
+            {props.mainThreadId && (
+              <button
+                type="button"
+                className="pe-q-btn pe-q-primary"
+                disabled={pulling || starting}
+                title="Подтянуть последний ответ из основного чата слева и объяснить простыми словами"
+                onClick={() => void handlePullLatest()}
+              >
+                {pulling ? "↻ Читаю ответ слева…" : "↻ Подтянуть ответ слева"}
+              </button>
+            )}
+            <div className="pe-persona-anchor">
+              <button
+                type="button"
+                className={`pe-q-btn ${activePersona?.mode === "manual" ? "pe-q-pinned" : ""}`}
+                title="Амплуа и словарный фокус помощника (можно задать любую профессию)"
+                onClick={() => setPersonaOpen((v) => !v)}
+              >
+                🎭 {activePersona ? `${activePersona.mode === "manual" ? "Закреплено: " : "Авто: "}${activePersona.role}` : "Амплуа: Авто"} ▾
+              </button>
+              {personaOpen && (
+                <div className="pe-persona-popover">
+                  <div className="pe-persona-pop-head">
+                    <span>Амплуа и словарный фокус</span>
+                    <button type="button" className="pe-link-btn" onClick={() => setPersonaOpen(false)}>
+                      ✕
+                    </button>
+                  </div>
+                  {activePersona ? (
+                    <div className="pe-persona-current">
+                      <div>
+                        <strong>{activePersona.role}</strong>{" "}
+                        <span className="pe-domain-chip">{activePersona.domain}</span>
+                      </div>
+                      <div className="pe-persona-focus">{activePersona.vocabularyFocus}</div>
+                    </div>
+                  ) : (
+                    <div className="pe-persona-hint">
+                      Сейчас включён автоподбор — агент сам выберет нужную профессию по первому сообщению.
+                    </div>
+                  )}
+                  <div className="pe-persona-form">
+                    <input
+                      type="text"
+                      className="pe-input"
+                      placeholder="Любая профессия (прораб, юрист, гаффер…)"
+                      value={customRoleInput}
+                      onChange={(e) => setCustomRoleInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveCustomPersona();
+                        }
+                      }}
+                    />
+                    <input
+                      type="text"
+                      className="pe-input"
+                      placeholder="Полка словаря (необязательно, например: Ремонт)"
+                      value={customDomainInput}
+                      onChange={(e) => setCustomDomainInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSaveCustomPersona();
+                        }
+                      }}
+                    />
+                    <div className="pe-persona-actions">
+                      <button
+                        type="button"
+                        className="pe-btn-primary"
+                        disabled={!customRoleInput.trim() || savingPersona}
+                        onClick={() => void handleSaveCustomPersona()}
+                      >
+                        Закрепить роль
+                      </button>
+                      {activePersona && (
+                        <button
+                          type="button"
+                          className="pe-btn-secondary"
+                          disabled={savingPersona}
+                          onClick={() => void handleResetPersonaToAuto()}
+                        >
+                          Вернуть Авто
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {settingsOpen &&
         typeof document !== "undefined" &&

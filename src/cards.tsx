@@ -53,6 +53,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
   const [selectedTerms, setSelectedTerms] = useState<Record<number, boolean>>({});
   const [selectedVariantIdx, setSelectedVariantIdx] = useState<number>(0);
+  const [promptExpanded, setPromptExpanded] = useState<boolean>(false);
   const [zoomImage, setZoomImage] = useState<{ url: string; title: string } | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [prevDraft, setPrevDraft] = useState<string | null>(null);
@@ -63,6 +64,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   useEffect(() => {
     if (!card || initializedCardRef.current === card.id) return;
     initializedCardRef.current = card.id;
+    setPromptExpanded(card.kind === "prompt-bridge");
     if (card.terms) {
       const hasExplicit = card.terms.some((t) => typeof t.recommended === "boolean");
       const init: Record<number, boolean> = {};
@@ -127,6 +129,21 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       const prev = mainComposer.text ?? "";
       setPrevDraft(prev);
       replaceComposerText(mainComposer, finalPrompt);
+
+      // Track term usage in the user's personal dictionary
+      const usedTerms: string[] = [];
+      if (card?.kind === "term-picker" && card.terms) {
+        card.terms.forEach((t, i) => {
+          if (selectedTerms[i]) usedTerms.push(t.name);
+        });
+      }
+      if (card?.glossary) {
+        for (const g of card.glossary) usedTerms.push(g.term);
+      }
+      if (usedTerms.length > 0) {
+        void rpc.call("recordGlossaryUse", { terms: usedTerms }).catch(() => undefined);
+      }
+
       if (submitNow) {
         try {
           await mainComposer.submit();
@@ -138,7 +155,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         setStatusMsg("✓ Подставлено в поле ввода слева");
       }
     },
-    [finalPrompt, mainComposer],
+    [card, finalPrompt, mainComposer, rpc, selectedTerms],
   );
 
   const undoDraft = useCallback(() => {
@@ -191,17 +208,21 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           <div className="pe-card-title">{card.title}</div>
           {card.subtitle && <div className="pe-card-sub">{card.subtitle}</div>}
         </div>
-        {card.kind === "term-picker" && (
-          <span className={`pe-guard ${selectedCount > 4 ? "pe-guard-warn" : ""}`}>
-            {selectedCount} / 4 {selectedCount > 4 ? "пережарка" : "оптимум"}
-          </span>
-        )}
-        {card.kind === "critic" && typeof card.score === "number" && (
-          <span className="pe-score-badge">{card.score} / 10</span>
-        )}
+        <div className="pe-card-head-badges">
+          {card.role && <span className="pe-role-badge">🎭 {card.role}</span>}
+          {card.kind === "term-picker" && (
+            <span className={`pe-guard ${selectedCount > 4 ? "pe-guard-warn" : ""}`}>
+              {selectedCount} / 4 {selectedCount > 4 ? "пережарка" : "оптимум"}
+            </span>
+          )}
+          {card.kind === "critic" && typeof card.score === "number" && (
+            <span className="pe-score-badge">{card.score} / 10</span>
+          )}
+        </div>
       </div>
 
-      {/* STYLE GALLERY (clean full-width vertical column for both visual mockups and text-only choices) */}
+      {/* STYLE GALLERY — Variant B accordion: selected option expands full preview & description,
+          unselected options stay compact 1-line headers to eliminate scrolling bloat */}
       {card.kind === "style-gallery" && card.variants && card.variants.length > 0 && (() => {
         const hasVisuals = card.variants.some((v) => Boolean(v.mockupHtml || v.svgKey || v.imageUrl));
         return (
@@ -214,7 +235,8 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                   key={`${v.title}-${idx}`}
                   role="button"
                   tabIndex={0}
-                  className={`pe-style-card ${active ? "active" : ""}`}
+                  aria-expanded={active}
+                  className={`pe-style-card ${active ? "active" : "collapsed"}`}
                   onClick={() => setSelectedVariantIdx(idx)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -223,24 +245,26 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                     }
                   }}
                 >
-                  {v.mockupHtml ? (
-                    <div className="pe-style-preview">
-                      <iframe
-                        className="pe-style-frame"
-                        sandbox=""
-                        title={v.title}
-                        srcDoc={wrapMockupHtml(v.mockupHtml)}
-                      />
-                    </div>
-                  ) : svg ? (
-                    <div className="pe-style-preview">
-                      <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
-                    </div>
-                  ) : v.imageUrl ? (
-                    <div className="pe-style-preview">
-                      <img className="pe-style-img" src={v.imageUrl} alt={v.title} loading="lazy" />
-                    </div>
-                  ) : null}
+                  {active && (
+                    v.mockupHtml ? (
+                      <div className="pe-style-preview">
+                        <iframe
+                          className="pe-style-frame"
+                          sandbox=""
+                          title={v.title}
+                          srcDoc={wrapMockupHtml(v.mockupHtml)}
+                        />
+                      </div>
+                    ) : svg ? (
+                      <div className="pe-style-preview">
+                        <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
+                      </div>
+                    ) : v.imageUrl ? (
+                      <div className="pe-style-preview">
+                        <img className="pe-style-img" src={v.imageUrl} alt={v.title} loading="lazy" />
+                      </div>
+                    ) : null
+                  )}
                   <div className="pe-style-body">
                     <div className="pe-style-head">
                       <span className="pe-radio">{active ? "●" : ""}</span>
@@ -248,8 +272,9 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                       {(v.tag || v.recommended) && (
                         <span className="pe-rec-tag">{v.tag ?? "Рекомендую"}</span>
                       )}
+                      {!active && <span className="pe-chevron" aria-hidden="true">▸</span>}
                     </div>
-                    <div className="pe-style-desc">{v.desc}</div>
+                    {active && <div className="pe-style-desc">{v.desc}</div>}
                   </div>
                 </div>
               );
@@ -399,14 +424,31 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         </div>
       )}
 
-      {/* PROMPT BRIDGE FOOTER */}
+      {/* PROMPT BRIDGE FOOTER (collapsible prompt preview keeps cards compact) */}
       {finalPrompt && (() => {
         const noTermsSelected = card.kind === "term-picker" && selectedCount === 0;
+        const lineCount = Math.max(1, finalPrompt.split(/\r?\n/).filter(Boolean).length);
         return (
           <div className="pe-bridge">
-            <div className="pe-bridge-preview">
-              {noTermsSelected ? "Отметьте хотя бы один термин выше, чтобы собрать промпт." : finalPrompt}
-            </div>
+            {noTermsSelected ? (
+              <div className="pe-bridge-preview">
+                Отметьте хотя бы один термин выше, чтобы собрать промпт.
+              </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="pe-prompt-toggle"
+                  onClick={() => setPromptExpanded((v) => !v)}
+                >
+                  <span>
+                    📄 Текст промпта ({lineCount} {lineCount === 1 ? "строка" : lineCount < 5 ? "строки" : "строк"})
+                  </span>
+                  <span>{promptExpanded ? "▴ свернуть" : "▾ показать"}</span>
+                </button>
+                {promptExpanded && <div className="pe-bridge-preview">{finalPrompt}</div>}
+              </>
+            )}
             <div className="pe-bridge-actions">
               <button
                 type="button"
@@ -428,6 +470,32 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           </div>
         );
       })()}
+
+      {/* INLINE LEARNING GLOSSARY STRIP (Variant C: auto-saved to personal dictionary) */}
+      {card.glossary && card.glossary.length > 0 ? (
+        <div className="pe-inline-glossary">
+          <div className="pe-ig-head">
+            <span>📖 Словарь этого ответа</span>
+            <span className="pe-ig-saved">✓ сохранено в базу (+{card.glossary.length})</span>
+          </div>
+          <div className="pe-ig-list">
+            {card.glossary.map((g, idx) => (
+              <div key={`${g.term}-${idx}`} className="pe-ig-row">
+                <div className="pe-ig-term">
+                  <strong>{g.term}</strong>
+                  {g.en && <span className="pe-term-en">{g.en}</span>}
+                </div>
+                <div className="pe-ig-meaning">{g.meaning}</div>
+                {g.action && <div className="pe-ig-action">→ {g.action}</div>}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : card.kind === "term-picker" && card.terms && card.terms.length > 0 ? (
+        <div className="pe-ig-saved-note">
+          📖 Все термины ({card.terms.length}) автоматически сохранены во вкладку «📚 Словарь»
+        </div>
+      ) : null}
 
       {statusMsg && (
         <div className="pe-status-row">
