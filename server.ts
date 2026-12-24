@@ -11,6 +11,7 @@ import {
   normalizeLiveModelPath,
   synthesizeGeminiTts,
 } from "./src/gemini";
+import { buildCompanionInstructions } from "./src/prompts";
 import { normalizePrefs, type ProfiCardPayload, type ProfiPrefs, type TermItem } from "./src/types";
 import { matchBuiltinSvgKey, searchWikimediaImage } from "./src/visuals";
 
@@ -351,20 +352,18 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // Scope skill + tools STRICTLY to our companion threads — normal BB threads stay 100% clean.
+  // Scope skill + tools + strict no-execution role instructions STRICTLY to our companion threads.
   bb.agents.configure((ctx) => {
-    const isCompanion = ctx.pluginMetadata?.role === "profi-companion";
+    const isCompanion =
+      ctx.pluginMetadata?.role === "profi-companion" || ctx.origin?.pluginId === bb.pluginId;
     if (!isCompanion) {
       return { tools: [], skills: [] };
     }
     const mainId = typeof ctx.pluginMetadata?.mainThreadId === "string" ? ctx.pluginMetadata.mainThreadId : null;
-    const scopeHint = mainId
-      ? `Ты привязан к основному рабочему треду слева: ${mainId}. Используй profi_read_main_thread, когда нужно прочитать его историю или объяснить последний ответ.`
-      : "Сейчас открыт экран «Новый тред» (основной чат слева ещё пуст). Помоги пользователю собрать первый сильный промпт и выведи его через profi_emit_card.";
     return {
       tools: ["profi_read_main_thread", "profi_emit_card"],
       skills: ["profi-engineer"],
-      instructions: `${scopeHint}\nВсегда пиши по-русски, коротко и по делу. Если сформулировал промпт или набор терминов — обязательно покажи интерактивную карточку через profi_emit_card.`,
+      instructions: buildCompanionInstructions(mainId),
     };
   });
 

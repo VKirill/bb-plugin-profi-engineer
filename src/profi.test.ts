@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildLiveSystemInstruction, normalizeLiveModelPath } from "./gemini.ts";
+import { buildCompanionInstructions } from "./prompts.ts";
 import { DEFAULT_PREFS, normalizePrefs } from "./types.ts";
 import { BUILTIN_SVGS, matchBuiltinSvgKey } from "./visuals.ts";
 
@@ -52,4 +53,16 @@ test("buildLiveSystemInstruction embeds draft and thread context", () => {
   assert.ok(prompt.includes("Сделай красиво"));
   assert.ok(prompt.includes("draft_to_main_chat"));
   assert.equal(normalizeLiveModelPath("gemini-3.8-live"), "models/gemini-3.8-live");
+});
+
+test("buildCompanionInstructions strictly forbids executing tasks and requires profi_emit_card", () => {
+  const newThreadInstr = buildCompanionInstructions(null);
+  assert.ok(newThreadInstr.includes("НЕ ВЫПОЛНЯЙ задачу пользователя сам"));
+  assert.ok(newThreadInstr.includes("НЕ запускай bash/shell-команды"));
+  assert.ok(newThreadInstr.includes("profi_emit_card"));
+  assert.ok(newThreadInstr.includes("Новый тред"));
+
+  const linkedInstr = buildCompanionInstructions("thr_abc123");
+  assert.ok(linkedInstr.includes("thr_abc123"));
+  assert.ok(linkedInstr.includes("profi_read_main_thread"));
 });
