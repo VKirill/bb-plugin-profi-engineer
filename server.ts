@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { rpcContract } from "./src/contract";
+import { extractMessagesFromEvents, resolveTermsInput, resolveVariantsInput } from "./src/event-parser";
 import { COMPANION_CHANGED_EVENT, PREFS_CHANGED_EVENT } from "./src/events";
 import {
   buildLiveSystemInstruction,
@@ -98,53 +99,7 @@ function clearManualSecret(bb: BbPluginApi): void {
   }
 }
 
-/** Extracts readable user/assistant turns from stored thread events. */
-function extractMessagesFromEvents(events: readonly unknown[], limit: number): Array<{ role: "user" | "assistant"; text: string }> {
-  const collected: Array<{ role: "user" | "assistant"; text: string }> = [];
-  for (const raw of events) {
-    if (!raw || typeof raw !== "object") continue;
-    const ev = raw as Record<string, unknown>;
-    const type = String(ev.type ?? ev.kind ?? "").toLowerCase();
-    const payload = (ev.payload && typeof ev.payload === "object" ? ev.payload : ev) as Record<string, unknown>;
-
-    let role: "user" | "assistant" | null = null;
-    if (type.includes("user") || payload.role === "user") {
-      role = "user";
-    } else if (type.includes("assistant") || type.includes("agent") || payload.role === "assistant") {
-      role = "assistant";
-    }
-    if (!role) continue;
-
-    let text = "";
-    if (typeof payload.text === "string") {
-      text = payload.text;
-    } else if (typeof payload.content === "string") {
-      text = payload.content;
-    } else if (typeof payload.prompt === "string") {
-      text = payload.prompt;
-    } else if (Array.isArray(payload.input)) {
-      text = payload.input
-        .map((part) => (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string"
-          ? String((part as Record<string, unknown>).text)
-          : ""))
-        .filter(Boolean)
-        .join("\n");
-    } else if (Array.isArray(payload.content)) {
-      text = payload.content
-        .map((part) => (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string"
-          ? String((part as Record<string, unknown>).text)
-          : ""))
-        .filter(Boolean)
-        .join("\n");
-    }
-
-    const cleaned = text.trim();
-    if (!cleaned) continue;
-    collected.push({ role, text: cleaned.slice(0, 1400) });
-    if (collected.length >= limit) break;
-  }
-  return collected.reverse();
-}
+/** Helper kept in src/event-parser.ts for BB real event extraction & JSON-safe tool inputs. */
 
 export default async function plugin(bb: BbPluginApi) {
   let cachedPrefs: ProfiPrefs | null = null;
@@ -209,8 +164,9 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       const events = await bb.sdk.threads.events.list({
         threadId: mainThreadId,
-        limit: Math.min(100, Math.max(25, limit * 5)),
+        limit: 100,
         order: "desc",
+        types: ["client/turn/requested", "item/completed"],
       });
       const msgs = extractMessagesFromEvents(events as unknown[], limit);
       if (msgs.length === 0) return "";
@@ -379,11 +335,16 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.registerTool({
     name: "profi_emit_card",
     description:
-      "Создаёт интерактивную UI-карточку в правом чате Профи Инженера: галерею визуальных стилей с мини-макетами (style-gallery), выбор терминов с картинками (term-picker), визуальную схему/макет (visual-card), сравнение Было→Стало (before-after), разбор критика (critic) или карточку отправки промпта в левый чат (prompt-bridge). Возвращает строку directive — ОБЯЗАТЕЛЬНО вставь её в свой ответ отдельной строкой без кавычек и бэктиков.",
+      "Создаёт интерактивную UI-карточку в правом чате Профи Инженера: галерею визуальных стилей с мини-макетами (style-gallery), выбор терминов с картинками (term-picker), визуальную схему/макет (visual-card), сравнение Было→Стало (before-after), разбор критика (critic) или карточку отправки промпта в левый чат (prompt-bridge). ВАЖНО: при вызове через bb_call_tool передавай variantsJson / termsJson (JSON-строки), а не вложенные массивы объектов. Возвращает строку directive — ОБЯЗАТЕЛЬНО вставь её в свой ответ отдельной строкой без кавычек и бэктиков.",
     parameters: z.object({
       kind: z.enum(["style-gallery", "term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
       title: z.string().min(1).max(140),
       subtitle: z.string().max(220).optional(),
+      variantsJson: z
+        .string()
+        .max(32000)
+        .optional()
+        .describe("JSON-строка массива из 2–4 вариантов для kind='style-gallery': [{\"title\":\"...\",\"tag\":\"Рекомендую\",\"desc\":\"...\",\"recommended\":true,\"mockupHtml\":\"<!doctype html>...\",\"prompt\":\"...\"}]. Предпочтительный параметр при вызове через bb_call_tool."),
       variants: z
         .array(
           z.object({
@@ -391,22 +352,20 @@ export default async function plugin(bb: BbPluginApi) {
             tag: z.string().max(40).optional(),
             desc: z.string().min(1),
             recommended: z.boolean().optional(),
-            mockupHtml: z
-              .string()
-              .max(8000)
-              .optional()
-              .describe("Компактный самодостаточный HTML/CSS мини-макет стиля 16:9 (фон, типографика, композиция кадра — без внешних скриптов)."),
-            visualQuery: z
-              .string()
-              .optional()
-              .describe("Запрос на английском для автоподгрузки фото-примера с Wikipedia/Commons, если mockupHtml не задан."),
-            prompt: z.string().min(1).describe("Готовый промпт для отправки в левый чат при выборе этого варианта."),
+            mockupHtml: z.string().max(8000).optional(),
+            visualQuery: z.string().optional(),
+            prompt: z.string().min(1),
           }),
         )
         .min(2)
         .max(4)
         .optional()
-        .describe("2–4 визуальных варианта для kind='style-gallery'."),
+        .describe("2–4 визуальных варианта для kind='style-gallery' (для прямых вызовов; через bb_call_tool используй variantsJson)."),
+      termsJson: z
+        .string()
+        .max(16000)
+        .optional()
+        .describe("JSON-строка массива терминов для kind='term-picker': [{\"name\":\"...\",\"en\":\"...\",\"desc\":\"...\",\"recommended\":true,\"visualQuery\":\"...\"}]. Предпочтительный параметр при вызове через bb_call_tool."),
       terms: z
         .array(
           z.object({
@@ -414,7 +373,7 @@ export default async function plugin(bb: BbPluginApi) {
             en: z.string().optional(),
             desc: z.string().min(1),
             recommended: z.boolean().optional(),
-            visualQuery: z.string().optional().describe("Короткий запрос на английском для автоподгрузки фото с Wikimedia Commons, если термин визуальный."),
+            visualQuery: z.string().optional(),
           }),
         )
         .max(10)
@@ -429,8 +388,17 @@ export default async function plugin(bb: BbPluginApi) {
       speechText: z.string().max(1200).optional().describe("Короткий разговорный текст (2–4 фразы) для кнопки 1-клик озвучки через Gemini 3.8 TTS."),
     }),
     execute: async (params) => {
+      const variantsRes = resolveVariantsInput(params.variants, params.variantsJson);
+      if (!variantsRes.ok) {
+        return { content: [{ type: "text", text: `Ошибка параметров: ${variantsRes.error}` }] };
+      }
+      const termsRes = resolveTermsInput(params.terms, params.termsJson);
+      if (!termsRes.ok) {
+        return { content: [{ type: "text", text: `Ошибка параметров: ${termsRes.error}` }] };
+      }
+
       const id = `c_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-      let enrichedVariants: StyleVariant[] | undefined = params.variants;
+      let enrichedVariants: StyleVariant[] | undefined = variantsRes.value;
 
       if (enrichedVariants && enrichedVariants.length > 0) {
         enrichedVariants = await Promise.all(
@@ -449,7 +417,7 @@ export default async function plugin(bb: BbPluginApi) {
         );
       }
 
-      let enrichedTerms: TermItem[] | undefined = params.terms;
+      let enrichedTerms: TermItem[] | undefined = termsRes.value;
 
       if (enrichedTerms && enrichedTerms.length > 0) {
         enrichedTerms = await Promise.all(

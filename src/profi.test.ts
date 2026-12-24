@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { extractMessagesFromEvents, resolveTermsInput, resolveVariantsInput } from "./event-parser.ts";
 import { buildLiveSystemInstruction, normalizeLiveModelPath } from "./gemini.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
 import { DEFAULT_PREFS, normalizePrefs } from "./types.ts";
@@ -84,5 +85,59 @@ test("skills/profi-engineer/SKILL.md has valid BB YAML frontmatter", () => {
   // Must be double-quoted if it contains ': ' or '#' so BB's YAML parser accepts it
   if (/: | #/.test(descVal)) {
     assert.ok(descVal.startsWith('"') && descVal.endsWith('"'), "description with ': ' must be quoted");
+  }
+});
+
+test("extractMessagesFromEvents reads real BB client/turn/requested and agentMessage events", () => {
+  const realEventsDesc = [
+    {
+      type: "item/completed",
+      data: { item: { type: "agentMessage", id: "i20", text: "Готово, собрал первый видеоурок на 16 минут." } },
+    },
+    {
+      type: "item/completed",
+      data: { item: { type: "reasoning", id: "i19", content: ["internal thought"] } },
+    },
+    {
+      type: "client/turn/requested",
+      data: {
+        initiator: "user",
+        input: [
+          { type: "text", text: "Сделай первый урок презентации" },
+          { type: "text", text: "<hindsight-memory bank=\"main\">noise</hindsight-memory>" },
+        ],
+      },
+    },
+  ];
+  const msgs = extractMessagesFromEvents(realEventsDesc, 10);
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0].role, "user");
+  assert.equal(msgs[0].text, "Сделай первый урок презентации");
+  assert.equal(msgs[1].role, "assistant");
+  assert.ok(msgs[1].text.includes("16 минут"));
+});
+
+test("resolveVariantsInput and resolveTermsInput parse JSON strings safely for bb_call_tool", () => {
+  const vRes = resolveVariantsInput(
+    undefined,
+    JSON.stringify([
+      { title: "Журнальный Vox", desc: "Тёплый светлый фон", mockupHtml: "<div>Vox</div>", prompt: "Сделай в стиле Vox" },
+      { title: "Белая доска", desc: "Схемы от руки", mockupHtml: "<div>Board</div>", prompt: "Сделай на белой доске" },
+    ]),
+  );
+  assert.equal(vRes.ok, true);
+  if (vRes.ok) {
+    assert.equal(vRes.value?.length, 2);
+    assert.equal(vRes.value?.[0].title, "Журнальный Vox");
+  }
+
+  const tRes = resolveTermsInput(
+    undefined,
+    JSON.stringify([{ name: "Контровой свет", en: "Rim light", desc: "Отделяет объект от фона", recommended: true }]),
+  );
+  assert.equal(tRes.ok, true);
+  if (tRes.ok) {
+    assert.equal(tRes.value?.length, 1);
+    assert.equal(tRes.value?.[0].name, "Контровой свет");
   }
 });
