@@ -323,6 +323,8 @@ test("buildCompanionInstructions allows bb_call_tool & attached files, handles m
   const newThreadInstr = buildCompanionInstructions(null);
   assert.ok(newThreadInstr.includes("Unconditional write separation"));
   assert.ok(newThreadInstr.includes("Read-only code inspection"));
+  assert.ok(newThreadInstr.includes("RepoWise, GitNexus"));
+  assert.ok(newThreadInstr.includes("NEVER excuse yourself"));
   assert.ok(newThreadInstr.includes("NEVER edit, create, or delete files"));
   assert.ok(newThreadInstr.includes("bb_call_tool"));
   assert.ok(newThreadInstr.includes("attached files"));

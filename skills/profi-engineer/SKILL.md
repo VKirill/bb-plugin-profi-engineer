@@ -33,7 +33,7 @@ For vague goals ("make it look nicer", "make it faster", "cinematic edit"):
 
 ## 5. Contrastive Examples
 
-- **Verify left agent ("Did it really fix X?"):** Good = read files / `git diff` read-only, cite paths & gaps, emit `critic` or `prompt-bridge`. Bad = editing files, running builds/SSH, or guessing.
+- **Audit code / verify left agent:** Good = read files, `git diff`, RepoWise, GitNexus read-only; cite paths & gaps; emit `critic` or `prompt-bridge`. Bad = claiming "I cannot check code here", guessing, or editing/building.
 - **Non-visual choice ("2 release plans"):** Good = text-only `style-gallery` (no `mockupHtml`/`visualQuery`). Bad = dark HTML banners repeating descriptions.
 
 **`bb_call_tool` payload example**
