@@ -27,6 +27,7 @@ import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
 import { PersonaPassportPopover } from "./src/modules/session-brief/ui/PersonaPassportPopover";
+import { RolesCatalogTab } from "./src/modules/session-brief/ui/RolesCatalogTab";
 import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-call";
 import {
   applyAiDraftToComposer,
@@ -136,10 +137,15 @@ function ProfiEngineerSidebar(props: {
     method: "listGlossary",
     input: {},
   });
+  const rolesQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "listRoles",
+    input: {},
+  });
 
   // Optimistic local override + synchronous sessionStorage fallback for 0ms first frame (zero spinner).
   const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
-  const [activeTab, setActiveTab] = useState<"chat" | "glossary">("chat");
+  const [activeTab, setActiveTab] = useState<"chat" | "roles" | "glossary">("chat");
   const [personaOpen, setPersonaOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [pulling, setPulling] = useState(false);
@@ -149,6 +155,7 @@ function ProfiEngineerSidebar(props: {
 
   const historyItems = historyQuery.data?.items ?? [];
   const glossaryCount = glossaryQuery.data?.items?.length ?? 0;
+  const rolesCount = rolesQuery.data?.items?.length ?? 0;
 
   const companionId = useMemo(() => {
     if (localOverride && localOverride.scopeKey === scopeKey) {
@@ -598,6 +605,15 @@ function ProfiEngineerSidebar(props: {
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab === "roles"}
+              className={`pe-seg-tab ${activeTab === "roles" ? "active" : ""}`}
+              onClick={() => setActiveTab("roles")}
+            >
+              🎭 Роли{rolesCount > 0 ? ` · ${rolesCount}` : ""}
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={activeTab === "glossary"}
               className={`pe-seg-tab ${activeTab === "glossary" ? "active" : ""}`}
               onClick={() => setActiveTab("glossary")}
@@ -785,6 +801,16 @@ function ProfiEngineerSidebar(props: {
       {activeTab === "glossary" ? (
         <div className="pe-chat-body">
           <ProfiGlossaryTab mainComposer={mainComposer} />
+        </div>
+      ) : activeTab === "roles" ? (
+        <div className="pe-chat-body">
+          <RolesCatalogTab
+            scopeKey={scopeKey}
+            companionId={companionId}
+            activeRoleName={activePersona?.role ?? null}
+            onPickedRole={() => setActiveTab("chat")}
+            onError={(msg) => setStartError(msg)}
+          />
         </div>
       ) : (
         <div className="pe-chat-body">
@@ -977,6 +1003,7 @@ function ProfiEngineerSidebar(props: {
                   }
                   onClose={() => setPersonaOpen(false)}
                   onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenRolesCatalog={() => setActiveTab("roles")}
                   onError={(msg) => setStartError(msg)}
                 />
               )}

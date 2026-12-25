@@ -21,6 +21,7 @@ export function PersonaPassportPopover(props: {
   fastModelLabel: string | null;
   onClose: () => void;
   onOpenSettings: () => void;
+  onOpenRolesCatalog: () => void;
   onError: (msg: string) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -31,6 +32,13 @@ export function PersonaPassportPopover(props: {
     input: { domain: props.activePersona?.domain ?? props.activePersona?.role ?? null },
   });
   const mastery = masteryQuery.data?.mastery ?? null;
+
+  const rolesQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "listRoles",
+    input: {},
+  });
+  const savedRoles = rolesQuery.data?.items ?? [];
 
   const [customRoleInput, setCustomRoleInput] = useState("");
   const [customDomainInput, setCustomDomainInput] = useState("");
@@ -132,6 +140,26 @@ export function PersonaPassportPopover(props: {
       setSaving(false);
     }
   }, [editCriteriaText, editFlagsText, editTermsText, p, props, rpc, saving]);
+
+  const handleSelectSavedRole = useCallback(
+    async (roleId: string) => {
+      if (saving) return;
+      setSaving(true);
+      try {
+        await rpc.call("selectSavedRole", {
+          scopeKey: props.scopeKey,
+          companionThreadId: props.companionId,
+          roleId,
+        });
+        props.onClose();
+      } catch (err) {
+        props.onError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSaving(false);
+      }
+    },
+    [props, rpc, saving],
+  );
 
   const handleResetToAuto = useCallback(async () => {
     if (saving) return;
@@ -308,6 +336,42 @@ export function PersonaPassportPopover(props: {
           {isLoadingRubric
             ? `✨ ${shortFastModel || "Быстрая модель"} изучает переписку слева и собирает рабочую рубрику…`
             : "Автоподбор включён — разведчик соберёт роль, критерии качества и красные флаги по теме чата."}
+        </div>
+      )}
+
+      {/* Saved Roles quick switcher */}
+      {savedRoles.length > 0 && (
+        <div className="pe-saved-roles-box">
+          <div className="pe-saved-roles-head">
+            <span>🗂 Из каталога ролей ({savedRoles.length})</span>
+            <button
+              type="button"
+              className="pe-link-btn"
+              onClick={() => {
+                props.onClose();
+                props.onOpenRolesCatalog();
+              }}
+            >
+              Все роли →
+            </button>
+          </div>
+          <div className="pe-saved-roles-chips">
+            {savedRoles.slice(0, 6).map((r) => {
+              const active = p?.role?.trim().toLowerCase() === r.role.trim().toLowerCase();
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  disabled={saving}
+                  className={`pe-saved-role-pill ${active ? "active" : ""}`}
+                  title={`${r.role} (${r.domain})`}
+                  onClick={() => void handleSelectSavedRole(r.id)}
+                >
+                  {r.role}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

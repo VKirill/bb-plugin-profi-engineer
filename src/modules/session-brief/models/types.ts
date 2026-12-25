@@ -24,3 +24,17 @@ export interface CompiledRubricResult {
   craftTerms: string[];
   contextSnapshot?: string;
 }
+
+export interface StoredRoleProfile {
+  id: string;
+  role: string;
+  domain: string;
+  vocabularyFocus: string;
+  qualityCriteria: string[];
+  redFlags: string[];
+  craftTerms: string[];
+  compiledBy?: string;
+  usedCount: number;
+  createdAt: number;
+  updatedAt: number;
+}

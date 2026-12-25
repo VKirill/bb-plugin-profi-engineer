@@ -1114,6 +1114,92 @@
   color: #34d399;
 }
 
+/* Saved Roles Catalog tab & popover quick-pick */
+.pe-saved-roles-box {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+  background: var(--card, rgba(128, 128, 128, 0.04));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pe-saved-roles-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.85;
+}
+
+.pe-saved-roles-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pe-saved-role-pill {
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+  background: var(--background, transparent);
+  color: inherit;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+.pe-saved-role-pill:hover:not(:disabled) {
+  border-color: rgba(16, 185, 129, 0.6);
+  background: rgba(16, 185, 129, 0.1);
+}
+.pe-saved-role-pill.active {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+  font-weight: 700;
+}
+.dark .pe-saved-role-pill.active {
+  color: #34d399;
+}
+
+.pe-role-add-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pe-role-add-extra {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.pe-role-add-extra .pe-input {
+  flex: 1;
+}
+.pe-role-add-extra .pe-btn-primary {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.pe-role-card-active {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.pe-role-card-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pe-role-picked {
+  background: rgba(16, 185, 129, 0.18) !important;
+  border-color: #10b981 !important;
+}
+
 /* Full-height Glossary Tab (Variant B) */
 .pe-glossary-page {
   flex: 1;

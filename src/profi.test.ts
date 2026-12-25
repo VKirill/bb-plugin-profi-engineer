@@ -1487,6 +1487,70 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
       scopeKey: "thread:thr_orphaned",
     })) as { persona: { status?: string } };
     assert.equal(healed.persona.status, "error", "orphaned loading persona with no active worker must auto-heal");
+
+    // 10. Saved Roles Catalog: auto-populated from Stage 2 + manual custom rubric, selectable in any new project, deletable
+    const catalog1 = (await host.getRpc().listRoles({})) as {
+      items: Array<{ id: string; role: string; domain: string; usedCount: number; qualityCriteria: string[] }>;
+    };
+    assert.ok(
+      catalog1.items.some((r) => r.role === "Git-инженер" && r.qualityCriteria.length === 2),
+      "Stage 2 compiled role must auto-save into global roles catalog",
+    );
+    assert.ok(
+      catalog1.items.some((r) => r.role === "Прораб отделочных работ" && r.qualityCriteria[0] === "Гидроизоляция без пропусков"),
+      "manually edited custom rubric must auto-save into global roles catalog",
+    );
+
+    const gitRole = catalog1.items.find((r) => r.role === "Git-инженер")!;
+    const picked = (await host.getRpc().selectSavedRole({
+      roleId: gitRole.id,
+      scopeKey: "new:proj_other",
+      companionThreadId: "thr_comp",
+    })) as { persona: { role: string; mode: string; qualityCriteria?: string[] } };
+    assert.equal(picked.persona.mode, "manual");
+    assert.equal(picked.persona.role, "Git-инженер");
+    assert.equal(picked.persona.qualityCriteria?.length, 2);
+    const catalogAfterPick = (await host.getRpc().listRoles({})) as {
+      items: Array<{ id: string; usedCount: number }>;
+    };
+    assert.equal(
+      catalogAfterPick.items.find((r) => r.id === gitRole.id)?.usedCount,
+      gitRole.usedCount + 1,
+    );
+    assert.equal(host.sentCalls.length, 2, "selectSavedRole on active companion must push role switch");
+
+    // Legacy rubric:<key> promotes into roles:v1 when hit via setPersona
+    host.kv.set("rubric:архитектор-оркестраторов", {
+      vocabularyFocus: "Надёжная координация многоагентных конвейеров и передача контекста.",
+      qualityCriteria: ["Явные контракты между агентами", "Изолированный контекст каждого этапа"],
+      redFlags: ["Бесконечные циклы ретраев без бюджета"],
+      craftTerms: ["handoff", "state machine"],
+      compiledBy: "deepseek-v4.1-flash",
+      updatedAt: Date.now() - 5000,
+    });
+    await host.getRpc().setPersona({
+      scopeKey: "new:proj_legacy",
+      companionThreadId: null,
+      mode: "manual",
+      role: "Архитектор оркестраторов",
+      domain: "Архитектура",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const catalog2 = (await host.getRpc().listRoles({})) as {
+      items: Array<{ id: string; role: string; domain: string }>;
+    };
+    assert.ok(
+      catalog2.items.some((r) => r.role === "Архитектор оркестраторов" && r.domain === "Архитектура"),
+      "legacy rubric cache hit must auto-promote into global roles catalog",
+    );
+
+    // Delete saved role removes it from catalog and rubric cache
+    await host.getRpc().deleteSavedRole({ id: gitRole.id });
+    const catalog3 = (await host.getRpc().listRoles({})) as {
+      items: Array<{ id: string }>;
+    };
+    assert.ok(!catalog3.items.some((r) => r.id === gitRole.id));
+    assert.equal(host.kv.has(`rubric:${gitRole.id}`), false);
   } finally {
     host.cleanup();
   }

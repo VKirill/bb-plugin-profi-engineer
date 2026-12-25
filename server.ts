@@ -46,6 +46,7 @@ import {
   parseClassifierOutput,
   parseRubricOutput,
   type IndependentRubricPayload,
+  type StoredRoleProfile,
 } from "./src/modules/session-brief/index.ts";
 import { buildCompanionInstructions } from "./src/prompts.ts";
 import { formatCompanionTitle } from "./src/smart-actions.ts";
@@ -67,9 +68,11 @@ const HISTORY_PREFIX = "history:";
 const CARD_PREFIX = "card:";
 const PERSONA_PREFIX = "persona:";
 const GLOSSARY_KEY = "glossary:v1";
+const ROLES_CATALOG_KEY = "roles:v1";
 const MAX_CACHE_ENTRIES = 200;
 const MAX_HISTORY_ENTRIES = 200;
 const MAX_GLOSSARY_ITEMS = 500;
+const MAX_ROLES_ITEMS = 120;
 const ENV_CATALOG_TTL_MS = 60_000;
 const LIVE_SESSION_TTL_MS = 90_000;
 const MAX_EVENT_PAGES = 5;
@@ -237,6 +240,7 @@ function clearManualSecret(bb: BbPluginApi): void {
 export default async function plugin(bb: BbPluginApi) {
   let cachedPrefs: ProfiPrefs | null = null;
   let cachedGlossary: StoredGlossaryItem[] | null = null;
+  let cachedRoles: StoredRoleProfile[] | null = null;
   let cachedEnvCatalog: { expiresAt: number; available: boolean; keys: string[] } | null = null;
   const companionCache = new Map<string, string | null>();
   const cardCache = new Map<string, ProfiCardPayload>();
@@ -423,20 +427,111 @@ export default async function plugin(bb: BbPluginApi) {
     }
   };
 
-  const readCachedRubric = async (role: string): Promise<CachedRubricEntry | null> => {
+  const readRoleCatalog = async (): Promise<StoredRoleProfile[]> => {
+    if (cachedRoles) return cachedRoles;
+    const raw = await bb.storage.kv.get<StoredRoleProfile[]>(ROLES_CATALOG_KEY);
+    cachedRoles = Array.isArray(raw)
+      ? raw.filter((item) => item && typeof item.id === "string" && typeof item.role === "string")
+      : [];
+    return cachedRoles;
+  };
+
+  const upsertRoleCatalog = async (entry: {
+    role: string;
+    domain: string;
+    vocabularyFocus: string;
+    qualityCriteria: string[];
+    redFlags: string[];
+    craftTerms: string[];
+    compiledBy?: string;
+    incrementUse?: boolean;
+  }): Promise<StoredRoleProfile | null> => {
+    const cleanRole = entry.role.trim();
+    const id = normalizeRoleCacheKey(cleanRole);
+    if (!cleanRole || !id) return null;
+    const existing = [...(await readRoleCatalog())];
+    const now = Date.now();
+    const idx = existing.findIndex((r) => r.id === id);
+    const prev = idx >= 0 ? existing[idx] : null;
+    const next: StoredRoleProfile = stripUndefined({
+      id,
+      role: cleanRole,
+      domain: entry.domain.trim() || prev?.domain || cleanRole,
+      vocabularyFocus: entry.vocabularyFocus.trim() || prev?.vocabularyFocus || cleanRole,
+      qualityCriteria: entry.qualityCriteria.length > 0 ? entry.qualityCriteria : (prev?.qualityCriteria ?? []),
+      redFlags: entry.redFlags.length > 0 ? entry.redFlags : (prev?.redFlags ?? []),
+      craftTerms: entry.craftTerms.length > 0 ? entry.craftTerms : (prev?.craftTerms ?? []),
+      compiledBy: entry.compiledBy ?? prev?.compiledBy,
+      usedCount: (prev?.usedCount ?? 0) + (entry.incrementUse ? 1 : 0),
+      createdAt: prev?.createdAt ?? now,
+      updatedAt: now,
+    });
+    if (idx >= 0) {
+      existing[idx] = next;
+    } else {
+      existing.unshift(next);
+    }
+    const trimmed = existing.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_ROLES_ITEMS);
+    cachedRoles = trimmed;
+    await bb.storage.kv.set(ROLES_CATALOG_KEY, trimmed);
+    bb.rpc.experimental_invalidate(["roles"]);
+    return next;
+  };
+
+  const readCachedRubric = async (
+    role: string,
+    fallbackDomain?: string,
+  ): Promise<CachedRubricEntry | null> => {
     const key = normalizeRoleCacheKey(role);
     if (!key) return null;
+    const catalog = await readRoleCatalog();
+    const hit = catalog.find((r) => r.id === key);
+    if (hit && hit.qualityCriteria.length > 0) {
+      return {
+        vocabularyFocus: hit.vocabularyFocus,
+        qualityCriteria: hit.qualityCriteria,
+        redFlags: hit.redFlags,
+        craftTerms: hit.craftTerms,
+        compiledBy: hit.compiledBy || "cached",
+        updatedAt: hit.updatedAt,
+      };
+    }
     const raw = await bb.storage.kv.get<CachedRubricEntry>(`${RUBRIC_CACHE_PREFIX}${key}`);
     if (raw && typeof raw === "object" && Array.isArray(raw.qualityCriteria) && raw.qualityCriteria.length > 0) {
+      // Promote legacy rubric cache entry into the visible roles catalog
+      await upsertRoleCatalog({
+        role,
+        domain: fallbackDomain?.trim() || role,
+        vocabularyFocus: raw.vocabularyFocus,
+        qualityCriteria: raw.qualityCriteria,
+        redFlags: raw.redFlags ?? [],
+        craftTerms: raw.craftTerms ?? [],
+        compiledBy: raw.compiledBy,
+      }).catch(() => undefined);
       return raw;
     }
     return null;
   };
 
-  const writeCachedRubric = async (role: string, entry: CachedRubricEntry): Promise<void> => {
+  const writeCachedRubric = async (
+    role: string,
+    domain: string,
+    entry: CachedRubricEntry,
+  ): Promise<void> => {
     const key = normalizeRoleCacheKey(role);
     if (!key) return;
-    await bb.storage.kv.set(`${RUBRIC_CACHE_PREFIX}${key}`, stripUndefined(entry));
+    await Promise.all([
+      bb.storage.kv.set(`${RUBRIC_CACHE_PREFIX}${key}`, stripUndefined(entry)),
+      upsertRoleCatalog({
+        role,
+        domain,
+        vocabularyFocus: entry.vocabularyFocus,
+        qualityCriteria: entry.qualityCriteria,
+        redFlags: entry.redFlags,
+        craftTerms: entry.craftTerms,
+        compiledBy: entry.compiledBy,
+      }),
+    ]);
   };
 
   /**
@@ -587,7 +682,7 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
-      await writeCachedRubric(job.role, {
+      await writeCachedRubric(job.role, job.domain, {
         ...parsed,
         compiledBy: job.modelLabel,
         updatedAt: Date.now(),
@@ -665,7 +760,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       // Check pure craft rubric cache first (0ms hit when this profession was already compiled!)
-      const cachedRubric = job.forceRubric ? null : await readCachedRubric(classified.role);
+      const cachedRubric = job.forceRubric
+        ? null
+        : await readCachedRubric(classified.role, classified.domain);
       if (cachedRubric) {
         const readyLens: PersonaLens = stripUndefined({
           mode: job.mode,
@@ -790,7 +887,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (opts.mode === "manual" && opts.requestedRole?.trim()) {
           const cleanRole = opts.requestedRole.trim();
           const cleanDomain = opts.requestedDomain?.trim() || cleanRole;
-          const cachedRubric = opts.forceRubric ? null : await readCachedRubric(cleanRole);
+          const cachedRubric = opts.forceRubric
+            ? null
+            : await readCachedRubric(cleanRole, cleanDomain);
           if (cachedRubric) {
             const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
             const readyLens: PersonaLens = stripUndefined({
@@ -1167,7 +1266,11 @@ export default async function plugin(bb: BbPluginApi) {
     cachedPrefs = normalizePrefs(raw, Boolean(readManualSecret(bb)));
     return cachedPrefs;
   };
-  await Promise.all([readPrefs().catch(() => undefined), readGlossary().catch(() => undefined)]);
+  await Promise.all([
+    readPrefs().catch(() => undefined),
+    readGlossary().catch(() => undefined),
+    readRoleCatalog().catch(() => undefined),
+  ]);
 
   const listEnvCatalogKeys = async (): Promise<{ available: boolean; keys: string[] }> => {
     const now = Date.now();
@@ -2431,6 +2534,17 @@ export default async function plugin(bb: BbPluginApi) {
         updatedAt: Date.now(),
       });
       await persistPersona(scopeKey, companionThreadId, next);
+      if (hasCustomRubric && next.status === "ready") {
+        await upsertRoleCatalog({
+          role: next.role,
+          domain: next.domain,
+          vocabularyFocus: next.vocabularyFocus,
+          qualityCriteria: next.qualityCriteria ?? [],
+          redFlags: next.redFlags ?? [],
+          craftTerms: next.craftTerms ?? [],
+          compiledBy: next.compiledBy ?? "manual",
+        });
+      }
 
       if (shouldCompile) {
         const mainThreadId = scopeKey.startsWith("thread:") ? scopeKey.slice("thread:".length) : null;
@@ -2515,6 +2629,62 @@ export default async function plugin(bb: BbPluginApi) {
     getDomainMastery: async ({ domain }) => {
       const items = await readGlossary();
       return { mastery: computeDomainMastery(items, domain) };
+    },
+
+    listRoles: async () => {
+      const items = await readRoleCatalog();
+      return { items: stripUndefined(items) };
+    },
+
+    selectSavedRole: async ({ scopeKey, companionThreadId, roleId }) => {
+      const catalog = await readRoleCatalog();
+      const hit = catalog.find((r) => r.id === roleId);
+      if (!hit) {
+        throw new Error("Роль не найдена в каталоге.");
+      }
+      const existing = await readPersona(scopeKey, companionThreadId);
+      const next: PersonaLens = stripUndefined({
+        mode: "manual",
+        role: hit.role,
+        domain: hit.domain,
+        vocabularyFocus: hit.vocabularyFocus,
+        qualityCriteria: hit.qualityCriteria,
+        redFlags: hit.redFlags,
+        craftTerms: hit.craftTerms,
+        contextSnapshot: existing?.contextSnapshot,
+        compiledBy: hit.compiledBy,
+        status: "ready",
+        updatedAt: Date.now(),
+      });
+      await Promise.all([
+        persistPersona(scopeKey, companionThreadId, next),
+        upsertRoleCatalog({
+          role: hit.role,
+          domain: hit.domain,
+          vocabularyFocus: hit.vocabularyFocus,
+          qualityCriteria: hit.qualityCriteria,
+          redFlags: hit.redFlags,
+          craftTerms: hit.craftTerms,
+          compiledBy: hit.compiledBy,
+          incrementUse: true,
+        }),
+      ]);
+      if (companionThreadId) {
+        await pushPassportToLiveCompanion(companionThreadId, next);
+      }
+      return { persona: stripUndefined(next) };
+    },
+
+    deleteSavedRole: async ({ id }) => {
+      const prev = await readRoleCatalog();
+      const next = prev.filter((r) => r.id !== id);
+      cachedRoles = next;
+      await Promise.all([
+        bb.storage.kv.set(ROLES_CATALOG_KEY, next),
+        bb.storage.kv.delete(`${RUBRIC_CACHE_PREFIX}${id}`).catch(() => undefined),
+      ]);
+      bb.rpc.experimental_invalidate(["roles"]);
+      return { ok: true };
     },
 
     listGlossary: async () => {

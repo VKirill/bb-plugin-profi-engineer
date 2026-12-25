@@ -2,6 +2,7 @@ export type {
   CompiledRubricResult,
   DomainMasterySummary,
   MasteryLevel,
+  StoredRoleProfile,
 } from "./models/types.ts";
 export { computeDomainMastery } from "./server/services/mastery-service.ts";
 export {

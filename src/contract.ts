@@ -32,6 +32,20 @@ const domainMasterySchema = z.object({
   guidance: z.string(),
 });
 
+const storedRoleProfileSchema = z.object({
+  id: z.string(),
+  role: z.string(),
+  domain: z.string(),
+  vocabularyFocus: z.string(),
+  qualityCriteria: z.array(z.string()),
+  redFlags: z.array(z.string()),
+  craftTerms: z.array(z.string()),
+  compiledBy: z.string().optional(),
+  usedCount: z.number(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
 const cardGlossaryEntrySchema = z.object({
   term: z.string(),
   en: z.string().optional(),
@@ -348,6 +362,29 @@ export const rpcContract = defineRpcContract({
       mastery: domainMasterySchema,
     }),
     tags: () => ["glossary"],
+  },
+  listRoles: {
+    input: z.object({}),
+    output: z.object({
+      items: z.array(storedRoleProfileSchema),
+    }),
+    tags: () => ["roles"],
+  },
+  selectSavedRole: {
+    input: z.object({
+      scopeKey: z.string(),
+      companionThreadId: z.string().nullable().optional(),
+      roleId: z.string().min(1),
+    }),
+    output: z.object({
+      persona: personaLensSchema.nullable(),
+    }),
+  },
+  deleteSavedRole: {
+    input: z.object({
+      id: z.string().min(1),
+    }),
+    output: z.object({ ok: z.boolean() }),
   },
   listGlossary: {
     input: z.object({}),

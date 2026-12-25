@@ -1,5 +1,5 @@
 import type { StandardSchemaV1 } from "@get-bb/plugin-sdk/app";
-import type { DomainMasterySummary } from "./modules/session-brief/models/types";
+import type { DomainMasterySummary, StoredRoleProfile } from "./modules/session-brief/models/types";
 import type { PersonaLens, ProfiCardPayload, ProfiPrefs, StoredGlossaryItem } from "./types";
 
 function pass<T>(): StandardSchemaV1<T, T> {
@@ -67,6 +67,11 @@ export const clientReadContract = {
     input: pass<{ domain?: string | null }>(),
     output: pass<{ mastery: DomainMasterySummary }>(),
     tags: () => ["glossary"] as const,
+  },
+  listRoles: {
+    input: pass<Record<string, never>>(),
+    output: pass<{ items: StoredRoleProfile[] }>(),
+    tags: () => ["roles"] as const,
   },
   listGlossary: {
     input: pass<Record<string, never>>(),
