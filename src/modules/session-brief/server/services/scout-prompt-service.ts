@@ -46,8 +46,22 @@ export function buildClassifierPrompt(input: {
   mainThreadSummary?: string;
   mainDraftText?: string;
   existingDomains?: readonly string[];
+  existingRoles?: readonly Array<{ role: string; domain: string; craftTerms?: readonly string[] }>[number][];
 }): string {
   const blocks: string[] = [];
+
+  if (input.existingRoles && input.existingRoles.length > 0) {
+    const roleLines = input.existingRoles.slice(0, 24).map((r) => {
+      const terms = r.craftTerms && r.craftTerms.length > 0 ? ` (${r.craftTerms.slice(0, 4).join(", ")})` : "";
+      return `- ${r.role} [${r.domain}]${terms}`;
+    });
+    blocks.push(
+      [
+        "Existing saved roles catalog (CRITICAL: if an existing role already covers this profession, reuse its EXACT role title instead of inventing a synonym like 'Разработчик плагинов BB' when 'Разработчик BB-плагинов' already exists):",
+        ...roleLines,
+      ].join("\n"),
+    );
+  }
 
   if (input.existingDomains && input.existingDomains.length > 0) {
     blocks.push(
@@ -101,6 +115,51 @@ export function buildRubricPrompt(input: { role: string; domain: string }): stri
     "Compile the independent, industry-standard professional rubric for this profession.",
     "Return ONLY the raw JSON object now.",
   ].join("\n");
+}
+
+/**
+ * STAGE 2 ENRICHMENT (STRICTLY CHAT-BLIND): When a new synonym or sub-specialty angle maps
+ * onto an existing canonical role, asks the fast model ONLY for genuinely NEW, non-overlapping
+ * industry standards, red flags, and craft terms that deepen the role instead of creating a duplicate.
+ */
+export function buildRubricEnrichmentPrompt(input: {
+  canonicalRole: string;
+  domain: string;
+  subAngleRole?: string;
+  existingCriteria: readonly string[];
+  existingRedFlags: readonly string[];
+  existingTerms: readonly string[];
+}): string {
+  const lines = [
+    `Canonical profession: ${escapeBoundaryTag(input.canonicalRole.trim(), "profession")}`,
+    `Domain shelf: ${escapeBoundaryTag(input.domain.trim(), "profession")}`,
+  ];
+  if (input.subAngleRole && input.subAngleRole.trim() !== input.canonicalRole.trim()) {
+    lines.push(`Additional specialty angle to absorb: ${escapeBoundaryTag(input.subAngleRole.trim(), "profession")}`);
+  }
+  if (input.existingCriteria.length > 0) {
+    lines.push(
+      "Already covered quality criteria (DO NOT repeat or rephrase these):\n" +
+        input.existingCriteria.map((c) => `- ${escapeBoundaryTag(c, "existing_rubric")}`).join("\n"),
+    );
+  }
+  if (input.existingRedFlags.length > 0) {
+    lines.push(
+      "Already covered red flags (DO NOT repeat or rephrase these):\n" +
+        input.existingRedFlags.map((r) => `- ${escapeBoundaryTag(r, "existing_rubric")}`).join("\n"),
+    );
+  }
+  if (input.existingTerms.length > 0) {
+    lines.push(
+      `Already covered anchor terms (DO NOT repeat): ${escapeBoundaryTag(input.existingTerms.join(", "), "existing_rubric")}`,
+    );
+  }
+  lines.push(
+    "",
+    "Propose ONLY 1-3 genuinely NEW, complementary, timeless industry quality criteria, 1-3 NEW red flags, and 2-4 NEW canonical craft terms that make this role broader and stronger (e.g. missing SDK/API/testing/reliability/operability angles). Keep vocabularyFocus as a crisp 1-sentence synthesis.",
+    "Return ONLY the raw JSON object now.",
+  );
+  return lines.join("\n");
 }
 
 function cleanStringList(raw: unknown, maxItems: number, maxLen = 140): string[] {
@@ -177,9 +236,9 @@ export function parseRubricOutput(
   const obj = extractJsonObject(rawText);
   if (!obj) return null;
 
-  const qualityCriteria = cleanStringList(obj.qualityCriteria, 4);
-  const redFlags = cleanStringList(obj.redFlags, 4);
-  const craftTerms = cleanStringList(obj.craftTerms, 6, 80);
+  const qualityCriteria = cleanStringList(obj.qualityCriteria, 6);
+  const redFlags = cleanStringList(obj.redFlags, 6);
+  const craftTerms = cleanStringList(obj.craftTerms, 8, 80);
 
   if (qualityCriteria.length === 0 && redFlags.length === 0 && craftTerms.length === 0) {
     return null;

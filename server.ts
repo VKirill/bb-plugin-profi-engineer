@@ -38,10 +38,17 @@ import {
 import {
   buildClassifierInstructions,
   buildClassifierPrompt,
+  buildRubricEnrichmentPrompt,
   buildRubricInstructions,
   buildRubricPrompt,
   computeDomainMastery,
+  consolidateRoleCatalog,
+  findBestMatchingRole,
   formatDynamicContextTail,
+  MAX_EVOLVED_CRAFT_TERMS,
+  MAX_EVOLVED_CRITERIA,
+  MAX_EVOLVED_RED_FLAGS,
+  mergeRoleProfiles,
   normalizeRoleCacheKey,
   parseClassifierOutput,
   parseRubricOutput,
@@ -114,6 +121,9 @@ interface PendingRubricJob {
   mode: "auto" | "manual";
   role: string;
   domain: string;
+  /** Existing canonical role being enriched (cross-bred) rather than creating a new duplicate. */
+  enrichTargetId?: string;
+  subAngleRole?: string;
   contextSnapshot?: string;
   notifyLiveChat: boolean;
   modelLabel: string;
@@ -430,9 +440,28 @@ export default async function plugin(bb: BbPluginApi) {
   const readRoleCatalog = async (): Promise<StoredRoleProfile[]> => {
     if (cachedRoles) return cachedRoles;
     const raw = await bb.storage.kv.get<StoredRoleProfile[]>(ROLES_CATALOG_KEY);
-    cachedRoles = Array.isArray(raw)
+    const loaded = Array.isArray(raw)
       ? raw.filter((item) => item && typeof item.id === "string" && typeof item.role === "string")
       : [];
+    // Auto-consolidate any pre-existing duplicate roles on cold load (idempotent, 0ms when clean).
+    if (loaded.length > 1) {
+      const consolidated = consolidateRoleCatalog(loaded);
+      if (consolidated.mergedCount > 0) {
+        const cleaned = consolidated.items.map((it) => stripUndefined(it));
+        cachedRoles = cleaned;
+        await bb.storage.kv.set(ROLES_CATALOG_KEY, cleaned);
+        await Promise.all(
+          consolidated.removedIds.map((rid) =>
+            bb.storage.kv.delete(`${RUBRIC_CACHE_PREFIX}${rid}`).catch(() => undefined),
+          ),
+        );
+        bb.log.info(
+          `Auto-consolidated ${consolidated.mergedCount} duplicate role(s) into ${cleaned.length} canonical profile(s).`,
+        );
+        return cleaned;
+      }
+    }
+    cachedRoles = loaded;
     return cachedRoles;
   };
 
@@ -445,27 +474,73 @@ export default async function plugin(bb: BbPluginApi) {
     craftTerms: string[];
     compiledBy?: string;
     incrementUse?: boolean;
+    /** Optional explicit target canonical role ID to cross-breed/enrich directly. */
+    targetRoleId?: string;
+    /** When true (user manual edit), replace criteria/flags directly instead of union-merging. */
+    replaceRubric?: boolean;
   }): Promise<StoredRoleProfile | null> => {
     const cleanRole = entry.role.trim();
     const id = normalizeRoleCacheKey(cleanRole);
     if (!cleanRole || !id) return null;
     const existing = [...(await readRoleCatalog())];
     const now = Date.now();
-    const idx = existing.findIndex((r) => r.id === id);
+
+    let idx = entry.targetRoleId
+      ? existing.findIndex((r) => r.id === entry.targetRoleId)
+      : existing.findIndex((r) => r.id === id);
+
+    // Mathematical similarity match: if no exact ID hit, check if an existing role covers the same profession!
+    if (idx < 0 && existing.length > 0) {
+      const simHit = findBestMatchingRole(
+        {
+          role: cleanRole,
+          domain: entry.domain,
+          vocabularyFocus: entry.vocabularyFocus,
+          qualityCriteria: entry.qualityCriteria,
+          redFlags: entry.redFlags,
+          craftTerms: entry.craftTerms,
+        },
+        existing,
+      );
+      if (simHit) {
+        idx = existing.findIndex((r) => r.id === simHit.match.id);
+      }
+    }
+
     const prev = idx >= 0 ? existing[idx] : null;
-    const next: StoredRoleProfile = stripUndefined({
-      id,
-      role: cleanRole,
-      domain: entry.domain.trim() || prev?.domain || cleanRole,
-      vocabularyFocus: entry.vocabularyFocus.trim() || prev?.vocabularyFocus || cleanRole,
-      qualityCriteria: entry.qualityCriteria.length > 0 ? entry.qualityCriteria : (prev?.qualityCriteria ?? []),
-      redFlags: entry.redFlags.length > 0 ? entry.redFlags : (prev?.redFlags ?? []),
-      craftTerms: entry.craftTerms.length > 0 ? entry.craftTerms : (prev?.craftTerms ?? []),
-      compiledBy: entry.compiledBy ?? prev?.compiledBy,
-      usedCount: (prev?.usedCount ?? 0) + (entry.incrementUse ? 1 : 0),
-      createdAt: prev?.createdAt ?? now,
-      updatedAt: now,
-    });
+    let next: StoredRoleProfile;
+    if (prev && !entry.replaceRubric) {
+      // Cross-breed / evolve existing canonical role with new non-overlapping criteria, red flags, and terms!
+      const merged = mergeRoleProfiles(prev, {
+        role: cleanRole,
+        domain: entry.domain,
+        vocabularyFocus: entry.vocabularyFocus,
+        qualityCriteria: entry.qualityCriteria,
+        redFlags: entry.redFlags,
+        craftTerms: entry.craftTerms,
+        compiledBy: entry.compiledBy,
+        incrementUse: entry.incrementUse,
+        now,
+      });
+      next = stripUndefined(merged.merged);
+    } else {
+      next = stripUndefined({
+        id: prev?.id ?? id,
+        role: prev?.role ?? cleanRole,
+        domain: entry.domain.trim() || prev?.domain || cleanRole,
+        vocabularyFocus: entry.vocabularyFocus.trim() || prev?.vocabularyFocus || cleanRole,
+        qualityCriteria: entry.qualityCriteria.length > 0 ? entry.qualityCriteria : (prev?.qualityCriteria ?? []),
+        redFlags: entry.redFlags.length > 0 ? entry.redFlags : (prev?.redFlags ?? []),
+        craftTerms: entry.craftTerms.length > 0 ? entry.craftTerms : (prev?.craftTerms ?? []),
+        aliases: prev?.aliases,
+        evolutionCount: prev?.evolutionCount ?? 1,
+        compiledBy: entry.compiledBy ?? prev?.compiledBy,
+        usedCount: (prev?.usedCount ?? 0) + (entry.incrementUse ? 1 : 0),
+        createdAt: prev?.createdAt ?? now,
+        updatedAt: now,
+      });
+    }
+
     if (idx >= 0) {
       existing[idx] = next;
     } else {
@@ -481,25 +556,33 @@ export default async function plugin(bb: BbPluginApi) {
   const readCachedRubric = async (
     role: string,
     fallbackDomain?: string,
-  ): Promise<CachedRubricEntry | null> => {
+  ): Promise<{ entry: CachedRubricEntry; matchedRole?: StoredRoleProfile; isExactName: boolean } | null> => {
     const key = normalizeRoleCacheKey(role);
     if (!key) return null;
     const catalog = await readRoleCatalog();
-    const hit = catalog.find((r) => r.id === key);
+    const exactHit = catalog.find((r) => r.id === key);
+    const hit =
+      exactHit ??
+      findBestMatchingRole({ role, domain: fallbackDomain }, catalog)?.match ??
+      null;
     if (hit && hit.qualityCriteria.length > 0) {
       return {
-        vocabularyFocus: hit.vocabularyFocus,
-        qualityCriteria: hit.qualityCriteria,
-        redFlags: hit.redFlags,
-        craftTerms: hit.craftTerms,
-        compiledBy: hit.compiledBy || "cached",
-        updatedAt: hit.updatedAt,
+        matchedRole: hit,
+        isExactName: hit.id === key,
+        entry: {
+          vocabularyFocus: hit.vocabularyFocus,
+          qualityCriteria: hit.qualityCriteria,
+          redFlags: hit.redFlags,
+          craftTerms: hit.craftTerms,
+          compiledBy: hit.compiledBy || "cached",
+          updatedAt: hit.updatedAt,
+        },
       };
     }
     const raw = await bb.storage.kv.get<CachedRubricEntry>(`${RUBRIC_CACHE_PREFIX}${key}`);
     if (raw && typeof raw === "object" && Array.isArray(raw.qualityCriteria) && raw.qualityCriteria.length > 0) {
       // Promote legacy rubric cache entry into the visible roles catalog
-      await upsertRoleCatalog({
+      const promoted = await upsertRoleCatalog({
         role,
         domain: fallbackDomain?.trim() || role,
         vocabularyFocus: raw.vocabularyFocus,
@@ -507,8 +590,8 @@ export default async function plugin(bb: BbPluginApi) {
         redFlags: raw.redFlags ?? [],
         craftTerms: raw.craftTerms ?? [],
         compiledBy: raw.compiledBy,
-      }).catch(() => undefined);
-      return raw;
+      }).catch(() => null);
+      return { entry: raw, matchedRole: promoted ?? undefined, isExactName: true };
     }
     return null;
   };
@@ -517,21 +600,34 @@ export default async function plugin(bb: BbPluginApi) {
     role: string,
     domain: string,
     entry: CachedRubricEntry,
-  ): Promise<void> => {
-    const key = normalizeRoleCacheKey(role);
-    if (!key) return;
-    await Promise.all([
-      bb.storage.kv.set(`${RUBRIC_CACHE_PREFIX}${key}`, stripUndefined(entry)),
-      upsertRoleCatalog({
-        role,
-        domain,
-        vocabularyFocus: entry.vocabularyFocus,
-        qualityCriteria: entry.qualityCriteria,
-        redFlags: entry.redFlags,
-        craftTerms: entry.craftTerms,
-        compiledBy: entry.compiledBy,
-      }),
-    ]);
+    opts?: { targetRoleId?: string; replaceRubric?: boolean },
+  ): Promise<StoredRoleProfile | null> => {
+    const saved = await upsertRoleCatalog({
+      role,
+      domain,
+      vocabularyFocus: entry.vocabularyFocus,
+      qualityCriteria: entry.qualityCriteria,
+      redFlags: entry.redFlags,
+      craftTerms: entry.craftTerms,
+      compiledBy: entry.compiledBy,
+      targetRoleId: opts?.targetRoleId,
+      replaceRubric: opts?.replaceRubric,
+    });
+    const canonicalKey = saved?.id || normalizeRoleCacheKey(role);
+    if (canonicalKey) {
+      const cacheEntry: CachedRubricEntry = saved
+        ? {
+            vocabularyFocus: saved.vocabularyFocus,
+            qualityCriteria: saved.qualityCriteria,
+            redFlags: saved.redFlags,
+            craftTerms: saved.craftTerms,
+            compiledBy: saved.compiledBy || entry.compiledBy,
+            updatedAt: saved.updatedAt,
+          }
+        : entry;
+      await bb.storage.kv.set(`${RUBRIC_CACHE_PREFIX}${canonicalKey}`, stripUndefined(cacheEntry));
+    }
+    return saved;
   };
 
   /**
@@ -589,20 +685,32 @@ export default async function plugin(bb: BbPluginApi) {
     mode: "auto" | "manual";
     role: string;
     domain: string;
+    /** When provided, runs in enrichment mode to absorb new standards into this canonical role. */
+    enrichTarget?: StoredRoleProfile;
+    subAngleRole?: string;
     contextSnapshot?: string;
     notifyLiveChat: boolean;
     prefs: ProfiPrefs;
   }): Promise<void> => {
     try {
-      // STRICT INFORMATION BARRIER: only { role, domain } enters Stage 2—zero chat history!
-      const prompt = buildRubricPrompt({ role: opts.role, domain: opts.domain });
+      // STRICT INFORMATION BARRIER: only { role, domain, existing rubric } enters Stage 2—zero chat history!
+      const prompt = opts.enrichTarget
+        ? buildRubricEnrichmentPrompt({
+            canonicalRole: opts.enrichTarget.role,
+            domain: opts.enrichTarget.domain || opts.domain,
+            subAngleRole: opts.subAngleRole,
+            existingCriteria: opts.enrichTarget.qualityCriteria,
+            existingRedFlags: opts.enrichTarget.redFlags,
+            existingTerms: opts.enrichTarget.craftTerms,
+          })
+        : buildRubricPrompt({ role: opts.role, domain: opts.domain });
       const spawned = await bb.sdk.threads.spawn({
         projectId: opts.projectId,
         environment: opts.environment,
         providerId: opts.prefs.glossaryProviderId,
         model: opts.prefs.glossaryModel,
         reasoningLevel: (opts.prefs.glossaryReasoningLevel || "low") as never,
-        title: `${RUBRIC_SCOUT_TITLE_PREFIX}${opts.role.slice(0, 28)}`,
+        title: `${RUBRIC_SCOUT_TITLE_PREFIX}${(opts.enrichTarget?.role ?? opts.role).slice(0, 28)}`,
         visibility: "hidden",
         pluginMetadata: {
           role: "profi-brief-rubric",
@@ -619,8 +727,10 @@ export default async function plugin(bb: BbPluginApi) {
         scopeKey: opts.scopeKey,
         companionThreadId: opts.companionThreadId,
         mode: opts.mode,
-        role: opts.role,
-        domain: opts.domain,
+        role: opts.enrichTarget?.role ?? opts.role,
+        domain: opts.enrichTarget?.domain ?? opts.domain,
+        enrichTargetId: opts.enrichTarget?.id,
+        subAngleRole: opts.subAngleRole,
         contextSnapshot: opts.contextSnapshot,
         notifyLiveChat: opts.notifyLiveChat,
         modelLabel: opts.prefs.glossaryModel,
@@ -682,20 +792,25 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
-      await writeCachedRubric(job.role, job.domain, {
-        ...parsed,
-        compiledBy: job.modelLabel,
-        updatedAt: Date.now(),
-      });
+      const savedRole = await writeCachedRubric(
+        job.subAngleRole || job.role,
+        job.domain,
+        {
+          ...parsed,
+          compiledBy: job.modelLabel,
+          updatedAt: Date.now(),
+        },
+        { targetRoleId: job.enrichTargetId },
+      );
 
       const nextLens: PersonaLens = stripUndefined({
         mode: job.mode,
-        role: job.role,
-        domain: job.domain,
-        vocabularyFocus: parsed.vocabularyFocus,
-        qualityCriteria: parsed.qualityCriteria,
-        redFlags: parsed.redFlags,
-        craftTerms: parsed.craftTerms,
+        role: savedRole?.role ?? job.role,
+        domain: savedRole?.domain ?? job.domain,
+        vocabularyFocus: savedRole?.vocabularyFocus ?? parsed.vocabularyFocus,
+        qualityCriteria: savedRole?.qualityCriteria ?? parsed.qualityCriteria,
+        redFlags: savedRole?.redFlags ?? parsed.redFlags,
+        craftTerms: savedRole?.craftTerms ?? parsed.craftTerms,
         contextSnapshot: job.contextSnapshot ?? latest?.contextSnapshot,
         compiledBy: job.modelLabel,
         status: "ready",
@@ -759,21 +874,31 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
-      // Check pure craft rubric cache first (0ms hit when this profession was already compiled!)
-      const cachedRubric = job.forceRubric
-        ? null
-        : await readCachedRubric(classified.role, classified.domain);
-      if (cachedRubric) {
+      // Check pure craft rubric cache (including mathematical similarity match against existing roles!)
+      const cachedHit = await readCachedRubric(classified.role, classified.domain);
+      const matchedExisting = cachedHit?.matchedRole;
+      const canGrowFurther =
+        matchedExisting &&
+        (matchedExisting.qualityCriteria.length < MAX_EVOLVED_CRITERIA ||
+          matchedExisting.redFlags.length < MAX_EVOLVED_RED_FLAGS ||
+          matchedExisting.craftTerms.length < MAX_EVOLVED_CRAFT_TERMS);
+      const shouldEnrichExisting =
+        Boolean(matchedExisting) &&
+        (job.forceRubric || (!cachedHit?.isExactName && Boolean(canGrowFurther)));
+
+      if (cachedHit && !shouldEnrichExisting) {
+        const canonicalRole = matchedExisting?.role ?? classified.role;
+        const canonicalDomain = matchedExisting?.domain ?? classified.domain;
         const readyLens: PersonaLens = stripUndefined({
           mode: job.mode,
-          role: classified.role,
-          domain: classified.domain,
-          vocabularyFocus: cachedRubric.vocabularyFocus,
-          qualityCriteria: cachedRubric.qualityCriteria,
-          redFlags: cachedRubric.redFlags,
-          craftTerms: cachedRubric.craftTerms,
+          role: canonicalRole,
+          domain: canonicalDomain,
+          vocabularyFocus: cachedHit.entry.vocabularyFocus,
+          qualityCriteria: cachedHit.entry.qualityCriteria,
+          redFlags: cachedHit.entry.redFlags,
+          craftTerms: cachedHit.entry.craftTerms,
           contextSnapshot: classified.contextSnapshot,
-          compiledBy: cachedRubric.compiledBy,
+          compiledBy: cachedHit.entry.compiledBy,
           status: "ready",
           updatedAt: Date.now(),
         });
@@ -784,15 +909,18 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
-      // Save Stage 1 classification + snapshot immediately, then hand off to chat-blind Stage 2!
+      // Save Stage 1 classification + snapshot immediately, then hand off to chat-blind Stage 2
+      // (either fresh rubric compilation or progressive enrichment of the matched canonical role!)
+      const targetRoleName = matchedExisting?.role ?? classified.role;
+      const targetDomainName = matchedExisting?.domain ?? classified.domain;
       const intermediateLens: PersonaLens = stripUndefined({
         mode: job.mode,
-        role: classified.role,
-        domain: classified.domain,
-        vocabularyFocus: latest?.role === classified.role ? latest.vocabularyFocus : classified.role,
-        qualityCriteria: latest?.role === classified.role ? latest.qualityCriteria : undefined,
-        redFlags: latest?.role === classified.role ? latest.redFlags : undefined,
-        craftTerms: latest?.role === classified.role ? latest.craftTerms : undefined,
+        role: targetRoleName,
+        domain: targetDomainName,
+        vocabularyFocus: matchedExisting?.vocabularyFocus ?? (latest?.role === targetRoleName ? latest.vocabularyFocus : targetRoleName),
+        qualityCriteria: matchedExisting?.qualityCriteria ?? (latest?.role === targetRoleName ? latest.qualityCriteria : undefined),
+        redFlags: matchedExisting?.redFlags ?? (latest?.role === targetRoleName ? latest.redFlags : undefined),
+        craftTerms: matchedExisting?.craftTerms ?? (latest?.role === targetRoleName ? latest.craftTerms : undefined),
         contextSnapshot: classified.contextSnapshot,
         compiledBy: job.prefs.glossaryModel,
         status: "loading",
@@ -807,8 +935,10 @@ export default async function plugin(bb: BbPluginApi) {
         projectId: job.projectId,
         environment: job.environment,
         mode: job.mode,
-        role: classified.role,
-        domain: classified.domain,
+        role: targetRoleName,
+        domain: targetDomainName,
+        enrichTarget: shouldEnrichExisting ? matchedExisting : undefined,
+        subAngleRole: !cachedHit?.isExactName ? classified.role : undefined,
         contextSnapshot: classified.contextSnapshot,
         notifyLiveChat: job.notifyLiveChat,
         prefs: job.prefs,
@@ -883,25 +1013,24 @@ export default async function plugin(bb: BbPluginApi) {
           ? ({ type: "reuse", environmentId: parentCtx.environmentId } as const)
           : ({ type: "project-default" } as const);
 
-        // Manual role pin -> bypass Stage 1 completely and compile/load pure chat-blind rubric directly!
+        // Manual role pin -> bypass Stage 1 completely and compile/load/enrich pure chat-blind rubric directly!
         if (opts.mode === "manual" && opts.requestedRole?.trim()) {
           const cleanRole = opts.requestedRole.trim();
           const cleanDomain = opts.requestedDomain?.trim() || cleanRole;
-          const cachedRubric = opts.forceRubric
-            ? null
-            : await readCachedRubric(cleanRole, cleanDomain);
-          if (cachedRubric) {
+          const cachedHit = await readCachedRubric(cleanRole, cleanDomain);
+          const matchedExisting = cachedHit?.matchedRole;
+          if (cachedHit && !opts.forceRubric && cachedHit.isExactName) {
             const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
             const readyLens: PersonaLens = stripUndefined({
               mode: "manual",
-              role: cleanRole,
-              domain: cleanDomain,
-              vocabularyFocus: cachedRubric.vocabularyFocus,
-              qualityCriteria: cachedRubric.qualityCriteria,
-              redFlags: cachedRubric.redFlags,
-              craftTerms: cachedRubric.craftTerms,
+              role: matchedExisting?.role ?? cleanRole,
+              domain: matchedExisting?.domain ?? cleanDomain,
+              vocabularyFocus: cachedHit.entry.vocabularyFocus,
+              qualityCriteria: cachedHit.entry.qualityCriteria,
+              redFlags: cachedHit.entry.redFlags,
+              craftTerms: cachedHit.entry.craftTerms,
               contextSnapshot: latest?.contextSnapshot,
-              compiledBy: cachedRubric.compiledBy,
+              compiledBy: cachedHit.entry.compiledBy,
               status: "ready",
               updatedAt: Date.now(),
             });
@@ -919,8 +1048,10 @@ export default async function plugin(bb: BbPluginApi) {
             projectId: resolvedProjectId,
             environment,
             mode: "manual",
-            role: cleanRole,
-            domain: cleanDomain,
+            role: matchedExisting?.role ?? cleanRole,
+            domain: matchedExisting?.domain ?? cleanDomain,
+            enrichTarget: matchedExisting,
+            subAngleRole: matchedExisting && !cachedHit?.isExactName ? cleanRole : undefined,
             notifyLiveChat: Boolean(opts.notifyLiveChat),
             prefs: opts.prefs,
           });
@@ -928,9 +1059,10 @@ export default async function plugin(bb: BbPluginApi) {
         }
 
         // Auto mode -> Stage 1 reads chat ONLY for { role, domain, contextSnapshot }
-        const [mainCtx, glossary] = await Promise.all([
+        const [mainCtx, glossary, existingRoles] = await Promise.all([
           opts.mainThreadId ? readMainThreadContext(opts.mainThreadId, 6) : Promise.resolve(null),
           readGlossary(),
+          readRoleCatalog(),
         ]);
 
         const mainSummary =
@@ -941,11 +1073,15 @@ export default async function plugin(bb: BbPluginApi) {
           return;
         }
 
-        const existingDomains = [...new Set(glossary.map((g) => g.domain).filter(Boolean))];
+        const existingDomains = [...new Set([
+          ...glossary.map((g) => g.domain),
+          ...existingRoles.map((r) => r.domain),
+        ].filter(Boolean))];
         const workerPrompt = buildClassifierPrompt({
           mainThreadSummary: mainSummary,
           mainDraftText: opts.mainDraftText,
           existingDomains,
+          existingRoles,
         });
 
         const spawned = await bb.sdk.threads.spawn({
@@ -2544,6 +2680,7 @@ export default async function plugin(bb: BbPluginApi) {
           redFlags: next.redFlags ?? [],
           craftTerms: next.craftTerms ?? [],
           compiledBy: next.compiledBy ?? "manual",
+          replaceRubric: true,
         });
       }
 
@@ -2686,6 +2823,23 @@ export default async function plugin(bb: BbPluginApi) {
       ]);
       bb.rpc.experimental_invalidate(["roles"]);
       return { ok: true };
+    },
+
+    consolidateRoles: async () => {
+      const prev = await readRoleCatalog();
+      const res = consolidateRoleCatalog(prev);
+      if (res.mergedCount > 0) {
+        const cleaned = res.items.map((it) => stripUndefined(it));
+        cachedRoles = cleaned;
+        await bb.storage.kv.set(ROLES_CATALOG_KEY, cleaned);
+        await Promise.all(
+          res.removedIds.map((rid) =>
+            bb.storage.kv.delete(`${RUBRIC_CACHE_PREFIX}${rid}`).catch(() => undefined),
+          ),
+        );
+        bb.rpc.experimental_invalidate(["roles"]);
+      }
+      return { mergedCount: res.mergedCount, totalRoles: res.items.length };
     },
 
     listGlossary: async () => {

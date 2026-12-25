@@ -33,6 +33,10 @@ export interface StoredRoleProfile {
   qualityCriteria: string[];
   redFlags: string[];
   craftTerms: string[];
+  /** Alternative role phrasings merged into this canonical role profile. */
+  aliases?: string[];
+  /** How many times this role evolved/absorbed new criteria from similar roles or sub-angles. */
+  evolutionCount?: number;
   compiledBy?: string;
   usedCount: number;
   createdAt: number;

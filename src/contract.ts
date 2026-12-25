@@ -40,6 +40,8 @@ const storedRoleProfileSchema = z.object({
   qualityCriteria: z.array(z.string()),
   redFlags: z.array(z.string()),
   craftTerms: z.array(z.string()),
+  aliases: z.array(z.string()).optional(),
+  evolutionCount: z.number().optional(),
   compiledBy: z.string().optional(),
   usedCount: z.number(),
   createdAt: z.number(),
@@ -387,6 +389,13 @@ export const rpcContract = defineRpcContract({
       id: z.string().min(1),
     }),
     output: z.object({ ok: z.boolean() }),
+  },
+  consolidateRoles: {
+    input: z.object({}),
+    output: z.object({
+      mergedCount: z.number(),
+      totalRoles: z.number(),
+    }),
   },
   listGlossary: {
     input: z.object({}),

@@ -34,6 +34,7 @@ export function RolesCatalogTab(props: {
   const [newDomain, setNewDomain] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [consolidating, setConsolidating] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const defaultDomain = tr("rolesDefaultDomain");
 
@@ -54,6 +55,7 @@ export function RolesCatalogTab(props: {
       if (!q) return true;
       return (
         it.role.toLowerCase().includes(q) ||
+        (it.aliases ?? []).some((a) => a.toLowerCase().includes(q)) ||
         d.toLowerCase().includes(q) ||
         it.vocabularyFocus.toLowerCase().includes(q) ||
         it.craftTerms.some((t) => t.toLowerCase().includes(q))
@@ -87,6 +89,24 @@ export function RolesCatalogTab(props: {
     },
     [rpc],
   );
+
+  const handleConsolidateRoles = useCallback(async () => {
+    if (consolidating) return;
+    setConsolidating(true);
+    try {
+      const res = await rpc.call("consolidateRoles", {});
+      setToast(
+        res.mergedCount > 0
+          ? tr("rolesConsolidateMerged", { count: res.mergedCount })
+          : tr("rolesConsolidateClean"),
+      );
+      window.setTimeout(() => setToast(null), 4000);
+    } catch (err) {
+      props.onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConsolidating(false);
+    }
+  }, [consolidating, props, rpc, tr]);
 
   const handleAddRole = useCallback(async () => {
     const cleanRole = newRole.trim();
@@ -183,6 +203,16 @@ export function RolesCatalogTab(props: {
                 {domain} ({count})
               </button>
             ))}
+            {items.length > 1 && (
+              <button
+                type="button"
+                className="pe-filter-pill"
+                disabled={consolidating}
+                onClick={() => void handleConsolidateRoles()}
+              >
+                {consolidating ? tr("rolesConsolidateBusy") : tr("rolesConsolidateBtn")}
+              </button>
+            )}
           </div>
         )}
         {toast && <div className="pe-glossary-toast">{toast}</div>}
@@ -213,6 +243,14 @@ export function RolesCatalogTab(props: {
                   </div>
                   <div className="pe-glossary-meta">
                     <span className="pe-domain-chip">{item.domain}</span>
+                    {(item.evolutionCount ?? 1) > 1 && (
+                      <span
+                        className="pe-used-chip"
+                        title={tr("rolesEvolvedTitle", { count: item.evolutionCount ?? 1 })}
+                      >
+                        🧬 ×{item.evolutionCount}
+                      </span>
+                    )}
                     {item.usedCount > 0 && <span className="pe-used-chip">{item.usedCount}×</span>}
                     {modelBadge && (
                       <span className="pe-compiled-chip" title={item.compiledBy || ""}>
@@ -226,7 +264,7 @@ export function RolesCatalogTab(props: {
 
                 {item.craftTerms.length > 0 && (
                   <div className="pe-rubric-chips">
-                    {item.craftTerms.slice(0, 6).map((t, i) => (
+                    {item.craftTerms.slice(0, 10).map((t, i) => (
                       <span key={i} className="pe-term-chip">{t}</span>
                     ))}
                   </div>
@@ -234,6 +272,11 @@ export function RolesCatalogTab(props: {
 
                 {isExpanded && (
                   <div className="pe-role-card-details">
+                    {item.aliases && item.aliases.length > 0 && (
+                      <div className="pe-rubric-hint">
+                        {tr("rolesAliasesLabel", { aliases: item.aliases.join(" · ") })}
+                      </div>
+                    )}
                     {item.qualityCriteria.length > 0 && (
                       <div className="pe-rubric-sec">
                         <div className="pe-rubric-h">{tr("rubricQualityCriteria")}</div>

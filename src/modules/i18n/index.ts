@@ -114,6 +114,12 @@ const en = {
   rolesCriteria: "▾ Criteria",
   rolesDeleteTitle: "Delete role from catalog",
   rolesDeleteAria: "Delete role {role}",
+  rolesConsolidateBtn: "🧬 Merge duplicates",
+  rolesConsolidateBusy: "Merging…",
+  rolesConsolidateMerged: "Merged {count} duplicate role(s) into stronger profiles.",
+  rolesConsolidateClean: "All roles are already distinct — no duplicates found.",
+  rolesAliasesLabel: "Merged phrasings: {aliases}",
+  rolesEvolvedTitle: "Evolved {count}× with criteria merged from similar roles",
 
   // Glossary Tab
   glossarySearchPlaceholder: "Search term, meaning, or domain…",
@@ -354,6 +360,12 @@ const ru: Record<I18nKey, string> = {
   rolesCriteria: "▾ Критерии",
   rolesDeleteTitle: "Удалить роль из каталога",
   rolesDeleteAria: "Удалить роль {role}",
+  rolesConsolidateBtn: "🧬 Склеить дубли",
+  rolesConsolidateBusy: "Склеиваю…",
+  rolesConsolidateMerged: "Объединено дублей: {count} — роли усилены новыми критериями.",
+  rolesConsolidateClean: "Дублей не найдено — все роли уникальны.",
+  rolesAliasesLabel: "Объединено из: {aliases}",
+  rolesEvolvedTitle: "Роль усилилась ×{count} за счёт скрещивания критериев",
 
   glossarySearchPlaceholder: "Поиск термина, смысла или области…",
   glossaryCopiedToast: "Скопировано: {phrase}",

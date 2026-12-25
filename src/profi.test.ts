@@ -22,10 +22,15 @@ import {
 } from "./glossary-extractor.ts";
 import {
   buildClassifierInstructions,
+  buildClassifierPrompt,
+  buildRubricEnrichmentPrompt,
   buildRubricInstructions,
   buildRubricPrompt,
   computeDomainMastery,
+  computeRoleSimilarity,
+  consolidateRoleCatalog,
   formatDynamicContextTail,
+  mergeRoleProfiles,
   parseClassifierOutput,
   parseRubricOutput,
   parseScoutOutput,
@@ -1671,4 +1676,283 @@ test("submitComposerAfterReplace waits for async React commit and retries empty-
     /Permission denied/,
   );
   assert.equal(errAttempts, 1);
+});
+
+test("role similarity math merges true paraphrases, preserves distinct crafts, and cross-breeds criteria", () => {
+  const bbPluginA = {
+    id: "razrabotchik-bb-plaginov",
+    role: "Разработчик BB-плагинов",
+    domain: "Разработка",
+    vocabularyFocus: "Модули, SDK и безопасные секреты.",
+    qualityCriteria: [
+      "Тонкие точки входа, логика в модулях",
+      "Секреты только в env-catalog, без утечек",
+      "Публичные контракты RPC обратно совместимы",
+    ],
+    redFlags: [
+      "Секреты попадают в логи или диалог",
+      "Ручные правки на живом хабе вместо релиза из GitHub",
+    ],
+    craftTerms: ["BB Plugin SDK", "Structured Modules", "env-catalog"],
+    usedCount: 2,
+    createdAt: 100,
+    updatedAt: 200,
+  };
+  const bbPluginB = {
+    id: "razrabotchik-plaginov-bb",
+    role: "Разработчик плагинов BB",
+    domain: "Разработка",
+    vocabularyFocus: "Расширения поверх Plugin SDK, API и тестирование.",
+    qualityCriteria: [
+      "Поведение проверяется на живом BB, а не чтением кода",
+      "Секреты только в env-catalog, без утечек",
+      "Сборка и тесты проходят на всех целевых системах до релиза",
+    ],
+    redFlags: [
+      "Слом API ломает существующих потребителей без миграции",
+      "Локальная установка живёт на живом хабе вместо GitHub",
+    ],
+    craftTerms: ["Plugin SDK", "RPC-контракт", "обратная совместимость"],
+    usedCount: 1,
+    createdAt: 150,
+    updatedAt: 250,
+  };
+  const sre = {
+    id: "inzhener-nadezhnosti-sistem",
+    role: "Инженер надёжности систем",
+    domain: "Разработка",
+    vocabularyFocus: "Отказоустойчивость, SLO и наблюдаемость.",
+    qualityCriteria: ["SLO и бюджет ошибок заданы заранее"],
+    redFlags: ["Надёжность держится на ручных действиях дежурного"],
+    craftTerms: ["SLO", "бюджет ошибок", "наблюдаемость"],
+    usedCount: 1,
+    createdAt: 90,
+    updatedAt: 180,
+  };
+  const paymentsA = {
+    id: "inzhener-platezhnyh-sistem",
+    role: "Инженер платёжных систем",
+    domain: "Разработка",
+    vocabularyFocus: "Идемпотентность и сходимость баланса.",
+    qualityCriteria: ["Любая операция идемпотентна по ключу запроса"],
+    redFlags: ["Платёж без идемпотентного ключа"],
+    craftTerms: ["идемпотентность", "сверка и реконсиляция", "двойная запись"],
+    usedCount: 2,
+    createdAt: 100,
+    updatedAt: 210,
+  };
+  const paymentsB = {
+    id: "specialist-po-nadezhnosti-platezhej",
+    role: "Специалист по надёжности платежей",
+    domain: "Разработка",
+    vocabularyFocus: "Управляемый риск платежей и сверка транзакций.",
+    qualityCriteria: ["Сверка транзакций покрывает расхождения с провайдером"],
+    redFlags: ["Повтор вебхука списывает деньги дважды"],
+    craftTerms: ["идемпотентность", "сверка (reconciliation)", "трассировка транзакций"],
+    usedCount: 1,
+    createdAt: 120,
+    updatedAt: 220,
+  };
+  const videoEdit = {
+    id: "rezhisser-videomontazha",
+    role: "Режиссёр видеомонтажа",
+    domain: "Видео и монтаж",
+    vocabularyFocus: "Ритм склеек и звук.",
+    qualityCriteria: ["Динамичный ритм смены планов"],
+    redFlags: ["Стены текста на экране"],
+    craftTerms: ["монтажный ритм", "J-склейка"],
+    usedCount: 1,
+    createdAt: 80,
+    updatedAt: 170,
+  };
+  const videoEdu = {
+    id: "dizajner-obuchayuschego-video",
+    role: "Дизайнер обучающего видео",
+    domain: "Видео и монтаж",
+    vocabularyFocus: "Учебная цель и практика ученика.",
+    qualityCriteria: ["Одна учебная цель на ролик"],
+    redFlags: ["Лекция без практики"],
+    craftTerms: ["учебная цель", "когнитивная нагрузка"],
+    usedCount: 1,
+    createdAt: 85,
+    updatedAt: 175,
+  };
+
+  // True duplicates score high
+  assert.equal(computeRoleSimilarity(bbPluginA, bbPluginB).score, 1.0);
+  assert.ok(computeRoleSimilarity(paymentsA, paymentsB).score >= 0.52);
+
+  // Distinct professions NEVER cross the merge threshold
+  assert.ok(computeRoleSimilarity(paymentsA, sre).score < 0.45);
+  assert.ok(computeRoleSimilarity(bbPluginA, sre).score < 0.45);
+  assert.ok(computeRoleSimilarity(videoEdit, videoEdu).score < 0.45);
+
+  // Catalog consolidation merges duplicates into stronger profiles without losing distinct roles
+  const consolidated = consolidateRoleCatalog([
+    bbPluginA,
+    bbPluginB,
+    sre,
+    paymentsA,
+    paymentsB,
+    videoEdit,
+    videoEdu,
+  ]);
+  assert.equal(consolidated.mergedCount, 2);
+  assert.equal(consolidated.items.length, 5);
+
+  const evolvedBb = consolidated.items.find((r) => r.id === "razrabotchik-bb-plaginov")!;
+  assert.ok(evolvedBb);
+  assert.equal(evolvedBb.usedCount, 3);
+  assert.ok((evolvedBb.evolutionCount ?? 1) >= 2);
+  assert.deepEqual(evolvedBb.aliases, ["Разработчик плагинов BB"]);
+  assert.ok(evolvedBb.qualityCriteria.some((c) => c.includes("живом BB")));
+  assert.ok(evolvedBb.qualityCriteria.some((c) => c.includes("env-catalog")));
+  assert.equal(
+    evolvedBb.qualityCriteria.filter((c) => c.includes("env-catalog")).length,
+    1,
+    "exact/near-duplicate criteria must not duplicate",
+  );
+  assert.ok(evolvedBb.redFlags.some((f) => f.includes("Слом API")));
+
+  // Stage 1 prompt includes existing catalog and Stage 2 enrichment prompt stays chat-blind
+  const stage1Prompt = buildClassifierPrompt({
+    mainThreadSummary: "fix plugin SDK",
+    existingRoles: [evolvedBb],
+  });
+  assert.ok(stage1Prompt.includes("Разработчик BB-плагинов"));
+  const enrichPrompt = buildRubricEnrichmentPrompt({
+    canonicalRole: evolvedBb.role,
+    domain: evolvedBb.domain,
+    subAngleRole: "Разработчик API плагинов BB",
+    existingCriteria: evolvedBb.qualityCriteria,
+    existingRedFlags: evolvedBb.redFlags,
+    existingTerms: evolvedBb.craftTerms,
+  });
+  assert.ok(enrichPrompt.includes("DO NOT repeat"));
+  assert.ok(enrichPrompt.includes("Разработчик API плагинов BB"));
+
+  // Direct mergeRoleProfiles increments evolutionCount and deduplicates
+  const evolvedOnce = mergeRoleProfiles(evolvedBb, {
+    role: "Разработчик BB-плагинов",
+    qualityCriteria: ["Покрытие миграций и откатов автотестами"],
+    craftTerms: ["миграция схемы"],
+  });
+  assert.equal(evolvedOnce.evolved, true);
+  assert.equal(evolvedOnce.addedCriteria, 1);
+  assert.ok(evolvedOnce.merged.qualityCriteria.includes("Покрытие миграций и откатов автотестами"));
+});
+
+test("server.ts integration: auto-consolidates duplicate roles and cross-breeds paraphrased Stage 1 hits", async () => {
+  const host = createMockBb({
+    threads: {
+      thr_main_dup: { id: "thr_main_dup", projectId: "proj_p", environmentId: "env_p" },
+    },
+    eventsByThread: {
+      thr_main_dup: [
+        { type: "user_message", text: "Починим контракты API в нашем BB плагине" },
+      ],
+    },
+  });
+  try {
+    // Seed KV with two duplicate roles BEFORE server reads catalog
+    host.kv.set("roles:v1", [
+      {
+        id: "razrabotchik-bb-plaginov",
+        role: "Разработчик BB-плагинов",
+        domain: "Разработка",
+        vocabularyFocus: "Модули и SDK.",
+        qualityCriteria: ["Тонкие точки входа", "Секреты в env-catalog"],
+        redFlags: ["Секреты в логах"],
+        craftTerms: ["BB Plugin SDK", "env-catalog"],
+        usedCount: 2,
+        createdAt: 100,
+        updatedAt: 200,
+      },
+      {
+        id: "razrabotchik-plaginov-bb",
+        role: "Разработчик плагинов BB",
+        domain: "Разработка",
+        vocabularyFocus: "Плагины BB поверх Plugin SDK.",
+        qualityCriteria: ["Проверка на живом BB"],
+        redFlags: ["Правки на глаз без тестов"],
+        craftTerms: ["Plugin SDK", "RPC-контракт"],
+        usedCount: 1,
+        createdAt: 150,
+        updatedAt: 250,
+      },
+    ]);
+
+    await plugin(host.bb as unknown as BbPluginApi);
+    await host.getRpc().setPrefs({
+      glossaryProviderId: "pi",
+      glossaryModel: "deepseek-v4.1-flash",
+      glossaryReasoningLevel: "low",
+    });
+
+    // 1. Cold load auto-consolidates the 2 duplicates into 1 stronger canonical role
+    const list1 = (await host.getRpc().listRoles({})) as {
+      items: Array<{ id: string; role: string; qualityCriteria: string[]; aliases?: string[]; evolutionCount?: number }>;
+    };
+    assert.equal(list1.items.length, 1);
+    assert.equal(list1.items[0].id, "razrabotchik-bb-plaginov");
+    assert.ok(list1.items[0].qualityCriteria.includes("Проверка на живом BB"));
+    assert.deepEqual(list1.items[0].aliases, ["Разработчик плагинов BB"]);
+
+    // 2. New chat scout emits a paraphrased synonym ("Инженер BB-плагинов") -> Stage 2 enriches canonical role instead of creating a 2nd role!
+    await host.getRpc().prepareSessionBrief({
+      scopeKey: "thr_main_dup",
+      mainThreadId: "thr_main_dup",
+      projectId: "proj_p",
+      companionThreadId: null,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const stage1 = host.spawnedCalls.find(
+      (c) => (c.pluginMetadata as Record<string, unknown> | undefined)?.role === "profi-brief-classifier",
+    )!;
+    assert.ok(stage1);
+    assert.ok(String(stage1.prompt).includes("Разработчик BB-плагинов"), "Stage 1 must see saved catalog");
+
+    await host.emitEvent("thread.idle", {
+      thread: { id: "thr_spawned_1" },
+      lastAssistantText: JSON.stringify({
+        role: "Инженер BB-плагинов",
+        domain: "Разработка",
+        contextSnapshot: "Чиним API контракты BB плагина.",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const stage2 = host.spawnedCalls.find(
+      (c) => (c.pluginMetadata as Record<string, unknown> | undefined)?.role === "profi-brief-rubric",
+    )!;
+    assert.ok(stage2, "Paraphrased match with room to grow should trigger chat-blind Stage 2 enrichment");
+    assert.ok(String(stage2.prompt).includes("DO NOT repeat"), "Stage 2 must run in enrichment mode");
+
+    await host.emitEvent("thread.idle", {
+      thread: { id: "thr_spawned_2" },
+      lastAssistantText: JSON.stringify({
+        vocabularyFocus: "Модули, SDK и обратная совместимость API.",
+        qualityCriteria: ["Обратная совместимость API проверена контрактным тестом"],
+        redFlags: ["Слом API без версионирования"],
+        craftTerms: ["контрактный тест", "версионирование API"],
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const list2 = (await host.getRpc().listRoles({})) as {
+      items: Array<{ id: string; role: string; qualityCriteria: string[]; redFlags: string[]; craftTerms: string[]; aliases?: string[]; evolutionCount?: number }>;
+    };
+    assert.equal(list2.items.length, 1, "Must NOT create a duplicate role!");
+    assert.equal(list2.items[0].id, "razrabotchik-bb-plaginov");
+    assert.ok(list2.items[0].qualityCriteria.includes("Обратная совместимость API проверена контрактным тестом"));
+    assert.ok(list2.items[0].redFlags.includes("Слом API без версионирования"));
+    assert.ok(list2.items[0].aliases?.includes("Инженер BB-плагинов"));
+
+    // 3. consolidateRoles RPC reports clean state (0 duplicates)
+    const consRes = (await host.getRpc().consolidateRoles({})) as { mergedCount: number; totalRoles: number };
+    assert.equal(consRes.mergedCount, 0);
+    assert.equal(consRes.totalRoles, 1);
+  } finally {
+    host.cleanup();
+  }
 });
