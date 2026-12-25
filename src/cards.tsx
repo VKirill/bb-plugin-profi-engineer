@@ -78,6 +78,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const [selectedTerms, setSelectedTerms] = useState<Record<number, boolean>>({});
   const [selectedVariantIdx, setSelectedVariantIdx] = useState<number>(0);
   const [promptExpanded, setPromptExpanded] = useState<boolean>(false);
+  const [footerTab, setFooterTab] = useState<"prompt" | "new-terms" | "repeat-terms" | null>("prompt");
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [prevDraft, setPrevDraft] = useState<string | null>(null);
@@ -108,7 +109,14 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   useEffect(() => {
     if (!card || initializedCardRef.current === card.id) return;
     initializedCardRef.current = card.id;
+    const hasPrompt = Boolean(
+      card.prompt?.trim() ||
+        (card.kind === "before-after" && card.after?.trim()) ||
+        (card.kind === "style-gallery" && card.variants?.some((v) => v.prompt?.trim())) ||
+        (card.kind === "term-picker" && card.terms && card.terms.length > 0),
+    );
     setPromptExpanded(card.kind === "prompt-bridge");
+    setFooterTab(hasPrompt ? "prompt" : null);
     if (card.terms) {
       const hasExplicit = card.terms.some((t) => typeof t.recommended === "boolean");
       const init: Record<number, boolean> = {};
@@ -619,126 +627,208 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         </div>
       )}
 
-      {/* PROMPT BRIDGE FOOTER (collapsible prompt preview keeps cards compact) */}
-      {finalPrompt && (() => {
+      {/* UNIFIED COMPACT CARD FOOTER TABS: Prompt | New words (3-row scroll) | Repeat words (hidden until clicked) */}
+      {(() => {
+        const newGlossary = card.glossary ?? [];
+        const repeatGlossary = card.repeatGlossary ?? [];
+        const isEnriching = card.glossaryStatus === "loading";
+        const hasPrompt = Boolean(finalPrompt);
+        const hasNewTab = newGlossary.length > 0 || isEnriching;
+        const hasRepeatTab = repeatGlossary.length > 0;
+        const hasAnyTab = hasPrompt || hasNewTab || hasRepeatTab;
+        if (!hasAnyTab) {
+          return card.kind === "term-picker" && card.terms && card.terms.length > 0 ? (
+            <div className="pe-ig-saved-note">
+              {tr("cardGlossaryAllSaved", { count: card.terms.length })}
+            </div>
+          ) : null;
+        }
+
         const noTermsSelected = card.kind === "term-picker" && selectedCount === 0;
-        const lineCount = Math.max(1, finalPrompt.split(/\r?\n/).filter(Boolean).length);
+        const lineCount = hasPrompt ? Math.max(1, finalPrompt.split(/\r?\n/).filter(Boolean).length) : 0;
+        const availableTabs: Array<"prompt" | "new-terms" | "repeat-terms"> = [
+          ...(hasPrompt ? (["prompt"] as const) : []),
+          ...(hasNewTab ? (["new-terms"] as const) : []),
+          ...(hasRepeatTab ? (["repeat-terms"] as const) : []),
+        ];
+        const activeTab =
+          footerTab && availableTabs.includes(footerTab)
+            ? footerTab
+            : hasPrompt
+              ? "prompt"
+              : null;
+
+        const handleTabClick = (tab: "prompt" | "new-terms" | "repeat-terms") => {
+          if (tab === "prompt") {
+            if (activeTab === "prompt") {
+              setPromptExpanded((v) => !v);
+            } else {
+              setFooterTab("prompt");
+              setPromptExpanded(true);
+            }
+            return;
+          }
+          if (activeTab === tab) {
+            setFooterTab(hasPrompt ? "prompt" : null);
+          } else {
+            setFooterTab(tab);
+          }
+        };
+
+        const handleTabKeyDown = (
+          e: React.KeyboardEvent<HTMLButtonElement>,
+          tab: "prompt" | "new-terms" | "repeat-terms",
+        ) => {
+          if (availableTabs.length <= 1) return;
+          const idx = availableTabs.indexOf(tab);
+          if (idx < 0) return;
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            const next = availableTabs[(idx + 1) % availableTabs.length];
+            setFooterTab(next);
+            if (next === "prompt") setPromptExpanded(true);
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            const prev = availableTabs[(idx - 1 + availableTabs.length) % availableTabs.length];
+            setFooterTab(prev);
+            if (prev === "prompt") setPromptExpanded(true);
+          }
+        };
+
         return (
           <div className="pe-bridge">
-            {noTermsSelected ? (
-              <div className="pe-bridge-preview">
-                {tr("cardPickOneTermHint")}
-              </div>
-            ) : (
-              <>
+            <div className="pe-card-tabs" role="tablist" aria-label={tr("cardTabsAria")}>
+              {hasPrompt && (
                 <button
                   type="button"
-                  className="pe-prompt-toggle"
-                  onClick={() => setPromptExpanded((v) => !v)}
+                  role="tab"
+                  aria-selected={activeTab === "prompt"}
+                  aria-expanded={activeTab === "prompt" ? promptExpanded : undefined}
+                  className={`pe-card-tab ${activeTab === "prompt" ? "active" : ""}`}
+                  onClick={() => handleTabClick("prompt")}
+                  onKeyDown={(e) => handleTabKeyDown(e, "prompt")}
                 >
                   <span>
-                    {tr("cardPromptText", {
-                      count: lineCount,
-                      unit: formatLineUnit(lineCount, locale),
+                    {tr("cardTabPrompt", {
+                      count: `${lineCount} ${formatLineUnit(lineCount, locale)}`,
                     })}
                   </span>
-                  <span>{promptExpanded ? tr("cardCollapse") : tr("cardExpand")}</span>
+                  {activeTab === "prompt" && (
+                    <span className="pe-card-tab-caret" aria-hidden="true">
+                      {promptExpanded ? "▴" : "▾"}
+                    </span>
+                  )}
                 </button>
-                {promptExpanded && (
-                  <div className="pe-bridge-preview">
-                    <Markdown content={finalPrompt} className="pe-md" />
+              )}
+
+              {hasNewTab && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "new-terms"}
+                  className={`pe-card-tab pe-card-tab-new ${activeTab === "new-terms" ? "active" : ""}`}
+                  onClick={() => handleTabClick("new-terms")}
+                  onKeyDown={(e) => handleTabKeyDown(e, "new-terms")}
+                >
+                  {isEnriching && newGlossary.length === 0
+                    ? tr("cardTabLoadingTerms")
+                    : tr("cardTabNewTerms", { count: newGlossary.length })}
+                </button>
+              )}
+
+              {hasRepeatTab && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === "repeat-terms"}
+                  className={`pe-card-tab pe-card-tab-repeat ${activeTab === "repeat-terms" ? "active" : ""}`}
+                  onClick={() => handleTabClick("repeat-terms")}
+                  onKeyDown={(e) => handleTabKeyDown(e, "repeat-terms")}
+                >
+                  {tr("cardTabRepeatTerms", { count: repeatGlossary.length })}
+                </button>
+              )}
+            </div>
+
+            {activeTab === "prompt" && hasPrompt && (
+              noTermsSelected ? (
+                <div className="pe-bridge-preview" role="tabpanel">
+                  {tr("cardPickOneTermHint")}
+                </div>
+              ) : promptExpanded ? (
+                <div className="pe-bridge-preview" role="tabpanel">
+                  <Markdown content={finalPrompt} className="pe-md" />
+                </div>
+              ) : null
+            )}
+
+            {activeTab === "new-terms" && (
+              <div className="pe-ig-scroll" role="tabpanel">
+                {isEnriching && newGlossary.length === 0 ? (
+                  <div className="pe-ig-loading">
+                    {tr("cardTermsEmptyLoading", {
+                      model: card.glossaryModelLabel || tr("rubricFastModelFallback"),
+                    })}
+                  </div>
+                ) : (
+                  <div className="pe-ig-list">
+                    {newGlossary.map((g, idx) => (
+                      <div key={`new-${g.term}-${idx}`} className="pe-ig-row">
+                        <div className="pe-ig-term">
+                          <strong>{g.term}</strong>
+                          {g.en && <span className="pe-term-en">{g.en}</span>}
+                          {g.domain && <span className="pe-domain-chip">{g.domain}</span>}
+                        </div>
+                        <div className="pe-ig-meaning">{g.meaning}</div>
+                        {g.action && <div className="pe-ig-action">→ {g.action}</div>}
+                      </div>
+                    ))}
                   </div>
                 )}
-              </>
+              </div>
             )}
-            <div className="pe-bridge-actions">
-              <button
-                type="button"
-                className="pe-btn-secondary"
-                disabled={noTermsSelected}
-                onClick={() => void applyToMain(false)}
-              >
-                {tr("cardBtnInsertLeft")}
-              </button>
-              <button
-                type="button"
-                className="pe-btn-primary"
-                disabled={noTermsSelected || submitting}
-                onClick={() => void applyToMain(true)}
-              >
-                {tr("cardBtnSendLeft")}
-              </button>
-            </div>
+
+            {activeTab === "repeat-terms" && repeatGlossary.length > 0 && (
+              <div className="pe-ig-scroll" role="tabpanel">
+                <div className="pe-ig-list">
+                  {repeatGlossary.map((g, idx) => (
+                    <div key={`rep-${g.term}-${idx}`} className="pe-ig-row pe-ig-row-repeat">
+                      <div className="pe-ig-term">
+                        <strong>{g.term}</strong>
+                        {g.en && <span className="pe-term-en">{g.en}</span>}
+                        {g.domain && <span className="pe-domain-chip">{g.domain}</span>}
+                      </div>
+                      <div className="pe-ig-meaning">{g.meaning}</div>
+                      {g.action && <div className="pe-ig-action">→ {g.action}</div>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {hasPrompt && (
+              <div className="pe-bridge-actions">
+                <button
+                  type="button"
+                  className="pe-btn-secondary"
+                  disabled={noTermsSelected}
+                  onClick={() => void applyToMain(false)}
+                >
+                  {tr("cardBtnInsertLeft")}
+                </button>
+                <button
+                  type="button"
+                  className="pe-btn-primary"
+                  disabled={noTermsSelected || submitting}
+                  onClick={() => void applyToMain(true)}
+                >
+                  {tr("cardBtnSendLeft")}
+                </button>
+              </div>
+            )}
           </div>
         );
       })()}
-
-      {/* INLINE LEARNING GLOSSARY STRIP (Variant C: NEW terms first, REPEAT reminders below, live async enrichment) */}
-      {(card.glossary && card.glossary.length > 0) ||
-      (card.repeatGlossary && card.repeatGlossary.length > 0) ||
-      card.glossaryStatus === "loading" ? (
-        <div className="pe-inline-glossary">
-          <div className="pe-ig-head">
-            <span>{tr("cardGlossaryHeading")}</span>
-            {card.glossaryStatus === "loading" ? (
-              <span className="pe-ig-loading">
-                {tr("cardGlossaryEnriching", {
-                  model: card.glossaryModelLabel || tr("rubricFastModelFallback"),
-                })}
-              </span>
-            ) : card.glossary && card.glossary.length > 0 ? (
-              <span className="pe-ig-saved">
-                {tr("cardGlossaryAdded", { count: card.glossary.length })}
-              </span>
-            ) : (
-              <span className="pe-ig-repeat-pill">
-                {tr("cardGlossaryRepeatPill", { count: card.repeatGlossary?.length ?? 0 })}
-              </span>
-            )}
-          </div>
-
-          {card.glossary && card.glossary.length > 0 && (
-            <div className="pe-ig-list">
-              {card.glossary.map((g, idx) => (
-                <div key={`new-${g.term}-${idx}`} className="pe-ig-row">
-                  <div className="pe-ig-term">
-                    <strong>{g.term}</strong>
-                    {g.en && <span className="pe-term-en">{g.en}</span>}
-                    {g.domain && <span className="pe-domain-chip">{g.domain}</span>}
-                  </div>
-                  <div className="pe-ig-meaning">{g.meaning}</div>
-                  {g.action && <div className="pe-ig-action">→ {g.action}</div>}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {card.repeatGlossary && card.repeatGlossary.length > 0 && (
-            <div className="pe-ig-repeat-group">
-              <div className="pe-ig-repeat-head">
-                {tr("cardGlossaryRepeatHead", { count: card.repeatGlossary.length })}
-              </div>
-              <div className="pe-ig-list">
-                {card.repeatGlossary.map((g, idx) => (
-                  <div key={`rep-${g.term}-${idx}`} className="pe-ig-row pe-ig-row-repeat">
-                    <div className="pe-ig-term">
-                      <strong>{g.term}</strong>
-                      {g.en && <span className="pe-term-en">{g.en}</span>}
-                      {g.domain && <span className="pe-domain-chip">{g.domain}</span>}
-                    </div>
-                    <div className="pe-ig-meaning">{g.meaning}</div>
-                    {g.action && <div className="pe-ig-action">→ {g.action}</div>}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      ) : card.kind === "term-picker" && card.terms && card.terms.length > 0 ? (
-        <div className="pe-ig-saved-note">
-          {tr("cardGlossaryAllSaved", { count: card.terms.length })}
-        </div>
-      ) : null}
 
       {statusMsg && (
         <div className="pe-status-row">
