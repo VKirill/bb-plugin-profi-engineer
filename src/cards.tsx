@@ -10,7 +10,12 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
-import { PROFI_DRAFT_KEY_PREFIX, selectMainComposer, wrapMockupHtml } from "./live-draft";
+import {
+  PROFI_DRAFT_KEY_PREFIX,
+  selectMainComposer,
+  submitComposerAfterReplace,
+  wrapMockupHtml,
+} from "./live-draft";
 import { formatLineUnit } from "./modules/i18n/index";
 import { useProfiLocale } from "./modules/i18n/ui/use-locale";
 import { BUILTIN_SVGS } from "./visuals";
@@ -76,6 +81,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [prevDraft, setPrevDraft] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState<boolean>(false);
   const [ttsState, setTtsState] = useState<"idle" | "loading" | "playing" | "error">("idle");
 
   useEffect(() => {
@@ -131,6 +137,8 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
     () => findMainComposer(composers, companionThreadId, card?.mainThreadId),
     [composers, companionThreadId, card?.mainThreadId],
   );
+  const mainComposerRef = useRef<PluginComposerApi | null>(mainComposer);
+  mainComposerRef.current = mainComposer;
 
   const selectedCount = useMemo(() => {
     if (!card?.terms) return 0;
@@ -159,14 +167,15 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
   const applyToMain = useCallback(
     async (submitNow: boolean) => {
-      if (!finalPrompt.trim()) return;
-      if (!mainComposer) {
+      if (!finalPrompt.trim() || submitting) return;
+      const composer = mainComposerRef.current;
+      if (!composer) {
         setStatusMsg(tr("cardNoMainComposer"));
         return;
       }
-      const prev = mainComposer.text ?? "";
+      const prev = composer.text ?? "";
       setPrevDraft(prev);
-      replaceComposerText(mainComposer, finalPrompt);
+      replaceComposerText(composer, finalPrompt);
 
       // Track term usage in the user's personal dictionary
       const usedTerms: string[] = [];
@@ -183,19 +192,22 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       }
 
       if (submitNow) {
+        setSubmitting(true);
         try {
-          await mainComposer.submit();
+          await submitComposerAfterReplace(() => mainComposerRef.current, finalPrompt);
           setStatusMsg(tr("cardSentLeft"));
         } catch (err) {
           setStatusMsg(
             tr("cardDraftBlocked", { error: err instanceof Error ? err.message : String(err) }),
           );
+        } finally {
+          setSubmitting(false);
         }
       } else {
         setStatusMsg(tr("cardInsertedLeft"));
       }
     },
-    [card, finalPrompt, mainComposer, rpc, selectedTerms, tr],
+    [card, finalPrompt, rpc, selectedTerms, submitting, tr],
   );
 
   const undoDraft = useCallback(() => {
@@ -651,7 +663,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
               <button
                 type="button"
                 className="pe-btn-primary"
-                disabled={noTermsSelected}
+                disabled={noTermsSelected || submitting}
                 onClick={() => void applyToMain(true)}
               >
                 {tr("cardBtnSendLeft")}

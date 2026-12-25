@@ -36,6 +36,7 @@ import {
   reconcileDraftStateWithComposer,
   restoreOriginalUserDraft,
   selectMainComposer,
+  submitComposerAfterReplace,
   submitLivePrompt,
   wrapMockupHtml,
   type LiveComposerLike,
@@ -1583,4 +1584,82 @@ test("i18n resolves EN/RU locales, interpolates variables, and localizes smart a
   assert.equal(enPrefs.uiLocale, "en");
   const fallbackPrefs = normalizePrefs({ uiLocale: "de" });
   assert.equal(fallbackPrefs.uiLocale, "auto");
+});
+
+test("submitComposerAfterReplace waits for async React commit and retries empty-draft race", async () => {
+  // 1. Async React commit: replace() updates text 2 ticks later; submitting earlier rejects with "Type a message first."
+  let committedText = "";
+  let submittedValue = "";
+  let ticks = 0;
+  const asyncComposer = {
+    get text() {
+      return committedText;
+    },
+    submit: async () => {
+      if (!committedText.trim()) throw new Error("Type a message first.");
+      submittedValue = committedText;
+    },
+  };
+  await submitComposerAfterReplace(() => asyncComposer, "New editorial prompt", {
+    waitStep: async () => {
+      ticks++;
+      if (ticks === 2) committedText = "New editorial prompt";
+    },
+  });
+  assert.equal(submittedValue, "New editorial prompt");
+  assert.ok(ticks >= 2);
+
+  // 2. Replacing stale previous text waits until the NEW prompt commits (never submits stale text)
+  let staleText = "old stale draft";
+  let staleSubmitted = "";
+  let staleTicks = 0;
+  const staleComposer = {
+    get text() {
+      return staleText;
+    },
+    submit: async () => {
+      staleSubmitted = staleText;
+    },
+  };
+  await submitComposerAfterReplace(() => staleComposer, "Fresh prompt", {
+    waitStep: async () => {
+      staleTicks++;
+      if (staleTicks === 2) staleText = "Fresh prompt";
+    },
+  });
+  assert.equal(staleSubmitted, "Fresh prompt");
+
+  // 3. Transient "Type a message first." race even after text matches retries once and succeeds
+  let attempt = 0;
+  await submitComposerAfterReplace(
+    () => ({
+      text: "Ready text",
+      submit: async () => {
+        attempt++;
+        if (attempt === 1) throw new Error("Type a message first.");
+      },
+    }),
+    "Ready text",
+    { waitStep: async () => {} },
+  );
+  assert.equal(attempt, 2);
+
+  // 4. Non-race errors reject immediately without silent retry
+  let errAttempts = 0;
+  await assert.rejects(
+    () =>
+      submitComposerAfterReplace(
+        () => ({
+          text: "Ready text",
+          submit: async () => {
+            errAttempts++;
+            throw new Error("Permission denied");
+          },
+        }),
+        "Ready text",
+        { waitStep: async () => {} },
+      ),
+    /Permission denied/,
+  );
+  assert.equal(errAttempts, 1);
 });

@@ -73,6 +73,75 @@ export interface LiveComposerLike {
   submit: () => Promise<void>;
 }
 
+const EMPTY_SUBMIT_RACE_RE = /type a message|empty|пуст/i;
+
+function defaultWaitFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => setTimeout(resolve, 16));
+    } else {
+      setTimeout(resolve, 16);
+    }
+  });
+}
+
+/**
+ * Waits for BB's host composer React state to commit after `replace()` before calling `submit()`.
+ * Calling `submit()` on the exact same tick as `replace()` reads the pre-commit empty/stale draft
+ * snapshot and rejects with `"Type a message first."` (or submits the stale previous draft).
+ */
+export async function submitComposerAfterReplace(
+  getComposer: () => Pick<LiveComposerLike, "text" | "submit"> | null,
+  expectedText: string,
+  opts?: {
+    maxWaitMs?: number;
+    waitStep?: () => Promise<void>;
+  },
+): Promise<void> {
+  const target = expectedText.trim();
+  const maxWaitMs = opts?.maxWaitMs ?? 500;
+  const waitStep = opts?.waitStep ?? defaultWaitFrame;
+  const deadline = Date.now() + maxWaitMs;
+
+  let current = getComposer();
+  if (!current) {
+    throw new Error("Main chat composer is not mounted.");
+  }
+
+  let waited = false;
+  while (target.length > 0 && (current.text ?? "").trim() !== target && Date.now() < deadline) {
+    waited = true;
+    await waitStep();
+    current = getComposer();
+    if (!current) {
+      throw new Error("Main chat composer unmounted before submit.");
+    }
+  }
+
+  // If the text just flipped after waiting, give BB's composer one extra frame to sync its send closure.
+  if (waited) {
+    await waitStep();
+    current = getComposer();
+    if (!current) {
+      throw new Error("Main chat composer unmounted before submit.");
+    }
+  }
+
+  try {
+    await current.submit();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!EMPTY_SUBMIT_RACE_RE.test(msg)) {
+      throw err;
+    }
+    await waitStep();
+    await waitStep();
+    const fresh = getComposer();
+    if (!fresh) throw err;
+    await fresh.submit();
+  }
+}
+
 export interface LiveDraftState {
   /** User's original composer text captured before the current AI drafting sequence. */
   originalUserDraft: string | null;
@@ -226,7 +295,11 @@ export async function submitLivePrompt(
   }
 
   try {
-    await composer.submit();
+    if (!opts.preserveComposerEdits) {
+      await submitComposerAfterReplace(() => composer, textToSend);
+    } else {
+      await composer.submit();
+    }
     return {
       nextState: createInitialLiveDraftState(),
       result: {

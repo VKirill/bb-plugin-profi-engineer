@@ -416,12 +416,14 @@ function ProfiEngineerSidebar(props: {
     const c = mainComposerRef.current;
     if (!c) return null;
     return {
-      text: c.text,
+      get text() {
+        return mainComposerRef.current?.text ?? "";
+      },
       replace: (text: string) => {
-        replaceComposerText(c, text);
+        replaceComposerText(mainComposerRef.current ?? c, text);
       },
       submit: async () => {
-        await c.submit();
+        await (mainComposerRef.current ?? c).submit();
       },
     };
   }, []);
