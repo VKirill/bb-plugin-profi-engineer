@@ -1473,6 +1473,20 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
     // Subsequent profi_read_main_thread MUST NOT repeat the already-pushed passport!
     const thirdRead = await readTool.execute({ limit: 4 }, { threadId: "thr_comp" });
     assert.ok(!thirdRead.content[0].text.includes("Updated session passport"));
+
+    // 9. Orphaned "loading" state in KV (e.g. after a plugin reload) auto-heals on readPersona!
+    host.kv.set("persona:thread:thr_orphaned", {
+      mode: "auto",
+      role: "Планировщик реализации",
+      domain: "Разработка",
+      vocabularyFocus: "Планировщик реализации",
+      status: "loading",
+      updatedAt: Date.now() - 10_000,
+    });
+    const healed = (await host.getRpc().getPersona({
+      scopeKey: "thread:thr_orphaned",
+    })) as { persona: { status?: string } };
+    assert.equal(healed.persona.status, "error", "orphaned loading persona with no active worker must auto-heal");
   } finally {
     host.cleanup();
   }

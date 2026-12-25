@@ -961,12 +961,19 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+.pe-passport-role-title {
+  min-width: 0;
+  flex: 1;
+  word-break: break-word;
 }
 .pe-passport-role-meta {
   display: flex;
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
+  max-width: 52%;
 }
 .pe-compiled-chip {
   font-size: 10px;
@@ -975,6 +982,16 @@
   border-radius: 999px;
   background: rgba(128, 128, 128, 0.14);
   opacity: 0.8;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pe-passport-role-meta .pe-ig-loading {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pe-rubric-sec {

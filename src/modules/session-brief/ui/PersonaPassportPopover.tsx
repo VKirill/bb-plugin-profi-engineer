@@ -4,6 +4,12 @@ import { clientReadContract } from "../../../client-contract";
 import type { rpcContract } from "../../../contract";
 import type { PersonaLens } from "../../../types";
 
+function formatShortModelLabel(raw?: string | null): string {
+  if (!raw) return "";
+  const last = raw.split("/").pop() || raw;
+  return last.replace(/-\d{4,}$/, "");
+}
+
 export function PersonaPassportPopover(props: {
   scopeKey: string;
   mainThreadId: string | null;
@@ -36,7 +42,11 @@ export function PersonaPassportPopover(props: {
   const [editTermsText, setEditTermsText] = useState("");
 
   const p = props.activePersona;
-  const isLoadingRubric = p?.status === "loading" || rebuilding;
+  const isFreshLoading =
+    p?.status === "loading" && Date.now() - (p.updatedAt ?? 0) < 45_000;
+  const isLoadingRubric = isFreshLoading || rebuilding;
+  const shortCompiledBy = formatShortModelLabel(p?.compiledBy);
+  const shortFastModel = formatShortModelLabel(props.fastModelLabel);
 
   useEffect(() => {
     if (!editingRubric || !p) return;
@@ -183,15 +193,19 @@ export function PersonaPassportPopover(props: {
       {p ? (
         <div className="pe-persona-current">
           <div className="pe-passport-role-row">
-            <div>
+            <div className="pe-passport-role-title">
               <strong>{p.role}</strong>{" "}
               <span className="pe-domain-chip">{p.domain}</span>
             </div>
             <div className="pe-passport-role-meta">
-              {p.status === "loading" ? (
-                <span className="pe-ig-loading">✨ {p.compiledBy || "Hydrogen"}…</span>
-              ) : p.compiledBy ? (
-                <span className="pe-compiled-chip">{p.compiledBy}</span>
+              {isFreshLoading ? (
+                <span className="pe-ig-loading" title={p.compiledBy || ""}>
+                  ✨ {shortCompiledBy || "сборка"}…
+                </span>
+              ) : shortCompiledBy ? (
+                <span className="pe-compiled-chip" title={p.compiledBy || ""}>
+                  {shortCompiledBy}
+                </span>
               ) : null}
               <button
                 type="button"
@@ -281,9 +295,9 @@ export function PersonaPassportPopover(props: {
                 </div>
               )}
 
-              {!p.qualityCriteria?.length && p.status !== "loading" && (
+              {!p.qualityCriteria?.length && !isFreshLoading && (
                 <div className="pe-persona-hint">
-                  Рубрика ещё не собрана — нажмите «↻ Пересобрать» выше, чтобы быстрая модель подготовила критерии и красные флаги.
+                  Рубрика ещё не собрана — нажмите «↻ Пересобрать» выше, чтобы {shortFastModel || "быстрая модель"} подготовила критерии и красные флаги.
                 </div>
               )}
             </>
@@ -292,7 +306,7 @@ export function PersonaPassportPopover(props: {
       ) : (
         <div className="pe-persona-hint">
           {isLoadingRubric
-            ? `✨ ${props.fastModelLabel || "Hydrogen"} изучает переписку слева и собирает рабочую рубрику…`
+            ? `✨ ${shortFastModel || "Быстрая модель"} изучает переписку слева и собирает рабочую рубрику…`
             : "Автоподбор включён — разведчик соберёт роль, критерии качества и красные флаги по теме чата."}
         </div>
       )}

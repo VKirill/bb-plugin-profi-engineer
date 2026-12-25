@@ -979,6 +979,18 @@ export default async function plugin(bb: BbPluginApi) {
     })();
   };
 
+  const healStaleLoadingPersona = (scopeKey: string, p: PersonaLens | null): PersonaLens | null => {
+    if (!p) return null;
+    if (p.status === "loading" && !inFlightBriefScopes.has(scopeKey)) {
+      // Orphaned "loading" state left behind by a plugin reload or server restart -> heal immediately
+      return {
+        ...p,
+        status: p.qualityCriteria && p.qualityCriteria.length > 0 ? "ready" : "error",
+      };
+    }
+    return p;
+  };
+
   const readPersona = async (
     scopeKey: string,
     companionThreadId?: string | null,
@@ -993,17 +1005,20 @@ export default async function plugin(bb: BbPluginApi) {
         );
         const p = meta.activePersona as PersonaLens | undefined;
         if (p && typeof p === "object" && typeof p.role === "string" && p.role.trim()) {
-          return p;
+          return healStaleLoadingPersona(scopeKey, p);
         }
       } catch {
         // fallback to scope KV
       }
     }
-    if (personaCache.has(scopeKey)) return personaCache.get(scopeKey) ?? null;
+    if (personaCache.has(scopeKey)) {
+      return healStaleLoadingPersona(scopeKey, personaCache.get(scopeKey) ?? null);
+    }
     const stored = await bb.storage.kv.get<PersonaLens>(`${PERSONA_PREFIX}${scopeKey}`);
     const valid = stored && typeof stored.role === "string" && stored.role.trim() ? stored : null;
-    setBoundedCache(personaCache, scopeKey, valid);
-    return valid;
+    const healed = healStaleLoadingPersona(scopeKey, valid);
+    setBoundedCache(personaCache, scopeKey, healed);
+    return healed;
   };
 
   const persistPersona = async (
@@ -2259,11 +2274,20 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     getCard: async ({ cardId }) => {
+      const healCard = (card: ProfiCardPayload): ProfiCardPayload => {
+        if (card.glossaryStatus === "loading") {
+          const isRunning = [...pendingGlossaryJobs.values()].some((j) => j.cardId === card.id);
+          if (!isRunning) {
+            return stripUndefined({ ...card, glossaryStatus: "done" });
+          }
+        }
+        return stripUndefined(card);
+      };
       const cached = cardCache.get(cardId);
-      if (cached) return { card: stripUndefined(cached) };
+      if (cached) return { card: healCard(cached) };
       const card = await bb.storage.kv.get<ProfiCardPayload>(`${CARD_PREFIX}${cardId}`);
       if (card) {
-        const clean = stripUndefined(card);
+        const clean = healCard(card);
         setBoundedCache(cardCache, cardId, clean);
         return { card: clean };
       }
