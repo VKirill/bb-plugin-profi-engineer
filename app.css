@@ -6,6 +6,9 @@
   height: 100%;
   width: 100%;
   min-height: 0;
+  overflow-x: clip;
+  container-type: inline-size;
+  container-name: pe-shell;
   background: var(--background, #0e1015);
   color: var(--foreground, #eef1f6);
   font-size: 13px;
@@ -15,7 +18,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 8px 12px;
   border-bottom: 1px solid rgba(128, 128, 128, 0.18);
   flex-shrink: 0;
@@ -26,9 +30,10 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
-/* Segmented tabs in topbar: 💬 Чат | 📚 Словарь */
+/* Segmented tabs in topbar: 💬 Чат | 🎭 Роли | 📚 Словарь */
 .pe-seg-tabs {
   display: inline-flex;
   align-items: center;
@@ -36,6 +41,7 @@
   padding: 2px;
   border-radius: 9px;
   background: var(--muted, rgba(128, 128, 128, 0.14));
+  max-width: 100%;
 }
 
 .pe-seg-tab {
@@ -80,6 +86,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .pe-call-btn {
@@ -136,6 +143,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 3px;
   min-width: 28px;
   height: 28px;
   padding: 0 7px;
@@ -144,6 +152,8 @@
   background: transparent;
   color: inherit;
   font-size: 13px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   opacity: 0.85;
 }
@@ -162,8 +172,8 @@
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
-  width: 280px;
-  max-height: 320px;
+  width: min(280px, calc(100cqi - 20px));
+  max-height: min(320px, 60dvh);
   display: flex;
   flex-direction: column;
   border-radius: 12px;
@@ -807,6 +817,9 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 5px 10px;
   border-radius: 8px;
   border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
@@ -854,13 +867,14 @@
 
 .pe-persona-anchor {
   position: relative;
+  max-width: 100%;
 }
 
 .pe-persona-popover {
   position: absolute;
   bottom: calc(100% + 8px);
   left: 0;
-  width: min(340px, 86vw);
+  width: min(340px, calc(100cqi - 24px));
   padding: 12px;
   border-radius: 12px;
   border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
@@ -911,8 +925,8 @@
 }
 
 .pe-passport-popover {
-  width: min(390px, 90vw);
-  max-height: min(560px, 76vh);
+  width: min(390px, calc(100cqi - 24px));
+  max-height: min(560px, 72dvh);
   overflow-y: auto;
 }
 
@@ -1916,7 +1930,7 @@
 
 .pe-lightbox-inner {
   width: min(980px, 94vw);
-  max-height: 92vh;
+  max-height: 92dvh;
   background: var(--background, #141822);
   color: var(--foreground, #f1f5f9);
   border-radius: 14px;
@@ -1979,7 +1993,7 @@
 .pe-lightbox-stage {
   width: 100%;
   aspect-ratio: 16 / 9;
-  max-height: 70vh;
+  max-height: 68dvh;
   background: #0f131c;
   display: flex;
   align-items: center;
@@ -2010,7 +2024,7 @@
 
 .pe-lightbox-img {
   max-width: 100%;
-  max-height: 70vh;
+  max-height: 68dvh;
   object-fit: contain;
 }
 
@@ -2018,7 +2032,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
   padding: 11px 14px;
   border-top: 1px solid var(--border, rgba(128, 128, 128, 0.22));
 }
@@ -2070,7 +2085,7 @@
 
 .pe-modal-card {
   width: min(640px, 94vw);
-  max-height: 86vh;
+  max-height: 86dvh;
   display: flex;
   flex-direction: column;
   border-radius: 14px;
@@ -2208,4 +2223,83 @@
   font-size: 12px;
   font-weight: 700;
   color: #34d399;
+}
+
+/* Container-aware responsive layout for mobile phones & narrow desktop sidebars */
+@container pe-shell (max-width: 540px) {
+  .pe-topbar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .pe-topbar-icon {
+    display: none;
+  }
+
+  .pe-topbar-left {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .pe-seg-tabs {
+    display: flex;
+    width: 100%;
+  }
+
+  .pe-seg-tab {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 6px 6px;
+    font-size: 12px;
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pe-topbar-actions {
+    flex: 1 1 100%;
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .pe-topbar-actions .pe-call-btn {
+    margin-right: auto;
+    min-height: 32px;
+    padding: 5px 11px;
+  }
+
+  .pe-topbar-actions .pe-icon-btn {
+    min-width: 32px;
+    height: 32px;
+    padding: 0 9px;
+  }
+}
+
+@container pe-shell (max-width: 440px) {
+  .pe-quick-bar {
+    padding: 6px 10px 8px;
+    gap: 6px;
+  }
+
+  .pe-card-head,
+  .pe-bridge-actions,
+  .pe-glossary-card-head,
+  .pe-glossary-meta,
+  .pe-role-add-extra {
+    flex-wrap: wrap;
+  }
+
+  .pe-bridge-actions .pe-btn-primary,
+  .pe-bridge-actions .pe-btn-secondary {
+    flex: 1 1 140px;
+  }
+
+  .pe-thumb-btn {
+    width: 112px;
+    height: 63px;
+  }
+
+  .pe-thumb-iframe {
+    transform: scale(0.175);
+  }
 }
