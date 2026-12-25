@@ -481,17 +481,86 @@ const ru: Record<I18nKey, string> = {
   voiceAoede: "Aoede — мягкий женский",
 };
 
-export function detectLocale(): Locale {
-  const docLang =
-    typeof document !== "undefined" ? document.documentElement?.lang ?? "" : "";
-  const navLang = typeof navigator !== "undefined" ? navigator.language ?? "" : "";
-  const lang = (docLang || navLang).toLowerCase();
-  return lang.startsWith("ru") ? "ru" : "en";
+const UI_LOCALE_CACHE_KEY = "profi-engineer:ui-locale:v1";
+
+export function readCachedLocalePref(): LocalePref | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(UI_LOCALE_CACHE_KEY);
+    if (raw === "ru" || raw === "en" || raw === "auto") return raw;
+  } catch {
+    // Ignore storage read errors in restricted contexts
+  }
+  return null;
 }
 
-export function resolveLocale(pref?: LocalePref | string | null): Locale {
+export function writeCachedLocalePref(pref?: LocalePref | string | null): void {
+  if (typeof window === "undefined") return;
+  if (pref !== "ru" && pref !== "en" && pref !== "auto") return;
+  try {
+    window.localStorage.setItem(UI_LOCALE_CACHE_KEY, pref);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function detectRussianBbDom(): boolean {
+  if (typeof document === "undefined") return false;
+  try {
+    // BB's index.html keeps <html lang="en"> even when BB's own UI language is Russian.
+    // Check known BB chrome aria-labels/buttons to detect an active Russian BB interface.
+    if (
+      document.querySelector(
+        '[aria-label*="Действия с тредом"], [aria-label*="Показать панель"], [aria-label*="Скрыть правую панель"], [aria-label*="Настройки"]',
+      )
+    ) {
+      return true;
+    }
+    const navButtons = document.querySelectorAll("nav button, aside button, header button");
+    for (let i = 0; i < Math.min(navButtons.length, 24); i++) {
+      const txt = navButtons[i]?.textContent?.trim() ?? "";
+      if (/^(Новый тред|Новый проект|Непрочитанные|Закреплённые|Настройки)$/i.test(txt)) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore DOM inspection errors
+  }
+  return false;
+}
+
+export interface DetectLocaleEnv {
+  docLang?: string;
+  navLang?: string;
+  navLanguages?: readonly string[];
+  hasRussianBbUi?: boolean;
+}
+
+export function detectLocale(env?: DetectLocaleEnv): Locale {
+  const docLang = (
+    env?.docLang ?? (typeof document !== "undefined" ? document.documentElement?.lang ?? "" : "")
+  ).toLowerCase();
+  // Explicit Russian document lang always wins, but default <html lang="en"> in BB must NOT shadow navigator/BB UI.
+  if (docLang.startsWith("ru")) return "ru";
+
+  const navLang = (
+    env?.navLang ?? (typeof navigator !== "undefined" ? navigator.language ?? "" : "")
+  ).toLowerCase();
+  if (navLang.startsWith("ru")) return "ru";
+
+  const navLanguages =
+    env?.navLanguages ?? (typeof navigator !== "undefined" ? navigator.languages ?? [] : []);
+  if ((navLanguages[0] ?? "").toLowerCase().startsWith("ru")) return "ru";
+
+  const hasRussianBbUi = env?.hasRussianBbUi ?? detectRussianBbDom();
+  if (hasRussianBbUi) return "ru";
+
+  return "en";
+}
+
+export function resolveLocale(pref?: LocalePref | string | null, env?: DetectLocaleEnv): Locale {
   if (pref === "ru" || pref === "en") return pref;
-  return detectLocale();
+  return detectLocale(env);
 }
 
 export function t(

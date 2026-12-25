@@ -119,7 +119,7 @@ export function buildSmartPullAction(input: {
         quickTooltip: "Pull the latest messages from the main chat on the left and explain in plain words",
         starterCtaLabel: "💡 Read latest left reply & suggest next step",
         prompt:
-          "Call profi_read_main_thread, read the latest messages from the main thread on the left, and explain in plain English what the agent did, where it stopped, and what I should reply next.",
+          "Call profi_read_main_thread, read the latest messages from the main thread on the left, and explain in plain words (matching the main thread's language) what the agent did, where it stopped, and what I should reply next.",
       };
     }
 

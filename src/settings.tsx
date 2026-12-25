@@ -10,7 +10,13 @@ import {
 import { PROFI_DRAFT_KEY_PREFIX } from "./cards";
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
-import { resolveLocale, t, type I18nKey } from "./modules/i18n/index";
+import {
+  readCachedLocalePref,
+  resolveLocale,
+  t,
+  writeCachedLocalePref,
+  type I18nKey,
+} from "./modules/i18n/index";
 import {
   DEFAULT_PREFS,
   type GeminiLiveModel,
@@ -58,7 +64,11 @@ export function ProfiSettingsSection() {
 
   const prefs = prefsQuery.data ?? DEFAULT_PREFS;
   const setup = setupQuery.data;
-  const locale = useMemo(() => resolveLocale(prefs.uiLocale), [prefs.uiLocale]);
+  useEffect(() => {
+    if (prefsQuery.data?.uiLocale) writeCachedLocalePref(prefsQuery.data.uiLocale);
+  }, [prefsQuery.data?.uiLocale]);
+  const effectiveLocalePref = prefsQuery.data?.uiLocale ?? readCachedLocalePref() ?? "auto";
+  const locale = useMemo(() => resolveLocale(effectiveLocalePref), [effectiveLocalePref]);
   const tr = useCallback(
     (key: I18nKey, vars?: Record<string, string | number>) => t(key, vars, locale),
     [locale],

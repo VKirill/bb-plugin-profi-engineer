@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-profi-engineer",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "Personal engineering translator & live voice partner in BB's right sidebar: turns plain language into pro prompts, teaches craft terms, builds a cross-project roles catalog, and runs Gemini Live voice + screen calls.",
   "engines": {

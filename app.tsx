@@ -28,7 +28,13 @@ import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
 import { PersonaPassportPopover } from "./src/modules/session-brief/ui/PersonaPassportPopover";
 import { RolesCatalogTab } from "./src/modules/session-brief/ui/RolesCatalogTab";
-import { resolveLocale, t, type I18nKey } from "./src/modules/i18n/index";
+import {
+  readCachedLocalePref,
+  resolveLocale,
+  t,
+  writeCachedLocalePref,
+  type I18nKey,
+} from "./src/modules/i18n/index";
 import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-call";
 import {
   applyAiDraftToComposer,
@@ -176,7 +182,13 @@ function ProfiEngineerSidebar(props: {
   const activePersona = personaQuery.data?.persona ?? null;
 
   const prefs = prefsQuery.data ?? null;
-  const locale = useMemo(() => resolveLocale(prefs?.uiLocale ?? "auto"), [prefs?.uiLocale]);
+  useEffect(() => {
+    if (prefs?.uiLocale) writeCachedLocalePref(prefs.uiLocale);
+  }, [prefs?.uiLocale]);
+  const effectiveLocalePref = prefs?.uiLocale ?? readCachedLocalePref() ?? "auto";
+  const locale = useMemo(() => resolveLocale(effectiveLocalePref), [effectiveLocalePref]);
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
   const tr = useCallback(
     (key: I18nKey, vars?: Record<string, string | number>) => t(key, vars, locale),
     [locale],
@@ -362,7 +374,7 @@ function ProfiEngineerSidebar(props: {
     const action = buildSmartPullAction({
       mainThreadId: props.mainThreadId,
       mainDraftText: draftText,
-      locale,
+      locale: localeRef.current,
     });
     if ((!props.mainThreadId && !action.hasDraft) || pulling || starting) return;
     setPulling(true);
@@ -383,7 +395,7 @@ function ProfiEngineerSidebar(props: {
     } finally {
       setPulling(false);
     }
-  }, [props.mainThreadId, props.projectId, props.sectionId, pulling, rpc, scopeKey, starting]);
+  }, [locale, props.mainThreadId, props.projectId, props.sectionId, pulling, rpc, scopeKey, starting]);
 
   const handleReset = useCallback(async () => {
     setHistoryOpen(false);
@@ -883,7 +895,7 @@ function ProfiEngineerSidebar(props: {
                       onClick={() =>
                         void launchCompanionFromChip(
                           locale === "en"
-                            ? "Call profi_read_main_thread, read the latest messages on the left, and explain in plain English what the agent did and what I should reply next."
+                            ? "Call profi_read_main_thread, read the latest messages on the left, and explain in plain words (matching the main thread's language) what the agent did and what I should reply next."
                             : "Вызови profi_read_main_thread, прочитай последние сообщения основного треда слева и объясни простыми словами, что агент сделал и что лучше ответить дальше.",
                         )
                       }

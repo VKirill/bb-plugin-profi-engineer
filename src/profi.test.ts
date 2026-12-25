@@ -41,7 +41,7 @@ import {
   wrapMockupHtml,
   type LiveComposerLike,
 } from "./live-draft.ts";
-import { formatLineUnit, resolveLocale, t } from "./modules/i18n/index.ts";
+import { detectLocale, formatLineUnit, resolveLocale, t } from "./modules/i18n/index.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
 import {
   buildDraftCritiquePrompt,
@@ -1584,6 +1584,15 @@ test("i18n resolves EN/RU locales, interpolates variables, and localizes smart a
   assert.equal(enPrefs.uiLocale, "en");
   const fallbackPrefs = normalizePrefs({ uiLocale: "de" });
   assert.equal(fallbackPrefs.uiLocale, "auto");
+
+  // BB hardcodes <html lang="en"> even when BB UI / browser is Russian: auto must NEVER let docLang="en" override RU!
+  assert.equal(detectLocale({ docLang: "en", navLang: "ru-RU", hasRussianBbUi: false }), "ru");
+  assert.equal(detectLocale({ docLang: "en", navLang: "en-US", navLanguages: ["ru-RU", "en-US"], hasRussianBbUi: false }), "ru");
+  assert.equal(detectLocale({ docLang: "en", navLang: "en-US", hasRussianBbUi: true }), "ru");
+  assert.equal(detectLocale({ docLang: "en", navLang: "en-US", navLanguages: ["en-US"], hasRussianBbUi: false }), "en");
+  assert.equal(resolveLocale("auto", { docLang: "en", navLang: "ru-RU", hasRussianBbUi: false }), "ru");
+  assert.equal(resolveLocale("en", { docLang: "ru", navLang: "ru-RU", hasRussianBbUi: true }), "en");
+  assert.equal(resolveLocale("ru", { docLang: "en", navLang: "en-US", hasRussianBbUi: false }), "ru");
 });
 
 test("submitComposerAfterReplace waits for async React commit and retries empty-draft race", async () => {
