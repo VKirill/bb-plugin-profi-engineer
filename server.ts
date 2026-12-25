@@ -2086,6 +2086,7 @@ export default async function plugin(bb: BbPluginApi) {
         autoOpenOnNewThread: patch.autoOpenOnNewThread ?? prev.autoOpenOnNewThread,
         defaultSendMode: patch.defaultSendMode ?? prev.defaultSendMode,
         contextMessagesLimit: patch.contextMessagesLimit ?? prev.contextMessagesLimit,
+        uiLocale: patch.uiLocale ?? prev.uiLocale,
       };
       await bb.storage.kv.set(PREFS_KEY, merged);
       cachedPrefs = normalizePrefs(merged, Boolean(readManualSecret(bb)));

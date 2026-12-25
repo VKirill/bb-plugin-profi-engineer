@@ -11,6 +11,8 @@ import {
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
 import { PROFI_DRAFT_KEY_PREFIX, selectMainComposer, wrapMockupHtml } from "./live-draft";
+import { formatLineUnit } from "./modules/i18n/index";
+import { useProfiLocale } from "./modules/i18n/ui/use-locale";
 import { BUILTIN_SVGS } from "./visuals";
 
 interface LightboxItem {
@@ -52,6 +54,7 @@ export function replaceComposerText(composer: PluginComposerApi, text: string): 
 
 export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   const rpc = useRpc<typeof rpcContract>();
+  const { locale, tr } = useProfiLocale();
   const composers = useComposers();
   const cardId =
     props.attributes.id ||
@@ -149,16 +152,16 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       .filter((_, i) => selectedTerms[i])
       .map((t) => (t.en ? `${t.name} (${t.en})` : t.name));
     const joined = chosen.join(", ");
-    if (!base) return joined ? `Используй в решении: ${joined}.` : "";
+    if (!base) return joined ? tr("cardUseSolutionPrefix", { terms: joined }) : "";
     if (base.includes("{{TERMS}}")) return base.replaceAll("{{TERMS}}", joined);
-    return chosen.length ? `${base}\n\nКлючевые термины: ${joined}.` : base;
-  }, [card, selectedTerms, selectedVariantIdx]);
+    return chosen.length ? `${base}\n\n${tr("cardKeyTermsSuffix", { terms: joined })}` : base;
+  }, [card, selectedTerms, selectedVariantIdx, tr]);
 
   const applyToMain = useCallback(
     async (submitNow: boolean) => {
       if (!finalPrompt.trim()) return;
       if (!mainComposer) {
-        setStatusMsg("Не найдено поле ввода основного чата — скопируйте текст вручную.");
+        setStatusMsg(tr("cardNoMainComposer"));
         return;
       }
       const prev = mainComposer.text ?? "";
@@ -182,23 +185,25 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       if (submitNow) {
         try {
           await mainComposer.submit();
-          setStatusMsg("✓ Отправлено в основной чат слева");
+          setStatusMsg(tr("cardSentLeft"));
         } catch (err) {
-          setStatusMsg(`Подставлено в поле ввода (отправка заблокирована: ${err instanceof Error ? err.message : String(err)})`);
+          setStatusMsg(
+            tr("cardDraftBlocked", { error: err instanceof Error ? err.message : String(err) }),
+          );
         }
       } else {
-        setStatusMsg("✓ Подставлено в поле ввода слева");
+        setStatusMsg(tr("cardInsertedLeft"));
       }
     },
-    [card, finalPrompt, mainComposer, rpc, selectedTerms],
+    [card, finalPrompt, mainComposer, rpc, selectedTerms, tr],
   );
 
   const undoDraft = useCallback(() => {
     if (prevDraft === null || !mainComposer) return;
     replaceComposerText(mainComposer, prevDraft);
     setPrevDraft(null);
-    setStatusMsg("↩ Вернули прежний черновик слева");
-  }, [mainComposer, prevDraft]);
+    setStatusMsg(tr("cardRestoredDraft"));
+  }, [mainComposer, prevDraft, tr]);
 
   const handlePlayTts = useCallback(async () => {
     if (!card?.speechText) return;
@@ -213,7 +218,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       const res = await rpc.call("synthesizeTts", { text: card.speechText });
       if (!res.ok || !res.audioBase64) {
         setTtsState("error");
-        setStatusMsg(res.error ?? "Не удалось озвучить через Gemini TTS.");
+        setStatusMsg(res.error ?? tr("cardTtsFailed"));
         return;
       }
       const audio = new Audio(`data:${res.mimeType ?? "audio/wav"};base64,${res.audioBase64}`);
@@ -225,13 +230,13 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
     } catch {
       setTtsState("error");
     }
-  }, [card, rpc, ttsState]);
+  }, [card, rpc, tr, ttsState]);
 
   if (loading) {
-    return <div className="pe-card pe-card-loading">Загрузка карточки Профи Инженера…</div>;
+    return <div className="pe-card pe-card-loading">{tr("cardLoading")}</div>;
   }
   if (!card) {
-    return <div className="pe-card pe-card-loading">Карточка `{cardId}` не найдена.</div>;
+    return <div className="pe-card pe-card-loading">{tr("cardNotFound", { id: cardId })}</div>;
   }
 
   const cardSvg = card.svgKey ? BUILTIN_SVGS[card.svgKey] : undefined;
@@ -247,7 +252,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           {card.role && <span className="pe-role-badge">🎭 {card.role}</span>}
           {card.kind === "term-picker" && (
             <span className={`pe-guard ${selectedCount > 4 ? "pe-guard-warn" : ""}`}>
-              {selectedCount} / 4 {selectedCount > 4 ? "пережарка" : "оптимум"}
+              {selectedCount} / 4 {selectedCount > 4 ? tr("cardTermsOverload") : tr("cardTermsOptimal")}
             </span>
           )}
           {card.kind === "critic" && typeof card.score === "number" && (
@@ -311,7 +316,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                         <span className="pe-radio">{active ? "●" : ""}</span>
                         <span className="pe-style-title">{v.title}</span>
                         {(v.tag || v.recommended) && (
-                          <span className="pe-rec-tag">{v.tag ?? "Рекомендую"}</span>
+                          <span className="pe-rec-tag">{v.tag ?? tr("cardRecommended")}</span>
                         )}
                       </div>
                       <div className={`pe-style-desc ${active ? "" : "pe-style-desc-clamp"}`}>
@@ -323,8 +328,8 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                       <button
                         type="button"
                         className="pe-thumb-btn"
-                        title={`Открыть «${v.title}» в полном размере`}
-                        aria-label={`Увеличить превью: ${v.title}`}
+                        title={tr("cardOpenFullTitle", { title: v.title })}
+                        aria-label={tr("cardZoomAria", { title: v.title })}
                         onClick={(e) => {
                           e.stopPropagation();
                           openVariantLightbox(idx);
@@ -378,7 +383,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                       <span className="pe-radio">{active ? "●" : ""}</span>
                       <span className="pe-style-title">{v.title}</span>
                       {(v.tag || v.recommended) && (
-                        <span className="pe-rec-tag">{v.tag ?? "Рекомендую"}</span>
+                        <span className="pe-rec-tag">{v.tag ?? tr("cardRecommended")}</span>
                       )}
                       {!active && <span className="pe-chevron" aria-hidden="true">▸</span>}
                     </div>
@@ -412,7 +417,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                     <span className="pe-term-name">{t.name}</span>
                     {t.en && <span className="pe-term-en">{t.en}</span>}
                   </div>
-                  {t.recommended && <span className="pe-rec-tag">На старт</span>}
+                  {t.recommended && <span className="pe-rec-tag">{tr("cardStarterTag")}</span>}
                 </div>
                 <div className="pe-term-desc">{t.desc}</div>
                 {t.mockupHtml && (
@@ -429,7 +434,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                           })
                         }
                       >
-                        🔍 Увеличить
+                        {tr("cardZoomBtn")}
                       </button>
                     </div>
                     <iframe
@@ -454,7 +459,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                           })
                         }
                       >
-                        🔍 Увеличить
+                        {tr("cardZoomBtn")}
                       </button>
                     </div>
                     <div dangerouslySetInnerHTML={{ __html: svg.svg }} />
@@ -474,7 +479,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                           })
                         }
                       >
-                        🔍 Увеличить
+                        {tr("cardZoomBtn")}
                       </button>
                     </div>
                     <img className="pe-visual-img" src={img.url} alt={t.name} loading="lazy" />
@@ -491,13 +496,13 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         <div className="pe-ba-grid">
           {card.before && (
             <div className="pe-ba-box pe-ba-bad">
-              <div className="pe-ba-label">Было</div>
+              <div className="pe-ba-label">{tr("cardBefore")}</div>
               <Markdown content={card.before} className="pe-md" />
             </div>
           )}
           {card.after && (
             <div className="pe-ba-box pe-ba-good">
-              <div className="pe-ba-label">Стало</div>
+              <div className="pe-ba-label">{tr("cardAfter")}</div>
               <Markdown content={card.after} className="pe-md" />
             </div>
           )}
@@ -561,7 +566,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                     })
                   }
                 >
-                  🔍 На весь экран
+                  {tr("cardFullScreenBtn")}
                 </button>
               </div>
               <iframe
@@ -594,10 +599,10 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
             onClick={() => void handlePlayTts()}
           >
             {ttsState === "loading"
-              ? "Озвучиваю (Gemini 3.8 TTS)…"
+              ? tr("cardTtsLoading")
               : ttsState === "playing"
-                ? "❚❚ Пауза"
-                : "▶ Послушать объяснение"}
+                ? tr("cardTtsPause")
+                : tr("cardTtsPlay")}
           </button>
         </div>
       )}
@@ -610,7 +615,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           <div className="pe-bridge">
             {noTermsSelected ? (
               <div className="pe-bridge-preview">
-                Отметьте хотя бы один термин выше, чтобы собрать промпт.
+                {tr("cardPickOneTermHint")}
               </div>
             ) : (
               <>
@@ -620,9 +625,12 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                   onClick={() => setPromptExpanded((v) => !v)}
                 >
                   <span>
-                    📄 Текст промпта ({lineCount} {lineCount === 1 ? "строка" : lineCount < 5 ? "строки" : "строк"})
+                    {tr("cardPromptText", {
+                      count: lineCount,
+                      unit: formatLineUnit(lineCount, locale),
+                    })}
                   </span>
-                  <span>{promptExpanded ? "▴ свернуть" : "▾ показать"}</span>
+                  <span>{promptExpanded ? tr("cardCollapse") : tr("cardExpand")}</span>
                 </button>
                 {promptExpanded && (
                   <div className="pe-bridge-preview">
@@ -638,7 +646,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                 disabled={noTermsSelected}
                 onClick={() => void applyToMain(false)}
               >
-                → В поле ввода слева
+                {tr("cardBtnInsertLeft")}
               </button>
               <button
                 type="button"
@@ -646,7 +654,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                 disabled={noTermsSelected}
                 onClick={() => void applyToMain(true)}
               >
-                ⚡ Отправить слева
+                {tr("cardBtnSendLeft")}
               </button>
             </div>
           </div>
@@ -659,16 +667,20 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       card.glossaryStatus === "loading" ? (
         <div className="pe-inline-glossary">
           <div className="pe-ig-head">
-            <span>📖 Словарь этого ответа</span>
+            <span>{tr("cardGlossaryHeading")}</span>
             {card.glossaryStatus === "loading" ? (
               <span className="pe-ig-loading">
-                ✨ Добирает {card.glossaryModelLabel || "быстрая модель"}…
+                {tr("cardGlossaryEnriching", {
+                  model: card.glossaryModelLabel || tr("rubricFastModelFallback"),
+                })}
               </span>
             ) : card.glossary && card.glossary.length > 0 ? (
-              <span className="pe-ig-saved">✨ +{card.glossary.length} новых в базу</span>
+              <span className="pe-ig-saved">
+                {tr("cardGlossaryAdded", { count: card.glossary.length })}
+              </span>
             ) : (
               <span className="pe-ig-repeat-pill">
-                🔁 Повторение · {card.repeatGlossary?.length ?? 0}
+                {tr("cardGlossaryRepeatPill", { count: card.repeatGlossary?.length ?? 0 })}
               </span>
             )}
           </div>
@@ -692,7 +704,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           {card.repeatGlossary && card.repeatGlossary.length > 0 && (
             <div className="pe-ig-repeat-group">
               <div className="pe-ig-repeat-head">
-                🔁 Уже в словаре — для повторения ({card.repeatGlossary.length})
+                {tr("cardGlossaryRepeatHead", { count: card.repeatGlossary.length })}
               </div>
               <div className="pe-ig-list">
                 {card.repeatGlossary.map((g, idx) => (
@@ -712,7 +724,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         </div>
       ) : card.kind === "term-picker" && card.terms && card.terms.length > 0 ? (
         <div className="pe-ig-saved-note">
-          📖 Все термины ({card.terms.length}) автоматически сохранены во вкладку «📚 Словарь»
+          {tr("cardGlossaryAllSaved", { count: card.terms.length })}
         </div>
       ) : null}
 
@@ -721,7 +733,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           <span>{statusMsg}</span>
           {prevDraft !== null && (
             <button type="button" className="pe-link-btn" onClick={undoDraft}>
-              ↩ Вернуть черновик
+              {tr("cardUndoDraft")}
             </button>
           )}
         </div>
@@ -753,7 +765,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                           <button
                             type="button"
                             className="pe-lightbox-nav-btn"
-                            title="Предыдущий вариант (←)"
+                            title={tr("cardLightboxPrev")}
                             onClick={() =>
                               setLightbox((prev) =>
                                 prev
@@ -767,7 +779,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                           <button
                             type="button"
                             className="pe-lightbox-nav-btn"
-                            title="Следующий вариант (→)"
+                            title={tr("cardLightboxNext")}
                             onClick={() =>
                               setLightbox((prev) =>
                                 prev ? { ...prev, index: (prev.index + 1) % total } : null,
@@ -783,7 +795,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                         className="pe-lightbox-close-btn"
                         onClick={() => setLightbox(null)}
                       >
-                        Закрыть ✕
+                        {tr("cardLightboxClose")}
                       </button>
                     </div>
                   </div>
@@ -818,7 +830,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                             setLightbox(null);
                           }}
                         >
-                          {isSelected ? "✓ Уже выбран" : "✓ Выбрать этот вариант"}
+                          {isSelected ? tr("cardLightboxSelected") : tr("cardLightboxPick")}
                         </button>
                       )}
                     </div>

@@ -84,6 +84,7 @@ const prefsSchema = z.object({
   autoOpenOnNewThread: z.boolean(),
   defaultSendMode: z.enum(["draft", "send"]),
   contextMessagesLimit: z.number(),
+  uiLocale: z.enum(["auto", "en", "ru"]),
 });
 
 const termItemSchema = z.object({
@@ -197,6 +198,7 @@ export const rpcContract = defineRpcContract({
       autoOpenOnNewThread: z.boolean().optional(),
       defaultSendMode: z.enum(["draft", "send"]).optional(),
       contextMessagesLimit: z.number().optional(),
+      uiLocale: z.enum(["auto", "en", "ru"]).optional(),
     }),
     output: prefsSchema,
   },

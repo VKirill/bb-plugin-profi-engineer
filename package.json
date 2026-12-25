@@ -1,15 +1,15 @@
 {
   "name": "bb-plugin-profi-engineer",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
-  "description": "Профи Инженер — личный диалоговый и голосовой инженер-переводчик в правом сайдбаре BB: переводит простые слова, сайты и скриншоты в точные промпты с терминами и объясняет ответы основного агента.",
+  "description": "Personal engineering translator & live voice partner in BB's right sidebar: turns plain language into pro prompts, teaches craft terms, builds a cross-project roles catalog, and runs Gemini Live voice + screen calls.",
   "engines": {
     "bb": ">=0.51.0",
     "bbPluginSdk": ">=0.6.216"
   },
   "bb": {
-    "name": "Профи Инженер",
-    "description": "Личный инженер-переводчик в правом сайдбаре: нативный чат, живой голосовой звонок с показом экрана (Gemini Live), словарь терминов с картинками и отправка промптов в основной чат.",
+    "name": "Profi Engineer",
+    "description": "Personal engineering translator & live voice partner in BB's right sidebar: turns plain language into sharp prompts with exact craft terms, explains agent replies simply, builds a cross-project specialist roles catalog & personal glossary, and runs Gemini Live voice + screen calls.",
     "branding": {
       "icon": "./assets/icon.svg"
     },
@@ -17,6 +17,18 @@
     "app": "./app.tsx",
     "skills": [
       "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "agents-and-providers",
+    "secondaryCategories": [
+      "tasks-and-workflows",
+      "thread-content"
+    ],
+    "screenshots": [
+      "./screenshots/roles-catalog.png",
+      "./screenshots/passport-rubric.png",
+      "./screenshots/glossary-mastery.png"
     ]
   },
   "dependencies": {
@@ -32,10 +44,13 @@
   "keywords": [
     "bb-plugin",
     "profi-engineer",
-    "prompt",
+    "prompt-engineering",
+    "glossary",
+    "roles",
     "voice",
     "gemini-live",
-    "companion"
+    "companion",
+    "i18n"
   ],
   "license": "MIT",
   "author": "Kirill Vechkasov",

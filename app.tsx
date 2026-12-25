@@ -28,6 +28,7 @@ import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
 import { PersonaPassportPopover } from "./src/modules/session-brief/ui/PersonaPassportPopover";
 import { RolesCatalogTab } from "./src/modules/session-brief/ui/RolesCatalogTab";
+import { resolveLocale, t, type I18nKey } from "./src/modules/i18n/index";
 import type { GeminiLiveCall, LiveCallStatus, LiveVisualNote } from "./src/live-call";
 import {
   applyAiDraftToComposer,
@@ -175,6 +176,11 @@ function ProfiEngineerSidebar(props: {
   const activePersona = personaQuery.data?.persona ?? null;
 
   const prefs = prefsQuery.data ?? null;
+  const locale = useMemo(() => resolveLocale(prefs?.uiLocale ?? "auto"), [prefs?.uiLocale]);
+  const tr = useCallback(
+    (key: I18nKey, vars?: Record<string, string | number>) => t(key, vars, locale),
+    [locale],
+  );
 
   useEffect(() => {
     if (companionQuery.data !== undefined) {
@@ -207,8 +213,8 @@ function ProfiEngineerSidebar(props: {
   // Reconcile active voice draft when user manually submits or clears the left composer via BB.
   const mainDraftText = mainComposer?.text ?? "";
   const smartAction = useMemo(
-    () => buildSmartPullAction({ mainThreadId: props.mainThreadId, mainDraftText }),
-    [props.mainThreadId, mainDraftText],
+    () => buildSmartPullAction({ mainThreadId: props.mainThreadId, mainDraftText, locale }),
+    [locale, props.mainThreadId, mainDraftText],
   );
 
   // Silent background Pre-Flight Scout warm-up on sidebar open (0ms latency when user clicks Send)
@@ -356,6 +362,7 @@ function ProfiEngineerSidebar(props: {
     const action = buildSmartPullAction({
       mainThreadId: props.mainThreadId,
       mainDraftText: draftText,
+      locale,
     });
     if ((!props.mainThreadId && !action.hasDraft) || pulling || starting) return;
     setPulling(true);
@@ -592,7 +599,7 @@ function ProfiEngineerSidebar(props: {
       <div className="pe-topbar">
         <div className="pe-topbar-left">
           <ProfiEngineerIcon className="pe-topbar-icon" />
-          <div className="pe-seg-tabs" role="tablist" aria-label="Разделы Профи Инженера">
+          <div className="pe-seg-tabs" role="tablist" aria-label={tr("tablistAria")}>
             <button
               type="button"
               role="tab"
@@ -600,7 +607,7 @@ function ProfiEngineerSidebar(props: {
               className={`pe-seg-tab ${activeTab === "chat" ? "active" : ""}`}
               onClick={() => setActiveTab("chat")}
             >
-              💬 Чат
+              💬 {tr("tabChat")}
             </button>
             <button
               type="button"
@@ -609,7 +616,7 @@ function ProfiEngineerSidebar(props: {
               className={`pe-seg-tab ${activeTab === "roles" ? "active" : ""}`}
               onClick={() => setActiveTab("roles")}
             >
-              🎭 Роли{rolesCount > 0 ? ` · ${rolesCount}` : ""}
+              🎭 {tr("tabRoles")}{rolesCount > 0 ? ` · ${rolesCount}` : ""}
             </button>
             <button
               type="button"
@@ -618,7 +625,7 @@ function ProfiEngineerSidebar(props: {
               className={`pe-seg-tab ${activeTab === "glossary" ? "active" : ""}`}
               onClick={() => setActiveTab("glossary")}
             >
-              📚 Словарь{glossaryCount > 0 ? ` · ${glossaryCount}` : ""}
+              📚 {tr("tabGlossary")}{glossaryCount > 0 ? ` · ${glossaryCount}` : ""}
             </button>
           </div>
         </div>
@@ -628,14 +635,14 @@ function ProfiEngineerSidebar(props: {
             className={`pe-call-btn ${isCallOpen ? "active" : ""}`}
             onClick={() => void toggleCall()}
           >
-            {isCallOpen ? "✕ Завершить" : "📞 Позвонить"}
+            {isCallOpen ? tr("callEnd") : tr("callStart")}
           </button>
           <div className="pe-history-anchor">
             <button
               type="button"
               className={`pe-icon-btn ${historyOpen ? "active" : ""}`}
-              title="История диалогов Профи Инженера"
-              aria-label="История диалогов"
+              title={tr("historyTitle")}
+              aria-label={tr("historyAria")}
               onClick={() => setHistoryOpen((v) => !v)}
             >
               🕒{historyItems.length > 0 ? ` ${historyItems.length}` : ""}
@@ -643,17 +650,17 @@ function ProfiEngineerSidebar(props: {
             {historyOpen && (
               <div className="pe-history-menu">
                 <div className="pe-history-head">
-                  <span>{props.mainThreadId ? "Сабтреды этого чата" : "Диалоги проекта"}</span>
+                  <span>{props.mainThreadId ? tr("historySubthreads") : tr("historyProjectDialogs")}</span>
                   <button
                     type="button"
                     className="pe-link-btn"
                     onClick={() => void handleReset()}
                   >
-                    + Новый
+                    {tr("historyNew")}
                   </button>
                 </div>
                 {historyItems.length === 0 ? (
-                  <div className="pe-history-empty">Пока нет сохранённых диалогов.</div>
+                  <div className="pe-history-empty">{tr("historyEmpty")}</div>
                 ) : (
                   <div className="pe-history-list">
                     {historyItems.map((item) => (
@@ -675,8 +682,8 @@ function ProfiEngineerSidebar(props: {
           <button
             type="button"
             className={`pe-icon-btn ${settingsOpen ? "active" : ""}`}
-            title="Настройки Профи Инженера"
-            aria-label="Настройки Профи Инженера"
+            title={tr("settingsTitle")}
+            aria-label={tr("settingsAria")}
             onClick={() => setSettingsOpen(true)}
           >
             ⚙
@@ -685,8 +692,8 @@ function ProfiEngineerSidebar(props: {
             <button
               type="button"
               className="pe-icon-btn"
-              title="Новый диалог (предыдущий сохранится в истории 🕒)"
-              aria-label="Новый диалог"
+              title={tr("newDialogTitle")}
+              aria-label={tr("newDialogAria")}
               onClick={() => void handleReset()}
             >
               ＋
@@ -700,15 +707,15 @@ function ProfiEngineerSidebar(props: {
           <div className="pe-live-head">
             <div className="pe-live-status">
               <span className={`pe-live-dot ${callStatus === "error" ? "err" : ""}`} />
-              <span>{callMessage || (callStatus === "connected" ? "На связи" : "Подключение…")}</span>
+              <span>{callMessage || (callStatus === "connected" ? tr("liveConnected") : tr("liveConnecting"))}</span>
             </div>
             {callStatus === "connected" && (
               <div className="pe-live-controls">
                 <button type="button" className="pe-icon-btn" onClick={toggleMute}>
-                  {muted ? "🔇 Без звука" : "🎙 Микр."}
+                  {muted ? tr("liveMuted") : tr("liveMic")}
                 </button>
                 <button type="button" className="pe-icon-btn" onClick={() => void toggleScreen()}>
-                  {screenOn ? "🖥 Стоп экран" : "🖥 Экран"}
+                  {screenOn ? tr("liveStopScreen") : tr("liveShareScreen")}
                 </button>
               </div>
             )}
@@ -724,7 +731,7 @@ function ProfiEngineerSidebar(props: {
             <div className="pe-live-transcript">
               {transcript.map((line, i) => (
                 <div key={i} className="pe-tr-line">
-                  <span className="pe-tr-role">{line.role === "user" ? "Вы:" : "Инженер:"}</span>
+                  <span className="pe-tr-role">{line.role === "user" ? tr("liveYou") : tr("liveEngineer")}</span>
                   <span>{line.text}</span>
                 </div>
               ))}
@@ -755,11 +762,11 @@ function ProfiEngineerSidebar(props: {
                           disabled={sendingNoteId !== null}
                           onClick={() => void handleSendLiveNote(n)}
                         >
-                          {sendingNoteId === n.id ? "Отправляю…" : "⚡ Отправить слева"}
+                          {sendingNoteId === n.id ? tr("liveSending") : tr("liveSendLeft")}
                         </button>
                         {liveDraftState.originalUserDraft !== null && (
                           <button type="button" className="pe-link-btn" onClick={undoLiveDraft}>
-                            ↩ Вернуть мой черновик
+                            {tr("liveRestoreDraft")}
                           </button>
                         )}
                       </div>
@@ -771,7 +778,7 @@ function ProfiEngineerSidebar(props: {
                           className="pe-link-btn"
                           onClick={() => void handleLoadOldNote(n)}
                         >
-                          ↩ Подставить этот вариант
+                          {tr("liveLoadVariant")}
                         </button>
                       </div>
                     )}
@@ -785,9 +792,9 @@ function ProfiEngineerSidebar(props: {
 
       {!isCallOpen && liveDraftState.originalUserDraft !== null && (
         <div className="pe-status-row" style={{ padding: "6px 12px" }}>
-          <span>Голосовой черновик в поле слева</span>
+          <span>{tr("liveDraftInLeft")}</span>
           <button type="button" className="pe-link-btn" onClick={undoLiveDraft}>
-            ↩ Вернуть мой черновик
+            {tr("liveRestoreDraft")}
           </button>
         </div>
       )}
@@ -831,9 +838,11 @@ function ProfiEngineerSidebar(props: {
                     <div className="pe-draft-head">
                       <span className="pe-draft-label">
                         <span className="pe-draft-dot" />
-                        Вижу ваш черновик в поле слева
+                        {tr("draftSpotlightLabel")}
                       </span>
-                      <span className="pe-draft-len">{mainDraftText.trim().length} симв.</span>
+                      <span className="pe-draft-len">
+                        {tr("draftChars", { count: mainDraftText.trim().length })}
+                      </span>
                     </div>
                     <div className="pe-draft-preview">«{formatDraftPreview(mainDraftText, 160)}»</div>
                     <button
@@ -847,10 +856,8 @@ function ProfiEngineerSidebar(props: {
                   </div>
                 ) : (
                   <>
-                    <div className="pe-starter-h">С чего начнём?</div>
-                    <p className="pe-starter-p">
-                      Нажмите кнопку ниже, напишите в поле внизу или нажмите «📞 Позвонить» — я прочитаю чат слева, подберу нужную роль и соберу точный промпт.
-                    </p>
+                    <div className="pe-starter-h">{tr("starterHeading")}</div>
+                    <p className="pe-starter-p">{tr("starterSubtitle")}</p>
                   </>
                 )}
 
@@ -873,11 +880,13 @@ function ProfiEngineerSidebar(props: {
                       disabled={starting || pulling}
                       onClick={() =>
                         void launchCompanionFromChip(
-                          "Вызови profi_read_main_thread, прочитай последние сообщения основного треда слева и объясни простыми словами, что агент сделал и что лучше ответить дальше.",
+                          locale === "en"
+                            ? "Call profi_read_main_thread, read the latest messages on the left, and explain in plain English what the agent did and what I should reply next."
+                            : "Вызови profi_read_main_thread, прочитай последние сообщения основного треда слева и объясни простыми словами, что агент сделал и что лучше ответить дальше.",
                         )
                       }
                     >
-                      💡 Просто объяснить последний ответ слева
+                      {tr("starterExplainLeft")}
                     </button>
                   )}
 
@@ -888,11 +897,13 @@ function ProfiEngineerSidebar(props: {
                       disabled={starting || pulling}
                       onClick={() =>
                         void launchCompanionFromChip(
-                          "Вызови profi_read_main_thread, прочитай последний ответ слева и помоги сформулировать следующий ответ с нужными профессиональными терминами (3–4 термина + готовый промпт карточкой).",
+                          locale === "en"
+                            ? "Call profi_read_main_thread, read the latest reply on the left, and help me draft my next reply with 3–4 exact craft terms and a ready-to-send prompt card."
+                            : "Вызови profi_read_main_thread, прочитай последний ответ слева и помоги сформулировать следующий ответ с нужными профессиональными терминами (3–4 термина + готовый промпт карточкой).",
                         )
                       }
                     >
-                      ✨ Подобрать термины для следующего ответа
+                      {tr("starterPickTerms")}
                     </button>
                   )}
 
@@ -912,11 +923,13 @@ function ProfiEngineerSidebar(props: {
                         disabled={starting || pulling}
                         onClick={() =>
                           void launchCompanionFromChip(
-                            "Помоги выбрать визуальный стиль для моей задачи: уточни тему и предложи 3–4 наглядных варианта карточкой.",
+                            locale === "en"
+                              ? "Help me pick a visual style for my goal: clarify the topic and propose 3–4 visual style options in a card."
+                              : "Помоги выбрать визуальный стиль для моей задачи: уточни тему и предложи 3–4 наглядных варианта карточкой.",
                           )
                         }
                       >
-                        🎨 Выбрать визуальный стиль (3–4 варианта)
+                        {tr("starterVisualStyle")}
                       </button>
                     </>
                   )}
@@ -930,13 +943,12 @@ function ProfiEngineerSidebar(props: {
                         buildDraftCritiquePrompt({
                           mainThreadId: props.mainThreadId,
                           mainDraftText: mainComposerRef.current?.text ?? "",
+                          locale,
                         }),
                       )
                     }
                   >
-                    {smartAction.hasDraft
-                      ? "🧪 Проверить мой черновик как жёсткий критик"
-                      : "🧪 Проверить задачу как жёсткий критик"}
+                    {smartAction.hasDraft ? tr("starterCritiqueDraft") : tr("starterCritiqueTask")}
                   </button>
                 </div>
               </div>
@@ -954,7 +966,7 @@ function ProfiEngineerSidebar(props: {
                   defaultModel={prefs?.model || undefined}
                   defaultReasoningLevel={(prefs?.reasoningLevel || undefined) as never}
                   draftKey={`${PROFI_DRAFT_KEY_PREFIX}${scopeKey}`}
-                  placeholder="Опишите идею своими словами, надиктуйте голосом или вставьте скриншот…"
+                  placeholder={tr("starterComposerPlaceholder")}
                   layout="contained"
                   className="pe-native-composer"
                   onSubmit={handleNativeComposerSubmit}
@@ -980,13 +992,13 @@ function ProfiEngineerSidebar(props: {
               <button
                 type="button"
                 className={`pe-q-btn ${activePersona?.mode === "manual" ? "pe-q-pinned" : ""}`}
-                title="Паспорт амплуа, критерии качества, уровень знаний и профиль"
+                title={tr("personaBtnTitle")}
                 onClick={() => setPersonaOpen((v) => !v)}
               >
                 🎭{" "}
                 {activePersona
-                  ? `${activePersona.mode === "manual" ? "Закреплено: " : "Авто: "}${activePersona.role}`
-                  : "Амплуа: Авто"}
+                  ? `${activePersona.mode === "manual" ? tr("personaPinnedPrefix") : tr("personaAutoPrefix")}${activePersona.role}`
+                  : tr("personaAutoLabel")}
                 {activePersona?.status === "loading" ? " ✨" : ""} ▾
               </button>
               {personaOpen && (
@@ -1019,26 +1031,26 @@ function ProfiEngineerSidebar(props: {
             className="pe-modal-backdrop"
             role="dialog"
             aria-modal="true"
-            aria-label="Настройки Профи Инженера"
+            aria-label={tr("settingsAria")}
             onClick={() => setSettingsOpen(false)}
           >
             <div className="pe-modal-card" onClick={(e) => e.stopPropagation()}>
               <div className="pe-modal-head">
                 <div className="pe-topbar-left">
                   <ProfiEngineerIcon className="pe-topbar-icon" />
-                  <span className="pe-modal-title">Настройки Профи Инженера</span>
+                  <span className="pe-modal-title">{tr("settingsTitle")}</span>
                 </div>
                 <button
                   type="button"
                   className="pe-icon-btn"
-                  aria-label="Закрыть настройки"
+                  aria-label={tr("settingsCloseAria")}
                   onClick={() => setSettingsOpen(false)}
                 >
                   ✕
                 </button>
               </div>
               <div className="pe-modal-body">
-                <Suspense fallback={<div className="pe-settings-loading">Загрузка настроек…</div>}>
+                <Suspense fallback={<div className="pe-settings-loading">{tr("settingsLoading")}</div>}>
                   <LazyModalSettings />
                 </Suspense>
               </div>

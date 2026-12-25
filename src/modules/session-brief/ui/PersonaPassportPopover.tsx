@@ -3,6 +3,7 @@ import { experimental_useRpcQuery, useRpc } from "@get-bb/plugin-sdk/app";
 import { clientReadContract } from "../../../client-contract";
 import type { rpcContract } from "../../../contract";
 import type { PersonaLens } from "../../../types";
+import { useProfiLocale } from "../../i18n/ui/use-locale";
 
 function formatShortModelLabel(raw?: string | null): string {
   if (!raw) return "";
@@ -25,6 +26,7 @@ export function PersonaPassportPopover(props: {
   onError: (msg: string) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const { tr } = useProfiLocale();
 
   const masteryQuery = experimental_useRpcQuery({
     contract: clientReadContract,
@@ -176,20 +178,27 @@ export function PersonaPassportPopover(props: {
     }
   }, [props.companionId, props.scopeKey, rpc, saving]);
 
+  const masteryLabel =
+    mastery?.level === "confident"
+      ? tr("masteryConfident")
+      : mastery?.level === "learning"
+        ? tr("masteryLearning")
+        : tr("masteryNovice");
+
   return (
     <div className="pe-persona-popover pe-passport-popover">
       <div className="pe-persona-pop-head">
-        <span>🎭 Паспорт амплуа и сессии</span>
+        <span>{tr("passportTitle")}</span>
         <div className="pe-passport-head-actions">
           {props.fastModelLabel && (
             <button
               type="button"
               className="pe-link-btn"
               disabled={isLoadingRubric}
-              title={`Пересобрать рабочую рубрику через ${props.fastModelLabel}`}
+              title={tr("passportRebuildTitle", { model: props.fastModelLabel })}
               onClick={() => void handleRebuildBrief()}
             >
-              {isLoadingRubric ? "✨ Собираю…" : "↻ Пересобрать"}
+              {isLoadingRubric ? tr("passportBuilding") : tr("passportRebuild")}
             </button>
           )}
           <button type="button" className="pe-link-btn" onClick={props.onClose}>
@@ -203,15 +212,18 @@ export function PersonaPassportPopover(props: {
         <div className={`pe-mastery-bar pe-mastery-${mastery.level}`}>
           <div className="pe-mastery-top">
             <span>
-              📊 Уровень в «{mastery.domain}»: <strong>{mastery.levelLabel}</strong>
+              {tr("masteryLevelLine", { domain: mastery.domain })} <strong>{masteryLabel}</strong>
             </span>
             <span className="pe-mastery-counts">
-              {mastery.masteredCount}/{mastery.totalTerms} освоено
+              {tr("masteryCount", {
+                mastered: mastery.masteredCount,
+                total: mastery.totalTerms,
+              })}
             </span>
           </div>
           {mastery.knownTerms.length > 0 && (
             <div className="pe-mastery-sub">
-              Знаю: {mastery.knownTerms.slice(0, 4).join(", ")}
+              {tr("masteryKnown", { terms: mastery.knownTerms.slice(0, 4).join(", ") })}
             </div>
           )}
         </div>
@@ -228,7 +240,7 @@ export function PersonaPassportPopover(props: {
             <div className="pe-passport-role-meta">
               {isFreshLoading ? (
                 <span className="pe-ig-loading" title={p.compiledBy || ""}>
-                  ✨ {shortCompiledBy || "сборка"}…
+                  ✨ {shortCompiledBy || tr("passportBuildingShort")}…
                 </span>
               ) : shortCompiledBy ? (
                 <span className="pe-compiled-chip" title={p.compiledBy || ""}>
@@ -240,7 +252,7 @@ export function PersonaPassportPopover(props: {
                 className="pe-link-btn"
                 onClick={() => setEditingRubric((v) => !v)}
               >
-                {editingRubric ? "Отмена" : "✎ Править"}
+                {editingRubric ? tr("passportCancel") : tr("passportEdit")}
               </button>
             </div>
           </div>
@@ -251,21 +263,21 @@ export function PersonaPassportPopover(props: {
 
           {editingRubric ? (
             <div className="pe-rubric-editor">
-              <label className="pe-rubric-edit-label">Критерии качества (по одному в строке)</label>
+              <label className="pe-rubric-edit-label">{tr("passportEditCriteriaLabel")}</label>
               <textarea
                 className="pe-textarea"
                 rows={3}
                 value={editCriteriaText}
                 onChange={(e) => setEditCriteriaText(e.target.value)}
               />
-              <label className="pe-rubric-edit-label">Красные флаги и риски (по одному в строке)</label>
+              <label className="pe-rubric-edit-label">{tr("passportEditFlagsLabel")}</label>
               <textarea
                 className="pe-textarea"
                 rows={3}
                 value={editFlagsText}
                 onChange={(e) => setEditFlagsText(e.target.value)}
               />
-              <label className="pe-rubric-edit-label">Опорные термины (через запятую)</label>
+              <label className="pe-rubric-edit-label">{tr("passportEditTermsLabel")}</label>
               <input
                 type="text"
                 className="pe-input"
@@ -278,14 +290,14 @@ export function PersonaPassportPopover(props: {
                 disabled={saving}
                 onClick={() => void handleSaveEditedRubric()}
               >
-                Сохранить паспорт роли
+                {tr("passportSaveRubric")}
               </button>
             </div>
           ) : (
             <>
               {p.qualityCriteria && p.qualityCriteria.length > 0 && (
                 <div className="pe-rubric-sec">
-                  <div className="pe-rubric-h">✓ Критерии качества</div>
+                  <div className="pe-rubric-h">{tr("rubricQualityCriteria")}</div>
                   <ul className="pe-rubric-list">
                     {p.qualityCriteria.map((c, i) => (
                       <li key={i}>{c}</li>
@@ -296,7 +308,7 @@ export function PersonaPassportPopover(props: {
 
               {p.redFlags && p.redFlags.length > 0 && (
                 <div className="pe-rubric-sec">
-                  <div className="pe-rubric-h pe-rubric-h-warn">⚠ Красные флаги</div>
+                  <div className="pe-rubric-h pe-rubric-h-warn">{tr("rubricRedFlags")}</div>
                   <ul className="pe-rubric-list">
                     {p.redFlags.map((r, i) => (
                       <li key={i}>{r}</li>
@@ -307,7 +319,7 @@ export function PersonaPassportPopover(props: {
 
               {p.craftTerms && p.craftTerms.length > 0 && (
                 <div className="pe-rubric-sec">
-                  <div className="pe-rubric-h">🔑 Опорные термины</div>
+                  <div className="pe-rubric-h">{tr("rubricCraftTerms")}</div>
                   <div className="pe-rubric-chips">
                     {p.craftTerms.map((t, i) => (
                       <span key={i} className="pe-term-chip">{t}</span>
@@ -318,14 +330,16 @@ export function PersonaPassportPopover(props: {
 
               {p.contextSnapshot && (
                 <div className="pe-rubric-sec">
-                  <div className="pe-rubric-h">🧭 Срез левого чата</div>
+                  <div className="pe-rubric-h">{tr("rubricContextSnapshot")}</div>
                   <div className="pe-persona-focus">{p.contextSnapshot}</div>
                 </div>
               )}
 
               {!p.qualityCriteria?.length && !isFreshLoading && (
                 <div className="pe-persona-hint">
-                  Рубрика ещё не собрана — нажмите «↻ Пересобрать» выше, чтобы {shortFastModel || "быстрая модель"} подготовила критерии и красные флаги.
+                  {tr("rubricEmptyHint", {
+                    model: shortFastModel || tr("rubricFastModelFallback"),
+                  })}
                 </div>
               )}
             </>
@@ -334,8 +348,10 @@ export function PersonaPassportPopover(props: {
       ) : (
         <div className="pe-persona-hint">
           {isLoadingRubric
-            ? `✨ ${shortFastModel || "Быстрая модель"} изучает переписку слева и собирает рабочую рубрику…`
-            : "Автоподбор включён — разведчик соберёт роль, критерии качества и красные флаги по теме чата."}
+            ? tr("rubricLoadingHint", {
+                model: shortFastModel || tr("rubricFastModelCap"),
+              })
+            : tr("rubricAutoHint")}
         </div>
       )}
 
@@ -343,7 +359,7 @@ export function PersonaPassportPopover(props: {
       {savedRoles.length > 0 && (
         <div className="pe-saved-roles-box">
           <div className="pe-saved-roles-head">
-            <span>🗂 Из каталога ролей ({savedRoles.length})</span>
+            <span>{tr("savedRolesHeading", { count: savedRoles.length })}</span>
             <button
               type="button"
               className="pe-link-btn"
@@ -352,7 +368,7 @@ export function PersonaPassportPopover(props: {
                 props.onOpenRolesCatalog();
               }}
             >
-              Все роли →
+              {tr("savedRolesAll")}
             </button>
           </div>
           <div className="pe-saved-roles-chips">
@@ -378,8 +394,8 @@ export function PersonaPassportPopover(props: {
       {/* User Profile preview */}
       <div className="pe-profile-preview-row">
         <div className="pe-profile-preview-text">
-          <strong>Мой профиль:</strong>{" "}
-          {props.userProfile ? props.userProfile : "не задан (настройте один раз для всех чатов)"}
+          <strong>{tr("profileLabel")}</strong>{" "}
+          {props.userProfile ? props.userProfile : tr("profileUnset")}
         </div>
         <button
           type="button"
@@ -389,7 +405,7 @@ export function PersonaPassportPopover(props: {
             props.onOpenSettings();
           }}
         >
-          ⚙ Изменить
+          {tr("profileEditBtn")}
         </button>
       </div>
 
@@ -398,7 +414,7 @@ export function PersonaPassportPopover(props: {
         <input
           type="text"
           className="pe-input"
-          placeholder="Закрепить любую профессию (прораб, юрист, гаффер…)"
+          placeholder={tr("pinRolePlaceholder")}
           value={customRoleInput}
           onChange={(e) => setCustomRoleInput(e.target.value)}
           onKeyDown={(e) => {
@@ -411,7 +427,7 @@ export function PersonaPassportPopover(props: {
         <input
           type="text"
           className="pe-input"
-          placeholder="Полка словаря (необязательно, например: Ремонт)"
+          placeholder={tr("pinDomainPlaceholder")}
           value={customDomainInput}
           onChange={(e) => setCustomDomainInput(e.target.value)}
           onKeyDown={(e) => {
@@ -428,7 +444,7 @@ export function PersonaPassportPopover(props: {
             disabled={!customRoleInput.trim() || saving}
             onClick={() => void handleSaveCustomPersona()}
           >
-            Закрепить роль
+            {tr("pinRoleBtn")}
           </button>
           {p && (
             <button
@@ -437,7 +453,7 @@ export function PersonaPassportPopover(props: {
               disabled={saving}
               onClick={() => void handleResetToAuto()}
             >
-              Вернуть Авто
+              {tr("resetAutoBtn")}
             </button>
           )}
         </div>

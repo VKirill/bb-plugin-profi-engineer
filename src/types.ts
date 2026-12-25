@@ -1,5 +1,7 @@
 export type SendMode = "draft" | "send";
 
+export type UiLocalePref = "auto" | "en" | "ru";
+
 export type GeminiVoiceName = "Charon" | "Puck" | "Fenrir" | "Kore" | "Aoede";
 
 export type GeminiLiveModel =
@@ -37,6 +39,8 @@ export interface ProfiPrefs {
   defaultSendMode: SendMode;
   /** How many recent messages to read from the main thread (5..20). */
   contextMessagesLimit: number;
+  /** Interface language preference ("auto" detects from BB/browser). */
+  uiLocale: UiLocalePref;
 }
 
 export const DEFAULT_PREFS: ProfiPrefs = {
@@ -54,6 +58,7 @@ export const DEFAULT_PREFS: ProfiPrefs = {
   autoOpenOnNewThread: false,
   defaultSendMode: "draft",
   contextMessagesLimit: 12,
+  uiLocale: "auto",
 };
 
 export const LIVE_MODELS: readonly { id: GeminiLiveModel; label: string }[] = [
@@ -108,6 +113,10 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
       : DEFAULT_PREFS.defaultSendMode;
   const limitNum = typeof src.contextMessagesLimit === "number" ? Math.round(src.contextMessagesLimit) : DEFAULT_PREFS.contextMessagesLimit;
   const contextMessagesLimit = Number.isFinite(limitNum) && limitNum >= 1 ? limitNum : DEFAULT_PREFS.contextMessagesLimit;
+  const uiLocale: UiLocalePref =
+    src.uiLocale === "en" || src.uiLocale === "ru" || src.uiLocale === "auto"
+      ? src.uiLocale
+      : DEFAULT_PREFS.uiLocale;
 
   return {
     providerId,
@@ -124,6 +133,7 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
     autoOpenOnNewThread,
     defaultSendMode,
     contextMessagesLimit,
+    uiLocale,
   };
 }
 

@@ -2,12 +2,14 @@ import { useCallback, useMemo, useState } from "react";
 import { experimental_useRpcQuery, useRpc, type PluginComposerApi } from "@get-bb/plugin-sdk/app";
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
+import { useProfiLocale } from "./modules/i18n/ui/use-locale";
 import type { StoredGlossaryItem } from "./types";
 
 export function ProfiGlossaryTab(props: {
   mainComposer: PluginComposerApi | null;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const { tr } = useProfiLocale();
   const glossaryQuery = experimental_useRpcQuery({
     contract: clientReadContract,
     method: "listGlossary",
@@ -18,20 +20,21 @@ export function ProfiGlossaryTab(props: {
   const [selectedDomain, setSelectedDomain] = useState<string>("all");
   const [query, setQuery] = useState("");
   const [toast, setToast] = useState<string | null>(null);
+  const defaultDomain = tr("rolesDefaultDomain");
 
   const domains = useMemo(() => {
     const counts = new Map<string, number>();
     for (const it of items) {
-      const d = it.domain?.trim() || "Общее";
+      const d = it.domain?.trim() || defaultDomain;
       counts.set(d, (counts.get(d) ?? 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [items]);
+  }, [defaultDomain, items]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items.filter((it) => {
-      const d = it.domain?.trim() || "Общее";
+      const d = it.domain?.trim() || defaultDomain;
       if (selectedDomain !== "all" && d !== selectedDomain) return false;
       if (!q) return true;
       return (
@@ -42,7 +45,7 @@ export function ProfiGlossaryTab(props: {
         d.toLowerCase().includes(q)
       );
     });
-  }, [items, query, selectedDomain]);
+  }, [defaultDomain, items, query, selectedDomain]);
 
   const handleInsertTerm = useCallback(
     async (item: StoredGlossaryItem) => {
@@ -50,24 +53,25 @@ export function ProfiGlossaryTab(props: {
       if (!props.mainComposer) {
         try {
           await navigator.clipboard.writeText(phrase);
-          setToast(`Скопировано: ${phrase}`);
+          setToast(tr("glossaryCopiedToast", { phrase }));
         } catch {
-          setToast(`Термин: ${phrase}`);
+          setToast(tr("glossaryTermToast", { phrase }));
         }
         return;
       }
       const existing = props.mainComposer.text?.trim() ?? "";
-      const nextText = existing ? `${existing}\nИспользуй: ${phrase}.` : `Используй: ${phrase}.`;
+      const line = tr("glossaryInsertPrefix", { phrase });
+      const nextText = existing ? `${existing}\n${line}` : line;
       if (typeof props.mainComposer.replace === "function") {
         props.mainComposer.replace({ text: nextText, mentions: [] });
       } else if (typeof props.mainComposer.insert === "function") {
         props.mainComposer.insert(phrase, { at: "end" });
       }
       void rpc.call("recordGlossaryUse", { terms: [item.term] }).catch(() => undefined);
-      setToast(`✓ Добавлено слева: ${phrase}`);
+      setToast(tr("glossaryInsertedToast", { phrase }));
       window.setTimeout(() => setToast(null), 2600);
     },
-    [props.mainComposer, rpc],
+    [props.mainComposer, rpc, tr],
   );
 
   const handleDelete = useCallback(
@@ -90,7 +94,7 @@ export function ProfiGlossaryTab(props: {
         <input
           type="search"
           className="pe-input pe-glossary-search"
-          placeholder="Поиск термина, смысла или области…"
+          placeholder={tr("glossarySearchPlaceholder")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -101,7 +105,7 @@ export function ProfiGlossaryTab(props: {
               className={`pe-filter-pill ${selectedDomain === "all" ? "active" : ""}`}
               onClick={() => setSelectedDomain("all")}
             >
-              Все ({items.length})
+              {tr("rolesFilterAll", { count: items.length })}
             </button>
             {domains.map(([domain, count]) => (
               <button
@@ -120,15 +124,13 @@ export function ProfiGlossaryTab(props: {
 
       {items.length === 0 ? (
         <div className="pe-glossary-empty">
-          <div className="pe-glossary-empty-h">Словарь пока пуст</div>
-          <p>
-            Он наполняется автоматически: по мере общения с Профи Инженером новые профессиональные термины сами раскладываются здесь по областям с понятным смыслом и действием.
-          </p>
+          <div className="pe-glossary-empty-h">{tr("glossaryEmptyHeading")}</div>
+          <p>{tr("glossaryEmptyBody")}</p>
         </div>
       ) : filtered.length === 0 ? (
         <div className="pe-glossary-empty">
-          <div className="pe-glossary-empty-h">Ничего не найдено</div>
-          <p>Попробуйте другой запрос или выберите вкладку «Все».</p>
+          <div className="pe-glossary-empty-h">{tr("glossaryNotFoundHeading")}</div>
+          <p>{tr("glossaryNotFoundBody")}</p>
         </div>
       ) : (
         <div className="pe-glossary-list">
@@ -153,26 +155,26 @@ export function ProfiGlossaryTab(props: {
                     className="pe-glossary-use-btn"
                     onClick={() => void handleInsertTerm(item)}
                   >
-                    → В промпт слева
+                    {tr("glossaryUseBtn")}
                   </button>
                   <button
                     type="button"
                     className={`pe-glossary-know-btn ${item.mastered ? "known" : ""}`}
                     title={
                       item.mastered
-                        ? "Вы знаете этот термин — помощник не будет его разжёвывать"
-                        : "Отметить, что вы уже уверенно знаете этот термин"
+                        ? tr("glossaryMasteredKnownTitle")
+                        : tr("glossaryMasteredLearnTitle")
                     }
                     onClick={() => void handleToggleMastered(item)}
                   >
-                    {item.mastered ? "✓ Знаю" : "○ Изучаю"}
+                    {item.mastered ? tr("glossaryKnown") : tr("glossaryLearning")}
                   </button>
                 </div>
                 <button
                   type="button"
                   className="pe-glossary-del-btn"
-                  title="Удалить из словаря"
-                  aria-label={`Удалить ${item.term}`}
+                  title={tr("glossaryDeleteTitle")}
+                  aria-label={tr("glossaryDeleteAria", { term: item.term })}
                   onClick={() => void handleDelete(item.id)}
                 >
                   ✕

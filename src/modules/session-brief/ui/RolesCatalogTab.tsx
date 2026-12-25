@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { experimental_useRpcQuery, useRpc } from "@get-bb/plugin-sdk/app";
 import { clientReadContract } from "../../../client-contract";
 import type { rpcContract } from "../../../contract";
+import { useProfiLocale } from "../../i18n/ui/use-locale";
 import type { StoredRoleProfile } from "../models/types";
 
 function shortModel(raw?: string | null): string {
@@ -18,6 +19,7 @@ export function RolesCatalogTab(props: {
   onError: (msg: string) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const { tr } = useProfiLocale();
   const rolesQuery = experimental_useRpcQuery({
     contract: clientReadContract,
     method: "listRoles",
@@ -33,20 +35,21 @@ export function RolesCatalogTab(props: {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const defaultDomain = tr("rolesDefaultDomain");
 
   const domains = useMemo(() => {
     const counts = new Map<string, number>();
     for (const it of items) {
-      const d = it.domain?.trim() || "Общее";
+      const d = it.domain?.trim() || defaultDomain;
       counts.set(d, (counts.get(d) ?? 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
-  }, [items]);
+  }, [defaultDomain, items]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items.filter((it) => {
-      const d = it.domain?.trim() || "Общее";
+      const d = it.domain?.trim() || defaultDomain;
       if (selectedDomain !== "all" && d !== selectedDomain) return false;
       if (!q) return true;
       return (
@@ -56,7 +59,7 @@ export function RolesCatalogTab(props: {
         it.craftTerms.some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [items, query, selectedDomain]);
+  }, [defaultDomain, items, query, selectedDomain]);
 
   const handleSelectRole = useCallback(
     async (item: StoredRoleProfile) => {
@@ -100,14 +103,14 @@ export function RolesCatalogTab(props: {
       });
       setNewRole("");
       setNewDomain("");
-      setToast(`✨ Собираю паспорт для «${cleanRole}» и закрепляю в этом чате…`);
+      setToast(tr("rolesAddedToast", { role: cleanRole }));
       window.setTimeout(() => setToast(null), 4000);
     } catch (err) {
       props.onError(err instanceof Error ? err.message : String(err));
     } finally {
       setAdding(false);
     }
-  }, [adding, newDomain, newRole, props, rpc]);
+  }, [adding, newDomain, newRole, props, rpc, tr]);
 
   return (
     <div className="pe-glossary-page">
@@ -115,7 +118,7 @@ export function RolesCatalogTab(props: {
         <input
           type="search"
           className="pe-input pe-glossary-search"
-          placeholder="Поиск роли, области или термина…"
+          placeholder={tr("rolesSearchPlaceholder")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -124,7 +127,7 @@ export function RolesCatalogTab(props: {
           <input
             type="text"
             className="pe-input"
-            placeholder="+ Новая профессия (например: Архитектор оркестраторов)"
+            placeholder={tr("rolesAddPlaceholder")}
             value={newRole}
             onChange={(e) => setNewRole(e.target.value)}
             onKeyDown={(e) => {
@@ -139,7 +142,7 @@ export function RolesCatalogTab(props: {
               <input
                 type="text"
                 className="pe-input"
-                placeholder="Область (необязательно, например: Разработка)"
+                placeholder={tr("rolesAddDomainPlaceholder")}
                 value={newDomain}
                 onChange={(e) => setNewDomain(e.target.value)}
                 onKeyDown={(e) => {
@@ -155,7 +158,7 @@ export function RolesCatalogTab(props: {
                 disabled={adding}
                 onClick={() => void handleAddRole()}
               >
-                {adding ? "Создаю…" : "Собрать и выбрать"}
+                {adding ? tr("rolesAddBusy") : tr("rolesAddSubmit")}
               </button>
             </div>
           )}
@@ -168,7 +171,7 @@ export function RolesCatalogTab(props: {
               className={`pe-filter-pill ${selectedDomain === "all" ? "active" : ""}`}
               onClick={() => setSelectedDomain("all")}
             >
-              Все ({items.length})
+              {tr("rolesFilterAll", { count: items.length })}
             </button>
             {domains.map(([domain, count]) => (
               <button
@@ -187,15 +190,13 @@ export function RolesCatalogTab(props: {
 
       {items.length === 0 ? (
         <div className="pe-glossary-empty">
-          <div className="pe-glossary-empty-h">Каталог ролей наполняется сам</div>
-          <p>
-            Каждый раз, когда «Профи Инженер» собирает паспорт новой профессии (или вы добавляете её выше), её критерии качества, красные флаги и термины сохраняются здесь — и вы можете выбрать любую роль для нового чата в один клик.
-          </p>
+          <div className="pe-glossary-empty-h">{tr("rolesEmptyHeading")}</div>
+          <p>{tr("rolesEmptyBody")}</p>
         </div>
       ) : filtered.length === 0 ? (
         <div className="pe-glossary-empty">
-          <div className="pe-glossary-empty-h">Роль не найдена</div>
-          <p>Введите название выше, чтобы собрать и сохранить её в каталог.</p>
+          <div className="pe-glossary-empty-h">{tr("rolesNotFoundHeading")}</div>
+          <p>{tr("rolesNotFoundBody")}</p>
         </div>
       ) : (
         <div className="pe-glossary-list">
@@ -235,7 +236,7 @@ export function RolesCatalogTab(props: {
                   <div className="pe-role-card-details">
                     {item.qualityCriteria.length > 0 && (
                       <div className="pe-rubric-sec">
-                        <div className="pe-rubric-h">✓ Критерии качества</div>
+                        <div className="pe-rubric-h">{tr("rubricQualityCriteria")}</div>
                         <ul className="pe-rubric-list">
                           {item.qualityCriteria.map((c, i) => (
                             <li key={i}>{c}</li>
@@ -245,7 +246,7 @@ export function RolesCatalogTab(props: {
                     )}
                     {item.redFlags.length > 0 && (
                       <div className="pe-rubric-sec">
-                        <div className="pe-rubric-h pe-rubric-h-warn">⚠ Красные флаги</div>
+                        <div className="pe-rubric-h pe-rubric-h-warn">{tr("rubricRedFlags")}</div>
                         <ul className="pe-rubric-list">
                           {item.redFlags.map((r, i) => (
                             <li key={i}>{r}</li>
@@ -265,10 +266,10 @@ export function RolesCatalogTab(props: {
                       onClick={() => void handleSelectRole(item)}
                     >
                       {busyId === item.id
-                        ? "Подключаю…"
+                        ? tr("rolesSelectBusy")
                         : isActive
-                          ? "✓ Активна в этом чате"
-                          : "▶ Выбрать для этого чата"}
+                          ? tr("rolesActiveBadge")
+                          : tr("rolesSelectBtn")}
                     </button>
                     {(item.qualityCriteria.length > 0 || item.redFlags.length > 0) && (
                       <button
@@ -278,15 +279,15 @@ export function RolesCatalogTab(props: {
                           setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                         }
                       >
-                        {isExpanded ? "▴ Свернуть" : "▾ Критерии"}
+                        {isExpanded ? tr("rolesCollapse") : tr("rolesCriteria")}
                       </button>
                     )}
                   </div>
                   <button
                     type="button"
                     className="pe-glossary-del-btn"
-                    title="Удалить роль из каталога"
-                    aria-label={`Удалить роль ${item.role}`}
+                    title={tr("rolesDeleteTitle")}
+                    aria-label={tr("rolesDeleteAria", { role: item.role })}
                     onClick={() => void handleDeleteRole(item.id)}
                   >
                     ✕

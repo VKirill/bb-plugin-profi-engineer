@@ -10,14 +10,29 @@ import {
 import { PROFI_DRAFT_KEY_PREFIX } from "./cards";
 import { clientReadContract } from "./client-contract";
 import type { rpcContract } from "./contract";
+import { resolveLocale, t, type I18nKey } from "./modules/i18n/index";
 import {
   DEFAULT_PREFS,
-  GEMINI_VOICES,
-  LIVE_MODELS,
   type GeminiLiveModel,
   type GeminiVoiceName,
   type SendMode,
+  type UiLocalePref,
 } from "./types";
+
+const LIVE_MODEL_OPTIONS: readonly { id: GeminiLiveModel; key: I18nKey }[] = [
+  { id: "gemini-3.8-live", key: "liveModel38Rec" },
+  { id: "gemini-4-live", key: "liveModel4" },
+  { id: "gemini-3.8-live-extended-thinking", key: "liveModel38Think" },
+  { id: "gemini-2.5-flash-native-audio-latest", key: "liveModel25" },
+];
+
+const VOICE_OPTIONS: readonly { id: GeminiVoiceName; key: I18nKey }[] = [
+  { id: "Charon", key: "voiceCharon" },
+  { id: "Fenrir", key: "voiceFenrir" },
+  { id: "Puck", key: "voicePuck" },
+  { id: "Kore", key: "voiceKore" },
+  { id: "Aoede", key: "voiceAoede" },
+];
 
 export function ProfiSettingsSection() {
   const rpc = useRpc<typeof rpcContract>();
@@ -43,6 +58,11 @@ export function ProfiSettingsSection() {
 
   const prefs = prefsQuery.data ?? DEFAULT_PREFS;
   const setup = setupQuery.data;
+  const locale = useMemo(() => resolveLocale(prefs.uiLocale), [prefs.uiLocale]);
+  const tr = useCallback(
+    (key: I18nKey, vars?: Record<string, string | number>) => t(key, vars, locale),
+    [locale],
+  );
 
   useEffect(() => {
     if (!profileDirty && prefsQuery.data !== undefined) {
@@ -73,13 +93,13 @@ export function ProfiSettingsSection() {
       setSavedNotice(null);
       try {
         await rpc.call("setPrefs", patch);
-        setSavedNotice("Сохранено");
+        setSavedNotice(tr("settingsSaved"));
         window.setTimeout(() => setSavedNotice(null), 1600);
       } finally {
         setSaving(false);
       }
     },
-    [rpc],
+    [rpc, tr],
   );
 
   const isPinnedCustom = Boolean(prefs.providerId);
@@ -102,13 +122,37 @@ export function ProfiSettingsSection() {
   ]);
   const useManualKeyInput = setup ? !setup.envCatalogAvailable || !prefs.geminiKeyCatalog : false;
 
+  const langOptions: { id: UiLocalePref; label: string }[] = [
+    { id: "auto", label: tr("settingsLangAuto") },
+    { id: "ru", label: tr("settingsLangRu") },
+    { id: "en", label: tr("settingsLangEn") },
+  ];
+
   return (
     <div className="pe-settings">
       <div className="pe-settings-block">
-        <div className="pe-settings-h">1. Текстовый помощник (правый чат)</div>
-        <p className="pe-settings-hint">
-          По умолчанию синхронизируется с моделью BB. Кликните по пикеру ниже, чтобы задать свою стартовую модель для Профи Инженера.
-        </p>
+        <div className="pe-settings-h">{tr("settingsLangHeading")}</div>
+        <p className="pe-settings-hint">{tr("settingsLangHint")}</p>
+        <div className="pe-seg-tabs" role="radiogroup" aria-label={tr("settingsLangHeading")}>
+          {langOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={prefs.uiLocale === opt.id}
+              disabled={saving}
+              className={`pe-seg-tab ${prefs.uiLocale === opt.id ? "active" : ""}`}
+              onClick={() => void savePatch({ uiLocale: opt.id })}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="pe-settings-block">
+        <div className="pe-settings-h">{tr("settingsSec1Title")}</div>
+        <p className="pe-settings-hint">{tr("settingsSec1Hint")}</p>
 
         <div className="pe-picker-row">
           {pickerValue ? (
@@ -124,7 +168,7 @@ export function ProfiSettingsSection() {
               }
             />
           ) : (
-            <span className="pe-settings-hint">Загрузка каталога моделей BB…</span>
+            <span className="pe-settings-hint">{tr("settingsLoadingModels")}</span>
           )}
 
           {isPinnedCustom ? (
@@ -134,19 +178,17 @@ export function ProfiSettingsSection() {
               disabled={saving}
               onClick={() => void savePatch({ providerId: "", model: "", reasoningLevel: "" })}
             >
-              Синхронизировать с BB
+              {tr("settingsSyncBtn")}
             </button>
           ) : (
-            <span className="pe-sync-pill">Синхронизировано с BB</span>
+            <span className="pe-sync-pill">{tr("settingsSyncedPill")}</span>
           )}
         </div>
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">2. Быстрая фоновая модель (бриф роли + словарь)</div>
-        <p className="pe-settings-hint">
-          Отдельная быстрая модель (например, Gemini 4 Hydrogen на низком уровне) работает в двух контурах: заранее собирает паспорт роли (критерии качества, красные флаги, срез чата) при открытии панели и после ответа добирает словарь без дублей.
-        </p>
+        <div className="pe-settings-h">{tr("settingsSec2Title")}</div>
+        <p className="pe-settings-hint">{tr("settingsSec2Hint")}</p>
 
         <div className="pe-picker-row">
           {glossaryPickerValue ? (
@@ -162,7 +204,7 @@ export function ProfiSettingsSection() {
               }
             />
           ) : (
-            <span className="pe-settings-hint">Загрузка каталога моделей BB…</span>
+            <span className="pe-settings-hint">{tr("settingsLoadingModels")}</span>
           )}
 
           {isGlossaryAsyncEnabled ? (
@@ -178,24 +220,22 @@ export function ProfiSettingsSection() {
                 })
               }
             >
-              Отключить (писать основной моделью)
+              {tr("settingsDisableFast")}
             </button>
           ) : (
-            <span className="pe-sync-pill">Выключено · выберите модель выше, чтобы включить</span>
+            <span className="pe-sync-pill">{tr("settingsDisabledFastPill")}</span>
           )}
         </div>
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">3. Мой профиль (для всех чатов и областей)</div>
-        <p className="pe-settings-hint">
-          Кратко опишите, кто вы, как с вами говорить и что критично — этот блок подклеивается в каждую сессию вместе с картой вашего уровня из «📚 Словаря».
-        </p>
+        <div className="pe-settings-h">{tr("settingsSec3Title")}</div>
+        <p className="pe-settings-hint">{tr("settingsSec3Hint")}</p>
         <textarea
           className="pe-textarea"
           rows={3}
           maxLength={600}
-          placeholder="Например: Предприниматель, не программист. Сначала суть и риски, потом варианты. Только проверенные факты без воды и угадываний."
+          placeholder={tr("settingsProfilePlaceholder")}
           value={userProfileDraft}
           onChange={(e) => {
             setUserProfileDraft(e.target.value);
@@ -213,34 +253,30 @@ export function ProfiSettingsSection() {
               void savePatch({ userProfile: clean });
             }}
           >
-            Сохранить профиль
+            {tr("settingsSaveProfile")}
           </button>
           {!userProfileDraft.trim() && (
             <button
               type="button"
               className="pe-link-btn"
               onClick={() => {
-                setUserProfileDraft(
-                  "Предприниматель, не программист. Объясняй простыми словами: сначала суть и риски, затем 2–3 понятных варианта. Опирайся только на проверенные факты, без воды и лишнего жаргона.",
-                );
+                setUserProfileDraft(tr("settingsProfileTemplate"));
                 setProfileDirty(true);
               }}
             >
-              Подставить шаблон
+              {tr("settingsInsertTemplate")}
             </button>
           )}
         </div>
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">4. Живой звонок и озвучка (Google Gemini Live + 3.8 TTS)</div>
-        <p className="pe-settings-hint">
-          Для звонка сервер выдаёт одноразовый токен — сам API-ключ никогда не передаётся в браузер.
-        </p>
+        <div className="pe-settings-h">{tr("settingsSec4Title")}</div>
+        <p className="pe-settings-hint">{tr("settingsSec4Hint")}</p>
 
         {setup?.envCatalogAvailable && (
           <div className="pe-field-row">
-            <label className="pe-label" htmlFor="pe-key-cat">Ключ из Env Catalog</label>
+            <label className="pe-label" htmlFor="pe-key-cat">{tr("settingsKeyCatalogLabel")}</label>
             <select
               id="pe-key-cat"
               className="pe-select"
@@ -248,7 +284,7 @@ export function ProfiSettingsSection() {
               disabled={saving}
               onChange={(e) => void savePatch({ geminiKeyCatalog: e.target.value })}
             >
-              <option value="">Ввести ключ вручную</option>
+              <option value="">{tr("settingsKeyManualOption")}</option>
               {setup.envCatalogKeys.map((name) => (
                 <option key={name} value={name}>{name}</option>
               ))}
@@ -258,13 +294,17 @@ export function ProfiSettingsSection() {
 
         {useManualKeyInput && (
           <div className="pe-field-row">
-            <label className="pe-label" htmlFor="pe-key-manual">Gemini API ключ вручную</label>
+            <label className="pe-label" htmlFor="pe-key-manual">{tr("settingsKeyManualLabel")}</label>
             <div className="pe-key-inline">
               <input
                 id="pe-key-manual"
                 type="password"
                 className="pe-input"
-                placeholder={prefs.hasManualGeminiKey ? "•••••••• (сохранён, введите для замены)" : "AIza... или AQ..."}
+                placeholder={
+                  prefs.hasManualGeminiKey
+                    ? tr("settingsKeySavedPlaceholder")
+                    : tr("settingsKeyInputPlaceholder")
+                }
                 value={manualKey}
                 onChange={(e) => setManualKey(e.target.value)}
               />
@@ -278,7 +318,7 @@ export function ProfiSettingsSection() {
                   void savePatch({ manualGeminiKey: val });
                 }}
               >
-                Сохранить
+                {tr("settingsSaveBtn")}
               </button>
               {prefs.hasManualGeminiKey && (
                 <button
@@ -287,7 +327,7 @@ export function ProfiSettingsSection() {
                   disabled={saving}
                   onClick={() => void savePatch({ clearManualGeminiKey: true })}
                 >
-                  Очистить
+                  {tr("settingsClearBtn")}
                 </button>
               )}
             </div>
@@ -297,13 +337,13 @@ export function ProfiSettingsSection() {
         {setup && (
           <div className={`pe-key-status ${setup.geminiKeyReady ? "ok" : "miss"}`}>
             {setup.geminiKeyReady
-              ? `✓ Ключ активен · источник: ${setup.geminiKeySource}`
-              : "✕ Ключ не задан — звонок и озвучка карточек не смогут запуститься"}
+              ? tr("settingsKeyActive", { source: setup.geminiKeySource })
+              : tr("settingsKeyMissing")}
           </div>
         )}
 
         <div className="pe-field-row">
-          <label className="pe-label" htmlFor="pe-live-model">Модель живого звонка</label>
+          <label className="pe-label" htmlFor="pe-live-model">{tr("settingsLiveModelLabel")}</label>
           <select
             id="pe-live-model"
             className="pe-select"
@@ -311,14 +351,14 @@ export function ProfiSettingsSection() {
             disabled={saving}
             onChange={(e) => void savePatch({ liveModel: e.target.value as GeminiLiveModel })}
           >
-            {LIVE_MODELS.map((m) => (
-              <option key={m.id} value={m.id}>{m.label}</option>
+            {LIVE_MODEL_OPTIONS.map((m) => (
+              <option key={m.id} value={m.id}>{tr(m.key)}</option>
             ))}
           </select>
         </div>
 
         <div className="pe-field-row">
-          <label className="pe-label" htmlFor="pe-voice">Голос Google</label>
+          <label className="pe-label" htmlFor="pe-voice">{tr("settingsVoiceLabel")}</label>
           <select
             id="pe-voice"
             className="pe-select"
@@ -326,15 +366,15 @@ export function ProfiSettingsSection() {
             disabled={saving}
             onChange={(e) => void savePatch({ voiceName: e.target.value as GeminiVoiceName })}
           >
-            {GEMINI_VOICES.map((v) => (
-              <option key={v.id} value={v.id}>{v.label}</option>
+            {VOICE_OPTIONS.map((v) => (
+              <option key={v.id} value={v.id}>{tr(v.key)}</option>
             ))}
           </select>
         </div>
       </div>
 
       <div className="pe-settings-block">
-        <div className="pe-settings-h">5. Поведение и контекст</div>
+        <div className="pe-settings-h">{tr("settingsSec5Title")}</div>
 
         <label className="pe-check-row">
           <input
@@ -343,11 +383,11 @@ export function ProfiSettingsSection() {
             disabled={saving}
             onChange={(e) => void savePatch({ autoOpenOnNewThread: e.target.checked })}
           />
-          <span>Автоматически открывать Профи Инженера на экране «Новый тред»</span>
+          <span>{tr("settingsAutoOpenNewThread")}</span>
         </label>
 
         <div className="pe-field-row">
-          <label className="pe-label" htmlFor="pe-send-mode">Отправка во время звонка</label>
+          <label className="pe-label" htmlFor="pe-send-mode">{tr("settingsSendModeLabel")}</label>
           <select
             id="pe-send-mode"
             className="pe-select"
@@ -355,13 +395,13 @@ export function ProfiSettingsSection() {
             disabled={saving}
             onChange={(e) => void savePatch({ defaultSendMode: e.target.value as SendMode })}
           >
-            <option value="draft">Сначала класть в поле ввода слева (проверю руками)</option>
-            <option value="send">Сразу отправлять агенту после моего «поехали»</option>
+            <option value="draft">{tr("settingsSendModeDraft")}</option>
+            <option value="send">{tr("settingsSendModeSend")}</option>
           </select>
         </div>
 
         <div className="pe-field-row">
-          <label className="pe-label" htmlFor="pe-ctx-limit">Глубина чтения основного чата</label>
+          <label className="pe-label" htmlFor="pe-ctx-limit">{tr("settingsCtxLimitLabel")}</label>
           <select
             id="pe-ctx-limit"
             className="pe-select"
@@ -369,11 +409,11 @@ export function ProfiSettingsSection() {
             disabled={saving}
             onChange={(e) => void savePatch({ contextMessagesLimit: Number(e.target.value) })}
           >
-            <option value={5}>5 последних сообщений</option>
-            <option value={12}>12 последних сообщений (по умолчанию)</option>
-            <option value={25}>25 последних сообщений</option>
-            <option value={50}>50 последних сообщений</option>
-            <option value={100}>Все сообщения со страницы (до 100)</option>
+            <option value={5}>{tr("settingsCtx5")}</option>
+            <option value={12}>{tr("settingsCtx12")}</option>
+            <option value={25}>{tr("settingsCtx25")}</option>
+            <option value={50}>{tr("settingsCtx50")}</option>
+            <option value={100}>{tr("settingsCtx100")}</option>
           </select>
         </div>
       </div>

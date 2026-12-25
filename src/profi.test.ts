@@ -40,6 +40,7 @@ import {
   wrapMockupHtml,
   type LiveComposerLike,
 } from "./live-draft.ts";
+import { formatLineUnit, resolveLocale, t } from "./modules/i18n/index.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
 import {
   buildDraftCritiquePrompt,
@@ -1554,4 +1555,32 @@ test("server.ts integration: Pre-Flight Scout pre-warms rubric, injects profile+
   } finally {
     host.cleanup();
   }
+});
+
+test("i18n resolves EN/RU locales, interpolates variables, and localizes smart actions", () => {
+  assert.equal(resolveLocale("en"), "en");
+  assert.equal(resolveLocale("ru"), "ru");
+  assert.equal(t("tabRoles", {}, "en"), "Roles");
+  assert.equal(t("tabRoles", {}, "ru"), "Роли");
+  assert.equal(t("masteryCount", { mastered: 3, total: 10 }, "en"), "3/10 mastered");
+  assert.equal(t("masteryCount", { mastered: 3, total: 10 }, "ru"), "3/10 освоено");
+  assert.equal(formatLineUnit(1, "en"), "line");
+  assert.equal(formatLineUnit(3, "en"), "lines");
+  assert.equal(formatLineUnit(1, "ru"), "строка");
+  assert.equal(formatLineUnit(3, "ru"), "строки");
+  assert.equal(formatLineUnit(5, "ru"), "строк");
+
+  const enAction = buildSmartPullAction({
+    mainThreadId: "thr_1",
+    mainDraftText: "fix auth timeout",
+    locale: "en",
+  });
+  assert.equal(enAction.quickLabel, "✨ Chat + left draft");
+  assert.ok(enAction.prompt.includes("profi_read_main_thread"));
+  assert.ok(enAction.prompt.includes("fix auth timeout"));
+
+  const enPrefs = normalizePrefs({ uiLocale: "en" });
+  assert.equal(enPrefs.uiLocale, "en");
+  const fallbackPrefs = normalizePrefs({ uiLocale: "de" });
+  assert.equal(fallbackPrefs.uiLocale, "auto");
 });
