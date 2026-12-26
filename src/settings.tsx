@@ -130,6 +130,35 @@ export function ProfiSettingsSection() {
     prefs.glossaryReasoningLevel,
     providersState.providers,
   ]);
+
+  const isCopilotCustom = Boolean(prefs.copilotProviderId && prefs.copilotModel);
+  const copilotPickerValue: ExperimentalProviderModelPickerValue | null = useMemo(() => {
+    const providerId =
+      prefs.copilotProviderId ||
+      prefs.glossaryProviderId ||
+      bbDefaultSelection?.providerId ||
+      providersState.providers[0]?.id ||
+      "";
+    if (!providerId) return null;
+    const model =
+      prefs.copilotModel ||
+      (prefs.copilotProviderId
+        ? ""
+        : prefs.glossaryModel || (prefs.glossaryProviderId ? "" : bbDefaultSelection?.model || ""));
+    const reasoningLevel = (prefs.copilotReasoningLevel ||
+      prefs.glossaryReasoningLevel ||
+      "low") as ExperimentalProviderModelPickerValue["reasoningLevel"];
+    return { providerId, model, reasoningLevel };
+  }, [
+    bbDefaultSelection,
+    prefs.copilotModel,
+    prefs.copilotProviderId,
+    prefs.copilotReasoningLevel,
+    prefs.glossaryModel,
+    prefs.glossaryProviderId,
+    prefs.glossaryReasoningLevel,
+    providersState.providers,
+  ]);
   const useManualKeyInput = setup ? !setup.envCatalogAvailable || !prefs.geminiKeyCatalog : false;
 
   const langOptions: { id: UiLocalePref; label: string }[] = [
@@ -234,6 +263,48 @@ export function ProfiSettingsSection() {
             </button>
           ) : (
             <span className="pe-sync-pill">{tr("settingsDisabledFastPill")}</span>
+          )}
+        </div>
+      </div>
+
+      <div className="pe-settings-block">
+        <div className="pe-settings-h">{tr("settings.copilotModelTitle")}</div>
+        <p className="pe-settings-hint">{tr("settings.copilotModelDesc")}</p>
+
+        <div className="pe-picker-row">
+          {copilotPickerValue ? (
+            <ProviderModelPicker
+              value={copilotPickerValue}
+              disabled={saving}
+              onChange={(next) =>
+                void savePatch({
+                  copilotProviderId: next.providerId,
+                  copilotModel: next.model,
+                  copilotReasoningLevel: next.reasoningLevel || "low",
+                })
+              }
+            />
+          ) : (
+            <span className="pe-settings-hint">{tr("settingsLoadingModels")}</span>
+          )}
+
+          {isCopilotCustom ? (
+            <button
+              type="button"
+              className="pe-link-btn"
+              disabled={saving}
+              onClick={() =>
+                void savePatch({
+                  copilotProviderId: "",
+                  copilotModel: "",
+                  copilotReasoningLevel: "low",
+                })
+              }
+            >
+              {tr("settings.copilotModelInherit")}
+            </button>
+          ) : (
+            <span className="pe-sync-pill">{tr("settings.copilotModelInherit")}</span>
           )}
         </div>
       </div>

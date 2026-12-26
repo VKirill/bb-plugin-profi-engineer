@@ -27,6 +27,8 @@ import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
 import { SidebarHeaderBar, type SidebarTabId } from "./src/modules/companion/ui/SidebarHeaderBar";
+import { CopilotModeSwitcher } from "./src/modules/copilot/ui/CopilotModeSwitcher";
+import { WatchComposerBanner } from "./src/modules/copilot/ui/WatchComposerBanner";
 import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
 import {
   composerBridge,
@@ -651,6 +653,14 @@ function ProfiEngineerSidebar(props: {
         settingsOpen={settingsOpen}
         onOpenSettings={() => setSettingsOpen(true)}
         tr={tr}
+        modeSwitcherSlot={
+          props.mainThreadId ? (
+            <CopilotModeSwitcher
+              scopeKey={`thread:${props.mainThreadId}`}
+              mainThreadId={props.mainThreadId}
+            />
+          ) : undefined
+        }
       />
 
       {isCallOpen && (
@@ -1161,6 +1171,12 @@ export default definePluginApp((app) => {
         panel.toggleTab({ tab: { id: TAB_ID, context: { kind: "thread" }, availability: "fixed" } });
       },
     }),
+  });
+
+  app.composer.customize({
+    id: "profi-engineer-watch-banner",
+    scopes: ["thread"],
+    banners: [{ id: "watch-hint-banner", chrome: "bare", component: WatchComposerBanner }],
   });
 
   app.composer.customize({

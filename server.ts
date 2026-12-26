@@ -44,6 +44,11 @@ import {
   formatMessagesForContext,
   unwrapMetadata,
 } from "./src/modules/companion/index.ts";
+import {
+  buildWatchWorkerInstructions,
+} from "./src/modules/copilot/index.ts";
+import { createCopilotRepository } from "./src/modules/copilot/server/repositories/copilot-repository.ts";
+import { createWatchObserverService } from "./src/modules/copilot/server/services/watch-observer-service.ts";
 import { filterPrompts } from "./src/modules/prompts/index.ts";
 import { createPromptsRepository } from "./src/modules/prompts/server/repositories/prompts-repository.ts";
 import {
@@ -162,6 +167,14 @@ export default async function plugin(bb: BbPluginApi) {
   const mainThreadReader = createMainThreadReader(bb);
   const companionRepo = createCompanionRepository(bb);
   const workerRunner = createBackgroundWorkerRunner(bb);
+  const copilotRepo = createCopilotRepository(bb);
+  const watchObserver = createWatchObserverService({
+    bb,
+    copilotRepo,
+    workerRunner,
+    mainThreadReader,
+    getPrefs: () => readPrefs(),
+  });
   bb.log.debug("[server] Initialized unified background worker runner");
 
   bb.onDispose(() => {
@@ -632,7 +645,15 @@ export default async function plugin(bb: BbPluginApi) {
 
   if (bb.events && typeof bb.events.on === "function") {
     bb.events.on("thread.idle", (payload) => {
-      void workerRunner.handleThreadIdle(payload.thread.id, payload.lastAssistantText ?? null);
+      void (async () => {
+        const handled = await workerRunner.handleThreadIdle(
+          payload.thread.id,
+          payload.lastAssistantText ?? null,
+        );
+        if (!handled) {
+          await watchObserver.onLeftThreadIdle(payload);
+        }
+      })();
     });
     bb.events.on("thread.failed", (payload) => {
       const errorMessage =
@@ -640,6 +661,18 @@ export default async function plugin(bb: BbPluginApi) {
           ? String((payload as unknown as { error?: unknown }).error)
           : null;
       void workerRunner.handleThreadFailed(payload.thread.id, errorMessage);
+    });
+    bb.events.on("thread.active", (payload) => {
+      const threadId = payload?.thread?.id;
+      if (typeof threadId === "string" && threadId) {
+        void watchObserver.onLeftThreadActivity(threadId);
+      }
+    });
+    bb.events.on("message.dispatched", (payload) => {
+      const threadId = payload?.entry?.threadId;
+      if (typeof threadId === "string" && threadId) {
+        void watchObserver.onLeftThreadActivity(threadId);
+      }
     });
   }
 
@@ -1853,6 +1886,13 @@ export default async function plugin(bb: BbPluginApi) {
       getCachedPersona: (scopeKey) => personaCache.get(scopeKey) ?? null,
       getCachedPrefs: () => cachedPrefs,
       getCachedGlossary: () => cachedGlossary,
+      extraWorkerRoles: {
+        "profi-copilot-watcher": () => ({
+          instructions: buildWatchWorkerInstructions(),
+          tools: [],
+          skills: [],
+        }),
+      },
     }),
   );
 
@@ -1880,6 +1920,9 @@ export default async function plugin(bb: BbPluginApi) {
         glossaryProviderId: patch.glossaryProviderId ?? prev.glossaryProviderId,
         glossaryModel: patch.glossaryModel ?? prev.glossaryModel,
         glossaryReasoningLevel: patch.glossaryReasoningLevel ?? prev.glossaryReasoningLevel,
+        copilotProviderId: patch.copilotProviderId ?? prev.copilotProviderId,
+        copilotModel: patch.copilotModel ?? prev.copilotModel,
+        copilotReasoningLevel: patch.copilotReasoningLevel ?? prev.copilotReasoningLevel,
         userProfile: patch.userProfile ?? prev.userProfile,
         geminiKeyCatalog:
           patch.manualGeminiKey && patch.manualGeminiKey.trim()
@@ -1894,6 +1937,15 @@ export default async function plugin(bb: BbPluginApi) {
       };
       await bb.storage.kv.set(PREFS_KEY, merged);
       cachedPrefs = normalizePrefs(merged, Boolean(readManualSecret(bb)));
+      if (
+        patch.copilotProviderId !== undefined ||
+        patch.copilotModel !== undefined ||
+        patch.copilotReasoningLevel !== undefined
+      ) {
+        bb.log.debug(
+          `[prefs] copilot observer model updated: provider=${cachedPrefs.copilotProviderId || "(inherit)"} model=${cachedPrefs.copilotModel || "(inherit)"} reasoning=${cachedPrefs.copilotReasoningLevel}`,
+        );
+      }
       bb.rpc.experimental_invalidate(keyChanged ? ["prefs", "setup"] : ["prefs"]);
       bb.realtime.publish(PREFS_CHANGED_EVENT, { global: true });
       return cachedPrefs;
@@ -2358,5 +2410,19 @@ export default async function plugin(bb: BbPluginApi) {
     recordPromptUse: async ({ id }) => ({
       ok: await promptsRepo.recordUse(id),
     }),
+
+    getCopilotState: ({ scopeKey }) => copilotRepo.getState(scopeKey),
+
+    setCopilotMode: async ({ scopeKey, mode }) => {
+      if (mode !== "watch") {
+        await watchObserver.cancelForScope(scopeKey, "mode-changed");
+      }
+      return copilotRepo.setMode(scopeKey, mode);
+    },
+
+    dismissCopilotHint: ({ scopeKey, hintId }) => copilotRepo.dismissHint(scopeKey, hintId),
+
+    checkCopilotDraft: ({ scopeKey, mainThreadId, draftText, locale }) =>
+      watchObserver.checkDraft({ scopeKey, mainThreadId, draftText, locale }),
   });
 }

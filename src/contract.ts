@@ -6,6 +6,7 @@ export const COMPANION_CHANGED_EVENT = "companion-changed";
 export const GLOSSARY_CHANGED_EVENT = "glossary-changed";
 export const PERSONA_CHANGED_EVENT = "persona-changed";
 export const PROMPTS_CHANGED_EVENT = "prompts-changed";
+export const COPILOT_CHANGED_EVENT = "profi:copilot-changed";
 
 const personaLensSchema = z.object({
   mode: z.enum(["auto", "manual"]),
@@ -87,6 +88,9 @@ const prefsSchema = z.object({
   glossaryProviderId: z.string(),
   glossaryModel: z.string(),
   glossaryReasoningLevel: z.string(),
+  copilotProviderId: z.string(),
+  copilotModel: z.string(),
+  copilotReasoningLevel: z.string(),
   userProfile: z.string(),
   geminiKeyCatalog: z.string(),
   hasManualGeminiKey: z.boolean(),
@@ -184,6 +188,72 @@ const companionSummarySchema = z.object({
   isActive: z.boolean(),
 });
 
+const copilotModeSchema = z.enum(["off", "watch", "lead"]);
+
+const copilotHintKindSchema = z.enum(["risk", "correction", "tip"]);
+
+const copilotHintSchema = z.object({
+  id: z.string(),
+  kind: copilotHintKindSchema,
+  message: z.string(),
+  suggestedPrompt: z.string().optional(),
+  fingerprint: z.string(),
+  createdAt: z.number(),
+  source: z.enum(["idle", "draft-check"]),
+  turnKey: z.string().optional(),
+});
+
+const leadStageSchema = z.enum(["explore", "plan", "improve", "implement", "verify", "commit"]);
+
+const copilotRouteSchema = z.enum(["self", "left-thread", "new-thread", "handoff"]);
+
+const copilotProposalStatusSchema = z.enum([
+  "pending",
+  "launching",
+  "running",
+  "completed",
+  "failed",
+  "rejected",
+]);
+
+const copilotProposalSchema = z.object({
+  id: z.string(),
+  scopeKey: z.string(),
+  mainThreadId: z.string().optional(),
+  route: copilotRouteSchema,
+  stage: leadStageSchema,
+  reason: z.string(),
+  prompt: z.string().optional(),
+  planPath: z.string().optional(),
+  planTitle: z.string().optional(),
+  status: copilotProposalStatusSchema,
+  targetThreadId: z.string().optional(),
+  handoffTaskId: z.string().optional(),
+  summary: z.string().optional(),
+  error: z.string().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const leadCycleStateSchema = z.object({
+  currentStage: leadStageSchema,
+  completedStages: z.array(leadStageSchema),
+  updatedAt: z.number(),
+});
+
+const copilotStateSchema = z.object({
+  scopeKey: z.string(),
+  mode: copilotModeSchema,
+  activeHint: copilotHintSchema.nullable(),
+  seenFingerprints: z.array(z.string()),
+  lastCheckedTurnKey: z.string().optional(),
+  checking: z.boolean().optional(),
+  leadCycle: leadCycleStateSchema.optional(),
+  proposals: z.array(copilotProposalSchema).optional(),
+  aifChatAvailable: z.boolean().optional(),
+  updatedAt: z.number(),
+});
+
 export const rpcContract = defineRpcContract({
   getPrefs: {
     input: z.object({}),
@@ -198,6 +268,9 @@ export const rpcContract = defineRpcContract({
       glossaryProviderId: z.string().optional(),
       glossaryModel: z.string().optional(),
       glossaryReasoningLevel: z.string().optional(),
+      copilotProviderId: z.string().optional(),
+      copilotModel: z.string().optional(),
+      copilotReasoningLevel: z.string().optional(),
       userProfile: z.string().optional(),
       geminiKeyCatalog: z.string().optional(),
       manualGeminiKey: z.string().optional(),
@@ -489,5 +562,40 @@ export const rpcContract = defineRpcContract({
       id: z.string().min(1),
     }),
     output: z.object({ ok: z.boolean() }),
+  },
+  getCopilotState: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+    }),
+    output: copilotStateSchema,
+    tags: ({ scopeKey }) => ["copilot", `copilot:${scopeKey}`],
+  },
+  setCopilotMode: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+      mode: copilotModeSchema,
+      mainThreadId: z.string().optional(),
+    }),
+    output: copilotStateSchema,
+  },
+  dismissCopilotHint: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+      hintId: z.string().optional(),
+    }),
+    output: copilotStateSchema,
+  },
+  checkCopilotDraft: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+      mainThreadId: z.string().min(1),
+      draftText: z.string().min(1).max(16000),
+      locale: z.enum(["en", "ru"]).optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      state: copilotStateSchema,
+      error: z.string().optional(),
+    }),
   },
 });

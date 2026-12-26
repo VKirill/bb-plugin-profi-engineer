@@ -2763,3 +2763,295 @@
     flex-direction: column;
   }
 }
+
+/* ==================== Copilot ("Nearby") Mode Switcher ==================== */
+
+.pe-copilot-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+  background: rgba(128, 128, 128, 0.04);
+  flex-shrink: 0;
+}
+
+.pe-copilot-label {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.72;
+  white-space: nowrap;
+}
+
+.pe-copilot-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--muted, rgba(128, 128, 128, 0.14));
+}
+
+.pe-copilot-seg-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.76;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, opacity 0.14s, color 0.14s, box-shadow 0.14s;
+}
+
+.pe-copilot-seg-btn:hover:not(:disabled) {
+  opacity: 1;
+}
+
+.pe-copilot-seg-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.pe-copilot-seg-btn.active {
+  opacity: 1;
+  background: var(--background, #ffffff);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.pe-copilot-seg-btn.mode-watch.active {
+  color: #059669;
+}
+
+.dark .pe-copilot-seg-btn.mode-watch.active {
+  color: #34d399;
+}
+
+.pe-copilot-seg-btn.mode-lead.active {
+  color: #4f46e5;
+}
+
+.dark .pe-copilot-seg-btn.mode-lead.active {
+  color: #a5b4fc;
+}
+
+.pe-copilot-error {
+  font-size: 11px;
+  color: #ef4444;
+  line-height: 1.3;
+}
+
+.dark .pe-copilot-error {
+  color: #f87171;
+}
+
+@container pe-shell (max-width: 360px) {
+  .pe-copilot-bar {
+    padding: 5px 10px;
+    gap: 4px 6px;
+  }
+
+  .pe-copilot-label {
+    display: none;
+  }
+
+  .pe-copilot-seg {
+    flex: 1;
+    justify-content: space-between;
+  }
+
+  .pe-copilot-seg-btn {
+    flex: 1;
+    text-align: center;
+    padding: 3px 6px;
+  }
+}
+
+/* ==================== Watch Mode Left-Composer Banner ==================== */
+
+.pe-watch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
+  background: var(--card, rgba(128, 128, 128, 0.06));
+  color: var(--foreground, inherit);
+  font-size: 12px;
+  line-height: 1.38;
+}
+
+.pe-watch-banner-idle {
+  justify-content: flex-start;
+  padding: 4px 8px;
+  gap: 8px;
+}
+
+.pe-watch-banner-hint.kind-risk {
+  border-color: rgba(239, 68, 68, 0.34);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.pe-watch-banner-hint.kind-correction {
+  border-color: rgba(245, 158, 11, 0.36);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.pe-watch-banner-hint.kind-tip {
+  border-color: rgba(16, 185, 129, 0.34);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.pe-watch-hint-body {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.pe-watch-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pe-watch-kind-pill.kind-risk {
+  background: rgba(239, 68, 68, 0.16);
+  color: #dc2626;
+}
+
+.dark .pe-watch-kind-pill.kind-risk {
+  color: #f87171;
+}
+
+.pe-watch-kind-pill.kind-correction {
+  background: rgba(245, 158, 11, 0.18);
+  color: #b45309;
+}
+
+.dark .pe-watch-kind-pill.kind-correction {
+  color: #fbbf24;
+}
+
+.pe-watch-kind-pill.kind-tip {
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+
+.dark .pe-watch-kind-pill.kind-tip {
+  color: #34d399;
+}
+
+.pe-watch-msg {
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.pe-watch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.pe-watch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+  background: var(--background, transparent);
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, border-color 0.14s, opacity 0.14s;
+}
+
+.pe-watch-btn:hover:not(:disabled) {
+  background: rgba(128, 128, 128, 0.12);
+}
+
+.pe-watch-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.pe-watch-btn-primary {
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.dark .pe-watch-btn-primary {
+  color: #34d399;
+}
+
+.pe-watch-btn-primary:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.24);
+}
+
+.pe-watch-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  opacity: 0.72;
+}
+
+.pe-watch-btn-ghost:hover:not(:disabled) {
+  opacity: 1;
+  background: rgba(128, 128, 128, 0.12);
+}
+
+.pe-watch-check-btn {
+  border-color: rgba(16, 185, 129, 0.36);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.pe-watch-check-btn:hover:not(:disabled) {
+  border-color: rgba(16, 185, 129, 0.56);
+  background: rgba(16, 185, 129, 0.16);
+}
+
+.pe-watch-status {
+  font-size: 11.5px;
+  opacity: 0.78;
+}
+
+.pe-watch-error {
+  font-size: 11.5px;
+  color: #dc2626;
+}
+
+.dark .pe-watch-error {
+  color: #f87171;
+}
+
+@media (max-width: 600px) {
+  .pe-watch-banner {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .pe-watch-actions {
+    width: 100%;
+  }
+}

@@ -23,6 +23,12 @@ export interface ProfiPrefs {
   glossaryModel: string;
   /** Reasoning level for the async glossary extractor (defaults to "low" when enabled). */
   glossaryReasoningLevel: string;
+  /** Optional fast observer model provider for Copilot Watch mode (empty = inherit glossary fast model). */
+  copilotProviderId: string;
+  /** Optional fast observer model ID for Copilot Watch mode (empty = inherit glossary fast model). */
+  copilotModel: string;
+  /** Reasoning level for the Copilot Watch observer model (defaults to "low"). */
+  copilotReasoningLevel: string;
   /** Persistent user profile injected into every session (who you are, preferred explanation style, non-negotiables). */
   userProfile: string;
   /** Env Catalog secret name for Gemini API key (used for Live Voice + TTS). */
@@ -50,6 +56,9 @@ export const DEFAULT_PREFS: ProfiPrefs = {
   glossaryProviderId: "",
   glossaryModel: "",
   glossaryReasoningLevel: "low",
+  copilotProviderId: "",
+  copilotModel: "",
+  copilotReasoningLevel: "low",
   userProfile: "",
   geminiKeyCatalog: "GEMINI_API_KEY_AISTUDIO",
   hasManualGeminiKey: false,
@@ -93,6 +102,14 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
     typeof src.glossaryReasoningLevel === "string" && src.glossaryReasoningLevel.trim()
       ? src.glossaryReasoningLevel.trim()
       : DEFAULT_PREFS.glossaryReasoningLevel;
+  const copilotProviderId =
+    typeof src.copilotProviderId === "string" ? src.copilotProviderId.trim() : DEFAULT_PREFS.copilotProviderId;
+  const copilotModel =
+    typeof src.copilotModel === "string" ? src.copilotModel.trim() : DEFAULT_PREFS.copilotModel;
+  const copilotReasoningLevel =
+    typeof src.copilotReasoningLevel === "string" && src.copilotReasoningLevel.trim()
+      ? src.copilotReasoningLevel.trim()
+      : DEFAULT_PREFS.copilotReasoningLevel;
   const userProfile =
     typeof src.userProfile === "string" ? src.userProfile.trim().slice(0, 600) : DEFAULT_PREFS.userProfile;
   const geminiKeyCatalog =
@@ -125,6 +142,9 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
     glossaryProviderId,
     glossaryModel,
     glossaryReasoningLevel,
+    copilotProviderId,
+    copilotModel,
+    copilotReasoningLevel,
     userProfile,
     geminiKeyCatalog,
     hasManualGeminiKey: hasManualKey,

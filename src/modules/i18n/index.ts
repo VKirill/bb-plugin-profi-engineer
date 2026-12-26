@@ -299,6 +299,31 @@ const en = {
   composerOpenProfiActiveTitle: "Open active Profi Engineer chat",
   overlayCloseLabel: "Hide",
   overlayCloseAria: "Close Profi Engineer panel",
+
+  // Copilot ("Nearby") modes, Watch hints & Settings observer picker
+  "copilot.mode.off": "Off",
+  "copilot.mode.watch": "Watch",
+  "copilot.mode.lead": "Lead",
+  "copilot.mode.label": "Nearby mode",
+  "copilot.mode.hint.off": "Quiet — only responds when you ask",
+  "copilot.mode.hint.watch": "Silently observes the main thread and warns about real risks or mistakes",
+  "copilot.mode.hint.lead": "Coordinates stages, checks, and next steps with your confirmation",
+  "copilot.hint.kind.risk": "Risk",
+  "copilot.hint.kind.correction": "Correction",
+  "copilot.hint.kind.tip": "Tip",
+  "copilot.watch.insert": "Insert",
+  "copilot.watch.discuss": "Discuss on right",
+  "copilot.watch.dismiss": "Dismiss",
+  "copilot.watch.checkBeforeSend": "Check before sending",
+  "copilot.watch.checking": "Checking…",
+  "copilot.watch.emptyDraft": "Type a draft first",
+  "copilot.watch.noIssues": "Looks good — no issues found",
+  "copilot.watch.noFastModel": "Choose a fast observer model in Settings",
+  "copilot.watch.error": "Could not check draft: {error}",
+  "settings.copilotModelTitle": "2b. Observer model («Nearby» Watch mode)",
+  "settings.copilotModelDesc":
+    "Optional fast model for Watch-mode checks on thread replies and drafts before sending. Inherits the fast background model above when unset.",
+  "settings.copilotModelInherit": "Inherit fast background model",
 } as const;
 
 export type I18nKey = keyof typeof en;
@@ -596,6 +621,30 @@ const ru: Record<I18nKey, string> = {
   composerOpenProfiActiveTitle: "Открыть чат Профи Инженера (есть активный диалог)",
   overlayCloseLabel: "Свернуть",
   overlayCloseAria: "Закрыть панель Профи Инженера",
+
+  "copilot.mode.off": "Выкл",
+  "copilot.mode.watch": "Слежу",
+  "copilot.mode.lead": "Веду",
+  "copilot.mode.label": "Режим «Рядом»",
+  "copilot.mode.hint.off": "Тихо — отвечает только по вашему запросу",
+  "copilot.mode.hint.watch": "Тихо следит за основным чатом и предупреждает о реальных рисках и ошибках",
+  "copilot.mode.hint.lead": "Ведёт по этапам, проверкам и следующим шагам с вашим подтверждением",
+  "copilot.hint.kind.risk": "Риск",
+  "copilot.hint.kind.correction": "Поправка",
+  "copilot.hint.kind.tip": "Совет",
+  "copilot.watch.insert": "Вставить",
+  "copilot.watch.discuss": "Обсудить справа",
+  "copilot.watch.dismiss": "Скрыть",
+  "copilot.watch.checkBeforeSend": "Проверить перед отправкой",
+  "copilot.watch.checking": "Проверяю…",
+  "copilot.watch.emptyDraft": "Сначала напишите черновик",
+  "copilot.watch.noIssues": "Всё хорошо — замечаний нет",
+  "copilot.watch.noFastModel": "Выберите быструю модель наблюдателя в Настройках",
+  "copilot.watch.error": "Не удалось проверить черновик: {error}",
+  "settings.copilotModelTitle": "2б. Модель наблюдателя (режим «Рядом» — Слежу)",
+  "settings.copilotModelDesc":
+    "Необязательная быстрая модель для проверок в режиме «Слежу» после ответов и перед отправкой черновика. Если не задана, используется быстрая фоновая модель выше.",
+  "settings.copilotModelInherit": "Как у фоновой модели выше",
 };
 
 const UI_LOCALE_CACHE_KEY = "profi-engineer:ui-locale:v1";
