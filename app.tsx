@@ -1270,6 +1270,20 @@ export default definePluginApp((app) => {
     id: "profi-engineer-auto-open",
     scopes: ["new-thread", "thread"],
     banners: [{ id: "auto-open-new-thread", chrome: "bare", component: ProfiAutoOpenWatcher }],
+    plusMenu: [
+      {
+        id: "open-profi-engineer",
+        label: t("plusMenuOpenEngineerLabel", {}, bootLocale),
+        icon: ICON_NAME,
+        description: t("plusMenuOpenEngineerDesc", {}, bootLocale),
+        disabled: (composer) => composer.key.includes(PROFI_DRAFT_KEY_PREFIX),
+        run: ({ composer, panel, navigate }) => {
+          if (composer.key.includes(PROFI_DRAFT_KEY_PREFIX)) return;
+          const target = resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX);
+          openNativeProfiSidebar(panel, navigate, target, composerBridge);
+        },
+      },
+    ],
     sendMenu: [
       {
         id: "send-to-profi-engineer",
