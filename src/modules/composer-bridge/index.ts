@@ -1,0 +1,18 @@
+export {
+  HANDOFF_TTL_MS,
+  PROFI_TAB_ID,
+  buildProfiTabRef,
+  composerBridge,
+  computeProfiScopeKey,
+  createComposerBridgeStore,
+  openProfiSurface,
+  resolveComposerTarget,
+  toggleProfiSurface,
+  type ComposerBridgeStore,
+  type ComposerLike,
+  type ComposerScopeLike,
+  type OverlayDrawerState,
+  type PanelControllerLike,
+  type PendingPromptHandoff,
+  type ProfiSurfaceTarget,
+} from "./models/bridge-state.ts";

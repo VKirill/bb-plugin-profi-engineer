@@ -291,6 +291,10 @@ const en = {
   voicePuck: "Puck — lively energetic male",
   voiceKore: "Kore — clear female",
   voiceAoede: "Aoede — soft female",
+  sendMenuToEngineerLabel: "To Engineer",
+  sendMenuToEngineerDesc: "Send draft to Profi Engineer on the right",
+  composerOpenProfiTitle: "Open Profi Engineer",
+  overlayCloseAria: "Close Profi Engineer panel",
 } as const;
 
 export type I18nKey = keyof typeof en;
@@ -580,6 +584,10 @@ const ru: Record<I18nKey, string> = {
   voicePuck: "Puck — живой энергичный мужской",
   voiceKore: "Kore — чёткий женский",
   voiceAoede: "Aoede — мягкий женский",
+  sendMenuToEngineerLabel: "Инженеру",
+  sendMenuToEngineerDesc: "Отправить черновик Профи Инженеру справа",
+  composerOpenProfiTitle: "Открыть Профи Инженера",
+  overlayCloseAria: "Закрыть панель Профи Инженера",
 };
 
 const UI_LOCALE_CACHE_KEY = "profi-engineer:ui-locale:v1";

@@ -2763,3 +2763,88 @@
     flex-direction: column;
   }
 }
+
+/* Composer action bar trigger button (🔥) */
+.pe-composer-trigger {
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.pe-composer-trigger:hover,
+.pe-composer-trigger:focus-visible {
+  background: rgba(249, 115, 22, 0.14);
+  border-color: rgba(249, 115, 22, 0.35);
+  outline: none;
+}
+
+.pe-composer-trigger-ico {
+  inline-size: 16px;
+  block-size: 16px;
+}
+
+/* Non-modal top-layer right drawer for plugin pages without a foreign side-panel slot (e.g. Проекты и разделы) */
+.pe-overlay-drawer {
+  inset-block: 0;
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+  inline-size: min(460px, 100dvw);
+  block-size: 100dvh;
+  max-inline-size: none;
+  max-block-size: none;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-inline-start: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.24));
+  background: var(--surface-primary, var(--bg-primary, Canvas));
+  color: var(--text-primary, CanvasText);
+  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.22);
+  overscroll-behavior: contain;
+}
+
+.pe-overlay-drawer:popover-open,
+.pe-overlay-drawer[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.pe-overlay-drawer-inner {
+  display: flex;
+  flex-direction: column;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+}
+
+.pe-overlay-drawer-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-block-end: 1px solid var(--border-subtle, rgba(128, 128, 128, 0.2));
+  background: var(--surface-secondary, rgba(128, 128, 128, 0.06));
+}
+
+.pe-overlay-drawer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.pe-overlay-drawer-body {
+  flex: 1;
+  min-block-size: 0;
+  display: flex;
+  flex-direction: column;
+}

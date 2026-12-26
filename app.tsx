@@ -27,6 +27,14 @@ import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
 import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
+import {
+  composerBridge,
+  computeProfiScopeKey,
+  openProfiSurface,
+  resolveComposerTarget,
+  toggleProfiSurface,
+} from "./src/modules/composer-bridge/index";
+import { ProfiOverlayDrawer } from "./src/modules/composer-bridge/ui/ProfiOverlayDrawer";
 import { PersonaPassportPopover } from "./src/modules/session-brief/ui/PersonaPassportPopover";
 import { RolesCatalogTab } from "./src/modules/session-brief/ui/RolesCatalogTab";
 import {
@@ -120,9 +128,7 @@ function ProfiEngineerSidebar(props: {
   const rpc = useRpc<typeof rpcContract>();
   const composers = useComposers();
 
-  const scopeKey = props.mainThreadId
-    ? `thread:${props.mainThreadId}`
-    : `new-thread:${props.projectId ?? "personal"}`;
+  const scopeKey = computeProfiScopeKey(props.mainThreadId, props.projectId);
 
   // Native BB query cache: instant on reopen, shared across mounts, auto-invalidated by server tags.
   const companionQuery = experimental_useRpcQuery({
@@ -161,6 +167,8 @@ function ProfiEngineerSidebar(props: {
   const [activeTab, setActiveTab] = useState<"chat" | "prompts" | "roles" | "glossary">("chat");
   const [personaOpen, setPersonaOpen] = useState(false);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
+  startingRef.current = starting;
   const [pulling, setPulling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -310,9 +318,10 @@ function ProfiEngineerSidebar(props: {
   }, [settingsOpen]);
 
   const launchCompanionFromChip = useCallback(
-    async (text: string, opts?: { fresh?: boolean }) => {
+    async (text: string, opts?: { fresh?: boolean }): Promise<boolean> => {
       const clean = text.trim();
-      if (!clean || starting) return;
+      if (!clean || startingRef.current) return false;
+      startingRef.current = true;
       setStarting(true);
       setStartError(null);
       try {
@@ -329,14 +338,32 @@ function ProfiEngineerSidebar(props: {
         writeCachedCompanion(scopeKey, res.companionThreadId);
         setLocalOverride({ scopeKey, threadId: res.companionThreadId });
         setActiveTab("chat");
+        return true;
       } catch (err) {
         setStartError(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
+        startingRef.current = false;
         setStarting(false);
       }
     },
-    [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey, starting],
+    [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey],
   );
+
+  // Consume prompts sent via the left composer's Send dropdown ("Инженеру") as soon as this panel mounts or updates.
+  useEffect(() => {
+    const drain = () => {
+      if (startingRef.current) return;
+      const handoff = composerBridge.consumePromptHandoff(scopeKey);
+      if (!handoff) return;
+      setActiveTab("chat");
+      void launchCompanionFromChip(handoff.text).then((ok) => {
+        if (ok) handoff.clearSource?.();
+      });
+    };
+    drain();
+    return composerBridge.subscribeHandoff(drain);
+  }, [launchCompanionFromChip, scopeKey]);
 
   const handleNativeComposerSubmit = useCallback(
     async (request: NewThreadRequest) => {
@@ -857,7 +884,9 @@ function ProfiEngineerSidebar(props: {
           <PromptsLibraryTab
             mainComposer={mainComposer}
             hasActiveCompanion={Boolean(companionId)}
-            onSendToProfi={(promptText, opts) => launchCompanionFromChip(promptText, opts)}
+            onSendToProfi={async (promptText, opts) => {
+              await launchCompanionFromChip(promptText, opts);
+            }}
             onError={(msg) => setStartError(msg)}
           />
         </div>
@@ -1141,13 +1170,64 @@ function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
   const newComp = composers.find(
     (c) => c.scope.kind === "new-thread" && !c.key.includes(PROFI_DRAFT_KEY_PREFIX),
   );
-  const projectId = newComp?.selection?.projectId ?? props.projectId ?? page.projectId ?? null;
+  const projectId =
+    newComp?.selection?.projectId ??
+    (newComp?.scope.kind === "new-thread" ? newComp.scope.projectId : null) ??
+    props.projectId ??
+    page.projectId ??
+    null;
   return (
     <ProfiEngineerSidebar
       mainThreadId={null}
       projectId={projectId}
       sectionId={null}
       environmentId={null}
+    />
+  );
+}
+
+/** Compact 🔥 trigger button in the left composer action bar (works on root New Thread, threads, and plugin pages like Проекты и разделы). */
+function ProfiComposerActionButton() {
+  const composer = useComposer();
+  const panel = experimental_useAppPanel();
+  if (composer.key.includes(PROFI_DRAFT_KEY_PREFIX)) return null;
+  if (composer.scope.kind !== "new-thread" && composer.scope.kind !== "thread") return null;
+
+  const locale = resolveLocale(readCachedLocalePref() ?? "auto");
+  const label = t("composerOpenProfiTitle", {}, locale);
+
+  return (
+    <button
+      type="button"
+      className="pe-composer-trigger"
+      title={label}
+      aria-label={label}
+      onClick={() => {
+        const target = resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX);
+        toggleProfiSurface(panel, target, composerBridge);
+      }}
+    >
+      <ProfiEngineerIcon className="pe-composer-trigger-ico" />
+    </button>
+  );
+}
+
+/** Fallback non-modal right drawer for plugin pages (e.g. Проекты и разделы) where BB does not host foreign side-panel tabs. */
+function ProfiOverlayHost() {
+  const locale = resolveLocale(readCachedLocalePref() ?? "auto");
+  return (
+    <ProfiOverlayDrawer
+      title={t("pluginTitle", {}, locale)}
+      closeAriaLabel={t("overlayCloseAria", {}, locale)}
+      icon={<ProfiEngineerIcon className="pe-topbar-icon" />}
+      renderContent={(state) => (
+        <ProfiEngineerSidebar
+          mainThreadId={state.mainThreadId}
+          projectId={state.projectId}
+          sectionId={state.sectionId}
+          environmentId={state.environmentId}
+        />
+      )}
     />
   );
 }
@@ -1173,7 +1253,7 @@ function ProfiAutoOpenWatcher() {
     }
     autoOpenedRef.current = true;
     panel.openTab({
-      tab: { id: TAB_ID, context: { kind: "thread" }, availability: "fixed" },
+      tab: { id: TAB_ID, context: { kind: "thread" }, availability: "action" },
     });
   }, [panel, prefsQuery.data?.autoOpenOnNewThread, shouldCheck]);
 
@@ -1181,6 +1261,8 @@ function ProfiAutoOpenWatcher() {
 }
 
 export default definePluginApp((app) => {
+  const bootLocale = resolveLocale(readCachedLocalePref() ?? "auto");
+
   app.experimental_icons.register({
     name: ICON_NAME,
     component: ProfiEngineerIcon,
@@ -1204,6 +1286,11 @@ export default definePluginApp((app) => {
     component: NewThreadProfiPanel,
   });
 
+  app.slots.experimental_appOverlay({
+    id: "profi-engineer-drawer",
+    component: ProfiOverlayHost,
+  });
+
   app.slots.experimental_threadAction({
     id: "open-profi-engineer",
     title: "Профи Инженер",
@@ -1222,8 +1309,38 @@ export default definePluginApp((app) => {
 
   app.composer.customize({
     id: "profi-engineer-auto-open",
-    scopes: ["new-thread"],
+    scopes: ["new-thread", "thread"],
+    actions: [{ id: "profi-open", component: ProfiComposerActionButton }],
     banners: [{ id: "auto-open-new-thread", chrome: "bare", component: ProfiAutoOpenWatcher }],
+    sendMenu: [
+      {
+        id: "send-to-profi-engineer",
+        label: t("sendMenuToEngineerLabel", {}, bootLocale),
+        icon: ICON_NAME,
+        description: t("sendMenuToEngineerDesc", {}, bootLocale),
+        disabled: (composer) =>
+          composer.isEmpty || composer.key.includes(PROFI_DRAFT_KEY_PREFIX),
+        run: ({ composer, panel }) => {
+          const text = composer.text.trim();
+          if (!text || composer.key.includes(PROFI_DRAFT_KEY_PREFIX)) return;
+          const target = resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX);
+          composerBridge.queuePromptHandoff({
+            scopeKey: target.scopeKey,
+            text,
+            clearSource: () => {
+              try {
+                if (composer.text.trim() === text) {
+                  composer.replace({ text: "", mentions: [] });
+                }
+              } catch {
+                // composer unmounted or unavailable
+              }
+            },
+          });
+          openProfiSurface(panel, target, composerBridge);
+        },
+      },
+    ],
   });
 
   app.slots.messageDirective({

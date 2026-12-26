@@ -36,6 +36,15 @@ import {
   parseScoutOutput,
 } from "./modules/session-brief/index.ts";
 import {
+  HANDOFF_TTL_MS,
+  buildProfiTabRef,
+  computeProfiScopeKey,
+  createComposerBridgeStore,
+  openProfiSurface,
+  resolveComposerTarget,
+  toggleProfiSurface,
+} from "./modules/composer-bridge/index.ts";
+import {
   applyAiDraftToComposer,
   createInitialLiveDraftState,
   reconcileDraftStateWithComposer,
@@ -2130,4 +2139,89 @@ test("server.ts integration: prompts library RPC, agent tools, and startCompanio
   } finally {
     host.cleanup();
   }
+});
+
+test("composer-bridge resolves scopes, queues handoffs with TTL, and falls back to overlay when native panel rejects", () => {
+  // 1. Scope resolution for new-thread, thread, and own profi composer
+  const newTarget = resolveComposerTarget(
+    {
+      key: "new-thread:root",
+      scope: { kind: "new-thread", projectId: "proj_fallback" },
+      selection: { projectId: "proj_selected" },
+    },
+    "profi-engineer:",
+  );
+  assert.equal(newTarget.scopeKey, "new-thread:proj_selected");
+  assert.equal(newTarget.mainThreadId, null);
+  assert.equal(newTarget.projectId, "proj_selected");
+  assert.equal(newTarget.isOwnProfiComposer, false);
+
+  const threadTarget = resolveComposerTarget(
+    {
+      key: "thread:thr_123",
+      scope: { kind: "thread", threadId: "thr_123", projectId: "proj_a", environmentId: "env_1" },
+    },
+    "profi-engineer:",
+  );
+  assert.equal(threadTarget.scopeKey, computeProfiScopeKey("thr_123", "proj_a"));
+  assert.equal(threadTarget.environmentId, "env_1");
+
+  const ownTarget = resolveComposerTarget(
+    { key: "profi-engineer:thread:thr_123", scope: { kind: "new-thread", projectId: "proj_a" } },
+    "profi-engineer:",
+  );
+  assert.equal(ownTarget.isOwnProfiComposer, true);
+
+  // 2. Tab refs use "action" for new-thread and "fixed" for existing thread
+  assert.equal(buildProfiTabRef(null).availability, "action");
+  assert.equal(buildProfiTabRef("thr_123").availability, "fixed");
+
+  // 3. Handoff queue matches scopeKey, consumes once, and expires after TTL
+  const store = createComposerBridgeStore();
+  let notified = 0;
+  const unsub = store.subscribeHandoff(() => {
+    notified += 1;
+  });
+  const queued = store.queuePromptHandoff({
+    scopeKey: "new-thread:proj_selected",
+    text: "  Сделай кнопку отправки инженеру  ",
+    now: 1000,
+  });
+  assert.ok(queued);
+  assert.equal(notified, 1);
+  assert.equal(store.consumePromptHandoff("new-thread:other", 1050), null);
+  const consumed = store.consumePromptHandoff("new-thread:proj_selected", 1100);
+  assert.equal(consumed?.text, "Сделай кнопку отправки инженеру");
+  assert.equal(store.consumePromptHandoff("new-thread:proj_selected", 1200), null);
+
+  store.queuePromptHandoff({ scopeKey: "new-thread:proj_selected", text: "stale", now: 1000 });
+  assert.equal(
+    store.consumePromptHandoff("new-thread:proj_selected", 1000 + HANDOFF_TTL_MS + 1),
+    null,
+  );
+  unsub();
+
+  // 4. Native panel open succeeds -> overlay stays closed
+  const openedNative = openProfiSurface(
+    { openTab: ({ tab }) => tab.availability === "action" },
+    newTarget,
+    store,
+  );
+  assert.equal(openedNative, "native-panel");
+  assert.equal(store.getOverlayState().open, false);
+
+  // 5. Native panel rejects (e.g. Проекты и разделы nav-panel) -> opens fallback overlay drawer
+  const openedOverlay = openProfiSurface(
+    { openTab: () => false },
+    newTarget,
+    store,
+  );
+  assert.equal(openedOverlay, "overlay-drawer");
+  assert.equal(store.getOverlayState().open, true);
+  assert.equal(store.getOverlayState().projectId, "proj_selected");
+
+  // 6. Toggle while overlay is open closes it cleanly
+  const toggledClosed = toggleProfiSurface({ openTab: () => false, toggleTab: () => false }, newTarget, store);
+  assert.equal(toggledClosed, "closed-overlay");
+  assert.equal(store.getOverlayState().open, false);
 });
