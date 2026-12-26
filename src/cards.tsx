@@ -18,6 +18,7 @@ import {
 } from "./live-draft";
 import { formatLineUnit } from "./modules/i18n/index";
 import { useProfiLocale } from "./modules/i18n/ui/use-locale";
+import { RouteProposalCard } from "./modules/copilot/ui/RouteProposalCard";
 import { BUILTIN_SVGS } from "./visuals";
 
 interface LightboxItem {
@@ -154,7 +155,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   }, [card, selectedTerms]);
 
   const finalPrompt = useMemo(() => {
-    if (!card) return "";
+    if (!card || card.kind === "route-proposal") return "";
     if (card.kind === "style-gallery" && card.variants && card.variants.length > 0) {
       const chosen = card.variants[selectedVariantIdx] ?? card.variants[0];
       return chosen?.prompt ?? card.prompt ?? "";
@@ -607,6 +608,11 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
             <li key={i}>{w}</li>
           ))}
         </ul>
+      )}
+
+      {/* LEAD ROUTE PROPOSAL */}
+      {card.kind === "route-proposal" && card.proposal && (
+        <RouteProposalCard proposal={card.proposal} />
       )}
 
       {/* ON-DEMAND AUDIO EXPLAINER */}

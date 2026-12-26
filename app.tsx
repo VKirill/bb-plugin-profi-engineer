@@ -28,6 +28,7 @@ import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
 import { SidebarHeaderBar, type SidebarTabId } from "./src/modules/companion/ui/SidebarHeaderBar";
 import { CopilotModeSwitcher } from "./src/modules/copilot/ui/CopilotModeSwitcher";
+import { LeadProgressBar } from "./src/modules/copilot/ui/LeadProgressBar";
 import { WatchComposerBanner } from "./src/modules/copilot/ui/WatchComposerBanner";
 import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
 import {
@@ -659,6 +660,11 @@ function ProfiEngineerSidebar(props: {
               scopeKey={`thread:${props.mainThreadId}`}
               mainThreadId={props.mainThreadId}
             />
+          ) : undefined
+        }
+        progressSlot={
+          props.mainThreadId ? (
+            <LeadProgressBar scopeKey={`thread:${props.mainThreadId}`} />
           ) : undefined
         }
       />

@@ -10,8 +10,8 @@ Profi Engineer runs across two BB plugin runtimes declared in `package.json` (no
 
 | Runtime | Entry Point | Responsibilities |
 | --- | --- | --- |
-| **Server** | `server.ts` | 31 typed RPC methods (`rpcContract`), 5 companion agent tools, `/live-ws` Gemini Live WebSocket relay, `thread.idle`/`thread.failed` async glossary & Role Scout workers, KV persistence, Wikimedia image search, Gemini token/TTS adapters, `env-catalog` + `0600` secret resolution. |
-| **App (Browser)** | `app.tsx` | Registers BB UI slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`), hosts the 4-tab sidebar, live voice WebSocket/Audio/Screen client, and main-composer bridge. |
+| **Server** | `server.ts` | 39 typed RPC methods (`rpcContract`), 6 companion agent tools, `/live-ws` Gemini Live WebSocket relay, `thread.idle`/`thread.failed` async glossary, Role Scout & Copilot Watch/Lead workers, KV persistence, Wikimedia image search, Gemini token/TTS adapters, `env-catalog` + `0600` secret resolution, and `aif-chat` `handoffLaunchPlan` gateway. |
+| **App (Browser)** | `app.tsx` | Registers BB UI slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`), hosts the 4-tab sidebar (`SidebarHeaderBar`), Copilot `Off`/`Watch`/`Lead` UI (`CopilotModeSwitcher`, `LeadProgressBar`, `WatchComposerBanner`, `RouteProposalCard`), live voice WebSocket/Audio/Screen client, and main-composer bridge. |
 | **Skill** | `skills/profi-engineer/SKILL.md` | Bundled companion methodology skill attached to companion threads. |
 
 ## Module Structure
@@ -19,7 +19,10 @@ Profi Engineer runs across two BB plugin runtimes declared in `package.json` (no
 The codebase follows **Structured Modules — Technical Layers** under gradual migration (see [`.ai-factory/ARCHITECTURE.md`](../.ai-factory/ARCHITECTURE.md)):
 
 - **Active feature modules (`src/modules/`):**
+  - `src/modules/background-workers/` — shared hidden worker runner with timeout, cancellation, token invalidation, and guaranteed thread cleanup.
+  - `src/modules/companion/` — main-thread reader, companion repository & lifecycle, `bb.agents.configure` routing, and `SidebarHeaderBar` UI.
   - `src/modules/composer-bridge/` — scope resolution, TTL-bounded handoff queue (`HANDOFF_TTL_MS`), native sidebar opening, and Compose redirect recovery.
+  - `src/modules/copilot/` — Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), `copilot:mode:*` & `copilot:state:*` KV persistence, Watch observer & left-composer hint bar, Lead 6-step cycle (`explore → plan → improve → implement → verify → commit`), `route-proposal` card, and `aif-chat` `handoffLaunchPlan` integration.
   - `src/modules/i18n/` — typed EN/RU dictionary (`t()`, `formatLineUnit`), BB DOM & browser locale detection, and `useLocale()` hook.
   - `src/modules/prompts/` — Saved Prompts Library models, normalization, `prompts:v1` KV repository, and `PromptsLibraryTab`.
   - `src/modules/session-brief/` — Two-Stage Role Scout prompt/parser services, domain mastery calculator, stem/token role similarity & cross-breeding, `PersonaPassportPopover`, and `RolesCatalogTab`.
@@ -31,8 +34,8 @@ All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `serv
 
 ### Dual RPC Contract (Zero-Zod Browser Bundle)
 
-- **Server (`src/contract.ts`):** full Zod 4 validation across 31 RPC methods (`getPrefs`, `setPrefs`, `listSetupOptions`, `getCompanion`, `listCompanions`, `selectCompanion`, `startCompanion`, `resetCompanion`, `syncMainDraft`, `getCard`, `createLiveSession`, `synthesizeTts`, `searchTermImage`, `getPersona`, `setPersona`, `prepareSessionBrief`, `getDomainMastery`, `listRoles`, `selectSavedRole`, `deleteSavedRole`, `consolidateRoles`, `listGlossary`, `toggleGlossaryMastered`, `deleteGlossaryTerm`, `updateGlossaryTerm`, `recordGlossaryUse`, `listPrompts`, `savePrompt`, `deletePrompt`, `togglePromptPinned`, `recordPromptUse`).
-- **Client (`src/client-contract.ts`):** zero-dependency Standard Schema V1 pass-through for the 10 read queries used by `experimental_useRpcQuery`. Never import `zod` at runtime in `app.tsx` or `src/**/*.tsx` — this keeps ~198 KB of Zod out of `dist/app.js`.
+- **Server (`src/contract.ts`):** full Zod 4 validation across 39 RPC methods (31 original: `getPrefs`, `setPrefs`, `listSetupOptions`, `getCompanion`, `listCompanions`, `selectCompanion`, `startCompanion`, `resetCompanion`, `syncMainDraft`, `getCard`, `createLiveSession`, `synthesizeTts`, `searchTermImage`, `getPersona`, `setPersona`, `prepareSessionBrief`, `getDomainMastery`, `listRoles`, `selectSavedRole`, `deleteSavedRole`, `consolidateRoles`, `listGlossary`, `toggleGlossaryMastered`, `deleteGlossaryTerm`, `updateGlossaryTerm`, `recordGlossaryUse`, `listPrompts`, `savePrompt`, `deletePrompt`, `togglePromptPinned`, `recordPromptUse`; plus 8 Copilot methods: `getCopilotState`, `setCopilotMode`, `dismissCopilotHint`, `checkCopilotDraft`, `confirmCopilotProposal`, `rejectCopilotProposal`, `setLeadStage`, `getCopilotProposalStatus`).
+- **Client (`src/client-contract.ts`):** zero-dependency Standard Schema V1 pass-through for the 12 read queries used by `experimental_useRpcQuery` (10 original + `getCopilotState` + `getCopilotProposalStatus`). Never import `zod` at runtime in `app.tsx` or `src/**/*.tsx` — this keeps ~198 KB of Zod out of `dist/app.js`.
 
 ### Companion Agent Tools
 
@@ -43,6 +46,7 @@ All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `serv
 | `profi_set_persona` | Updates the active specialist role/domain/focus (blocked when user pinned a `manual` role) |
 | `profi_save_prompt` | Saves or deduplicates a reusable prompt into `prompts:v1` with `source: "agent"` |
 | `profi_list_prompts` | Lists saved prompts so the companion can reuse or reference existing templates |
+| `profi_propose_launch` | Creates a Lead-mode launch proposal (`route-proposal` card) for explicit user confirmation before launching in the left thread, a new thread, or handing off to `aif-chat` |
 
 ## Persistence (BB KV & Local Secrets)
 
@@ -58,6 +62,8 @@ All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `serv
 | `roles:v1` | `session-brief` | Cross-project `StoredRoleProfile[]` catalog with criteria, red flags, and aliases |
 | `rubric:<roleKey>` | `session-brief` | Cached Stage 2 chat-blind rubrics keyed by normalized `{ role, domain }` |
 | `prompts:v1` | `prompts` | Bounded (`<= 200`) saved prompts (`user` and `agent` sources) |
+| `copilot:mode:<scopeKey>` | `copilot` | Persisted Copilot "Nearby" mode (`off` \| `watch` \| `lead`) per scope |
+| `copilot:state:<scopeKey>` | `copilot` | Persisted `CopilotState` (Watch hint, Lead 6-step stage, and launch proposals) |
 
 ## Security & Isolation Invariants
 
@@ -66,6 +72,7 @@ All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `serv
 3. **Two-stage information barrier:** Stage 2 rubric compilation receives `{ role, domain }` only — never raw chat history.
 4. **Untrusted content & HTML safety:** all untrusted text placed inside XML prompt boundaries goes through `escapeBoundaryTag`; all `mockupHtml` passes through `wrapMockupHtml` (strips `<script>` tags) inside sandboxed iframes.
 5. **Manual persona protection:** `profi_set_persona`, `profi_emit_card`, and automatic Role Scout runs never overwrite a `manual` pinned `PersonaLens`.
+6. **Structured diagnostics & privacy:** background workers and services log with structured `bb.log` prefixes (`[background-workers]`, `[companion.*]`, `[copilot.watch]`, `[copilot.lead]`) and never log API keys, tokens, or full user private drafts. Hidden worker threads enforce timeouts, cancellation, token invalidation, and guaranteed cleanup.
 
 ## Development & Verification Commands
 
@@ -73,7 +80,7 @@ Server and pure shared files use explicit `.ts` extensions on relative imports (
 
 ```sh
 npm run typecheck    # tsc --noEmit
-npm test             # node --experimental-strip-types --test src/*.test.ts (30 tests)
+npm test             # node --experimental-strip-types --test src/*.test.ts (63 tests: 30 in profi.test.ts + 33 in copilot.test.ts)
 npm run build        # npm run typecheck && npm test && bb plugin build .
 ```
 

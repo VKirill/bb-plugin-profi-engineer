@@ -132,9 +132,33 @@ const styleVariantSchema = z.object({
   prompt: z.string(),
 });
 
+const leadStageSchema = z.enum(["explore", "plan", "improve", "implement", "verify", "commit"]);
+
+const copilotRouteSchema = z.enum(["self", "left-thread", "new-thread", "handoff"]);
+
+const cardProposalSchema = z.object({
+  proposalId: z.string(),
+  scopeKey: z.string(),
+  route: copilotRouteSchema,
+  stage: leadStageSchema,
+  reason: z.string(),
+  prompt: z.string().optional(),
+  planPath: z.string().optional(),
+  planTitle: z.string().optional(),
+  aifChatAvailable: z.boolean().optional(),
+});
+
 const cardSchema = z.object({
   id: z.string(),
-  kind: z.enum(["style-gallery", "term-picker", "before-after", "visual-card", "prompt-bridge", "critic"]),
+  kind: z.enum([
+    "style-gallery",
+    "term-picker",
+    "before-after",
+    "visual-card",
+    "prompt-bridge",
+    "critic",
+    "route-proposal",
+  ]),
   title: z.string(),
   subtitle: z.string().optional(),
   mainThreadId: z.string().nullable().optional(),
@@ -155,6 +179,7 @@ const cardSchema = z.object({
   mockupHtml: z.string().optional(),
   score: z.number().optional(),
   weaknesses: z.array(z.string()).optional(),
+  proposal: cardProposalSchema.optional(),
   speechText: z.string().optional(),
   createdAt: z.number(),
 });
@@ -202,10 +227,6 @@ const copilotHintSchema = z.object({
   source: z.enum(["idle", "draft-check"]),
   turnKey: z.string().optional(),
 });
-
-const leadStageSchema = z.enum(["explore", "plan", "improve", "implement", "verify", "commit"]);
-
-const copilotRouteSchema = z.enum(["self", "left-thread", "new-thread", "handoff"]);
 
 const copilotProposalStatusSchema = z.enum([
   "pending",
@@ -597,5 +618,48 @@ export const rpcContract = defineRpcContract({
       state: copilotStateSchema,
       error: z.string().optional(),
     }),
+  },
+  confirmCopilotProposal: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+      proposalId: z.string().min(1),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      alreadyLaunched: z.boolean().optional(),
+      proposal: copilotProposalSchema.optional(),
+      state: copilotStateSchema,
+      error: z.string().optional(),
+    }),
+  },
+  rejectCopilotProposal: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+      proposalId: z.string().min(1),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      proposal: copilotProposalSchema.optional(),
+      state: copilotStateSchema,
+      error: z.string().optional(),
+    }),
+  },
+  setLeadStage: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+      stage: leadStageSchema,
+    }),
+    output: copilotStateSchema,
+  },
+  getCopilotProposalStatus: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+      proposalId: z.string().min(1),
+    }),
+    output: z.object({
+      proposal: copilotProposalSchema.nullable(),
+      state: copilotStateSchema,
+    }),
+    tags: ({ scopeKey }) => ["copilot", `copilot:${scopeKey}`],
   },
 });

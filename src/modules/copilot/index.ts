@@ -34,3 +34,27 @@ export {
   type WatchDraftMessage,
   type WatchIdlePromptInput,
 } from "./models/watch-prompts.ts";
+
+export {
+  LEAD_STAGES,
+  advanceLeadStage,
+  canConfirmProposal,
+  completeLeadStage,
+  createDefaultLeadCycleState,
+  formatLeadReturnSummary,
+  mapHandoffStatusToLeadStage,
+  parseLeadSummaryOutput,
+  validateRelativePlanPath,
+  type ConfirmProposalCheckResult,
+  type LeadReturnSummaryInput,
+  type LeadSummaryFallback,
+  type ParsedLeadSummary,
+  type ValidateRelativePlanPathResult,
+} from "./models/lead-state.ts";
+
+export {
+  buildLeadModeInstructions,
+  buildLeadSummaryPrompt,
+  type LeadModeInstructionsInput,
+  type LeadSummaryPromptInput,
+} from "./models/lead-prompts.ts";

@@ -13,17 +13,28 @@ import {
   type BackgroundWorkerSpawnRequest,
 } from "./modules/background-workers/index.ts";
 import {
+  LEAD_STAGES,
+  advanceLeadStage,
   appendSuggestionToComposer,
   buildHintFingerprint,
+  buildLeadModeInstructions,
   buildWatchDraftCheckPrompt,
   buildWatchIdlePrompt,
   buildWatchWorkerInstructions,
+  canConfirmProposal,
+  completeLeadStage,
+  createDefaultLeadCycleState,
+  formatLeadReturnSummary,
   isRepeatedHint,
+  parseLeadSummaryOutput,
   parseWatchWorkerOutput,
   resolveObserverModelTriple,
+  validateRelativePlanPath,
+  type CopilotProposal,
   type CopilotState,
+  type LeadCycleState,
 } from "./modules/copilot/index.ts";
-import { normalizePrefs } from "./types.ts";
+import { normalizePrefs, type ProfiCardPayload } from "./types.ts";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -916,6 +927,14 @@ function createWatchMockBb(opts?: {
   threads?: Record<string, Record<string, unknown>>;
   metadata?: Record<string, Record<string, unknown>>;
   eventsByThread?: Record<string, Array<Record<string, unknown>>>;
+  pluginsList?: Array<Record<string, unknown>> | (() => Promise<unknown>);
+  onPluginCallRpc?: (req: {
+    pluginId: string;
+    method: string;
+    input: unknown;
+    outputSchema?: unknown;
+  }) => Promise<unknown>;
+  onSpawn?: (args: Record<string, unknown>, seq: number) => Promise<{ id: string }>;
 }) {
   const kv = opts?.kv ?? new Map<string, unknown>();
   const dataDir = mkdtempSync(join(tmpdir(), "profi-copilot-test-"));
@@ -923,13 +942,24 @@ function createWatchMockBb(opts?: {
   const metadata: Record<string, Record<string, unknown>> = { ...(opts?.metadata ?? {}) };
   const eventsByThread: Record<string, Array<Record<string, unknown>>> = { ...(opts?.eventsByThread ?? {}) };
 
+  const logs = {
+    info: [] as string[],
+    warn: [] as string[],
+    error: [] as string[],
+    debug: [] as string[],
+  };
   const spawnCalls: Array<Record<string, unknown>> = [];
   const sentCalls: Array<Record<string, unknown>> = [];
+  const pluginRpcCalls: Array<{ pluginId: string; method: string; input: unknown }> = [];
   const deletedThreadIds: string[] = [];
   const invalidatedTags: string[][] = [];
   const realtimePublished: Array<{ event: string; payload: unknown }> = [];
   const eventListeners = new Map<string, Array<(payload: unknown) => void | Promise<void>>>();
   const disposeHooks: Array<() => void | Promise<void>> = [];
+  const registeredTools = new Map<
+    string,
+    { execute: (params: Record<string, unknown>, ctx: { threadId: string }) => Promise<unknown> }
+  >();
   let rpcHandlers: Record<string, (input: unknown) => Promise<unknown>> = {};
   let configureFn: ((ctx: Record<string, unknown>) => unknown) | null = null;
 
@@ -951,7 +981,20 @@ function createWatchMockBb(opts?: {
   const bb = {
     pluginId: "profi-engineer",
     server: { experimental_dataDir: dataDir },
-    log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    log: {
+      info: (msg: string) => {
+        logs.info.push(msg);
+      },
+      warn: (msg: string) => {
+        logs.warn.push(msg);
+      },
+      error: (msg: string) => {
+        logs.error.push(msg);
+      },
+      debug: (msg: string) => {
+        logs.debug.push(msg);
+      },
+    },
     onDispose: (hook: () => void | Promise<void>) => {
       disposeHooks.push(hook);
     },
@@ -990,14 +1033,38 @@ function createWatchMockBb(opts?: {
       },
     },
     agents: {
-      registerTool: () => {},
+      registerTool: (def: {
+        name: string;
+        execute: (params: Record<string, unknown>, ctx: { threadId: string }) => Promise<unknown>;
+      }) => {
+        registeredTools.set(def.name, def);
+      },
       configure: (fn: (ctx: Record<string, unknown>) => unknown) => {
         configureFn = fn;
       },
     },
     sdk: {
       plugins: {
-        callRpc: async () => {
+        list: async () => {
+          if (typeof opts?.pluginsList === "function") {
+            return await opts.pluginsList();
+          }
+          return opts?.pluginsList ?? [];
+        },
+        callRpc: async (req: {
+          pluginId: string;
+          method: string;
+          input: unknown;
+          outputSchema?: unknown;
+        }) => {
+          pluginRpcCalls.push({
+            pluginId: req.pluginId,
+            method: req.method,
+            input: req.input,
+          });
+          if (opts?.onPluginCallRpc) {
+            return await opts.onPluginCallRpc(req);
+          }
           throw new Error("env-catalog disabled in unit mock");
         },
       },
@@ -1014,7 +1081,9 @@ function createWatchMockBb(opts?: {
         listEvents,
         spawn: async (args: Record<string, unknown>) => {
           spawnCalls.push(args);
-          const id = `thr_watch_${spawnCalls.length}`;
+          const seq = spawnCalls.length;
+          const res = opts?.onSpawn ? await opts.onSpawn(args, seq) : { id: `thr_watch_${seq}` };
+          const id = res.id;
           threads[id] = { id, originPluginId: "profi-engineer", ...args };
           if (args.pluginMetadata && typeof args.pluginMetadata === "object") {
             metadata[id] = { ...(args.pluginMetadata as Record<string, unknown>) };
@@ -1053,11 +1122,13 @@ function createWatchMockBb(opts?: {
   return {
     bb: bb as unknown as BbPluginApi,
     kv,
+    logs,
     threads,
     metadata,
     eventsByThread,
     spawnCalls,
     sentCalls,
+    pluginRpcCalls,
     deletedThreadIds,
     invalidatedTags,
     realtimePublished,
@@ -1068,6 +1139,7 @@ function createWatchMockBb(opts?: {
     },
     getRpc: () => rpcHandlers,
     getConfigure: () => configureFn,
+    getTool: (name: string) => registeredTools.get(name),
     cleanup: () => {
       for (const h of disposeHooks) void h();
       rmSync(dataDir, { recursive: true, force: true });
@@ -1500,5 +1572,833 @@ test("server.ts integration: setCopilotMode persists watch and lead across fresh
     assert.equal(reloadedLead.mode, "lead");
   } finally {
     host3.cleanup();
+  }
+});
+
+
+// ==================== PHASE 3: LEAD PURE UNIT TESTS ====================
+
+test("advanceLeadStage and completeLeadStage progress cleanly through explore -> plan -> improve -> implement -> verify -> commit", () => {
+  assert.deepEqual(LEAD_STAGES, ["explore", "plan", "improve", "implement", "verify", "commit"]);
+
+  const initial: LeadCycleState = createDefaultLeadCycleState(1000);
+  assert.equal(initial.currentStage, "explore");
+  assert.deepEqual(initial.completedStages, []);
+
+  // advanceLeadStage jumps to a target stage and marks all earlier stages completed in canonical order
+  const jumped = advanceLeadStage(initial, "implement", 2000);
+  assert.equal(jumped.currentStage, "implement");
+  assert.deepEqual(jumped.completedStages, ["explore", "plan", "improve"]);
+  assert.equal(jumped.updatedAt, 2000);
+
+  // completeLeadStage advances one by one through every stage
+  let cycle: LeadCycleState = createDefaultLeadCycleState(1000);
+  const expectedNext = ["plan", "improve", "implement", "verify", "commit", "commit"] as const;
+  for (let i = 0; i < LEAD_STAGES.length; i += 1) {
+    const stage = LEAD_STAGES[i];
+    cycle = completeLeadStage(cycle, stage, 3000 + i);
+    assert.equal(cycle.currentStage, expectedNext[i]);
+    assert.deepEqual(cycle.completedStages, LEAD_STAGES.slice(0, i + 1));
+  }
+});
+
+test("canConfirmProposal allows pending only and rejects missing, rejected, launching, running, completed, and failed", () => {
+  const makeProposal = (status: CopilotProposal["status"]): CopilotProposal => ({
+    id: "prop_1",
+    scopeKey: "thread:thr_main",
+    route: "left-thread",
+    stage: "implement",
+    reason: "Run implementation step",
+    prompt: "Implement feature",
+    status,
+    createdAt: 1000,
+    updatedAt: 1000,
+  });
+
+  assert.deepEqual(canConfirmProposal(undefined), { ok: false, code: "not-found" });
+  assert.deepEqual(canConfirmProposal(makeProposal("pending")), { ok: true });
+  assert.deepEqual(canConfirmProposal(makeProposal("rejected")), { ok: false, code: "already-rejected" });
+  assert.deepEqual(canConfirmProposal(makeProposal("launching")), { ok: false, code: "already-confirmed" });
+  assert.deepEqual(canConfirmProposal(makeProposal("running")), { ok: false, code: "already-confirmed" });
+  assert.deepEqual(canConfirmProposal(makeProposal("completed")), { ok: false, code: "already-confirmed" });
+  assert.deepEqual(canConfirmProposal(makeProposal("failed")), { ok: false, code: "already-confirmed" });
+});
+
+test("validateRelativePlanPath accepts repo-relative markdown paths and rejects empty, absolute, traversal, and non-md paths", () => {
+  assert.deepEqual(validateRelativePlanPath(".ai-factory/plans/foo.md"), {
+    ok: true,
+    planPath: ".ai-factory/plans/foo.md",
+  });
+  assert.deepEqual(validateRelativePlanPath("  docs\\plan.MD  "), {
+    ok: true,
+    planPath: "docs/plan.MD",
+  });
+
+  assert.deepEqual(validateRelativePlanPath(""), { ok: false, code: "empty" });
+  assert.deepEqual(validateRelativePlanPath("   "), { ok: false, code: "empty" });
+  assert.deepEqual(validateRelativePlanPath("/abs/path.md"), { ok: false, code: "absolute" });
+  assert.deepEqual(validateRelativePlanPath("C:\\foo.md"), { ok: false, code: "absolute" });
+  assert.deepEqual(validateRelativePlanPath("../escape.md"), { ok: false, code: "traversal" });
+  assert.deepEqual(validateRelativePlanPath(".ai-factory/../escape.md"), { ok: false, code: "traversal" });
+  assert.deepEqual(validateRelativePlanPath("plan.txt"), { ok: false, code: "not-markdown" });
+});
+
+test("buildLeadModeInstructions omits handoff completely when aifChatAvailable is false and includes handoff when true", () => {
+  const withoutHandoff = buildLeadModeInstructions({
+    currentStage: "plan",
+    completedStages: ["explore"],
+    aifChatAvailable: false,
+    locale: "en",
+  });
+  assert.ok(withoutHandoff.includes("COPILOT LEAD MODE (ACTIVE):"));
+  assert.ok(withoutHandoff.includes("Current stage: plan."));
+  assert.ok(withoutHandoff.includes("Completed stages: explore."));
+  assert.ok(withoutHandoff.includes("`self` | `left-thread` | `new-thread`"));
+  assert.equal(withoutHandoff.toLowerCase().includes("handoff"), false);
+  assert.equal(withoutHandoff.includes("planPath"), false);
+
+  const withHandoff = buildLeadModeInstructions({
+    currentStage: "implement",
+    completedStages: ["explore", "plan", "improve"],
+    aifChatAvailable: true,
+    locale: "ru",
+  });
+  assert.ok(withHandoff.includes("`self` | `left-thread` | `new-thread` | `handoff`"));
+  assert.ok(withHandoff.includes("planPath"));
+  assert.ok(withHandoff.includes("plain Russian"));
+});
+
+test("formatLeadReturnSummary and parseLeadSummaryOutput produce plain-language 3-part summaries in EN and RU", () => {
+  const parsedEn = parseLeadSummaryOutput(
+    [
+      "```json",
+      JSON.stringify({
+        done: "Added login validation.",
+        unverified: "Mobile layout was not checked.",
+        decisionNeeded: "Confirm moving to verification.",
+      }),
+      "```",
+    ].join("\n"),
+    { route: "new-thread", stage: "implement", locale: "en" },
+  );
+  assert.deepEqual(parsedEn, {
+    done: "Added login validation.",
+    unverified: "Mobile layout was not checked.",
+    decisionNeeded: "Confirm moving to verification.",
+  });
+
+  const formattedEn = formatLeadReturnSummary({
+    route: "new-thread",
+    stage: "implement",
+    ...parsedEn,
+    locale: "en",
+  });
+  assert.equal(
+    formattedEn,
+    [
+      "What was done: Added login validation.",
+      "What is unverified: Mobile layout was not checked.",
+      "Decision needed: Confirm moving to verification.",
+    ].join("\n"),
+  );
+
+  const parsedRu = parseLeadSummaryOutput(
+    JSON.stringify({
+      done: "Добавлена проверка формы входа.",
+      unverified: "Не проверен экран на телефоне.",
+      decision_needed: "Подтвердите запуск финальной проверки.",
+    }),
+    { route: "left-thread", stage: "verify", locale: "ru" },
+  );
+  const formattedRu = formatLeadReturnSummary({
+    route: "left-thread",
+    stage: "verify",
+    ...parsedRu,
+    locale: "ru",
+  });
+  assert.equal(
+    formattedRu,
+    [
+      "Что сделано: Добавлена проверка формы входа.",
+      "Что не проверено: Не проверен экран на телефоне.",
+      "Какое решение нужно: Подтвердите запуск финальной проверки.",
+    ].join("\n"),
+  );
+
+  // Malformed output falls back cleanly with 3 non-empty fields in both EN and RU
+  const fallbackErrEn = parseLeadSummaryOutput("not valid json", {
+    route: "handoff",
+    stage: "implement",
+    locale: "en",
+    error: "Checkout busy",
+  });
+  assert.ok(fallbackErrEn.done.includes("Checkout busy"));
+  assert.ok(fallbackErrEn.unverified.length > 0);
+  assert.ok(fallbackErrEn.decisionNeeded.length > 0);
+
+  const fallbackRu = parseLeadSummaryOutput("", {
+    route: "left-thread",
+    stage: "plan",
+    locale: "ru",
+  });
+  assert.ok(fallbackRu.done.includes("plan"));
+  assert.ok(fallbackRu.unverified.length > 0);
+  assert.ok(fallbackRu.decisionNeeded.length > 0);
+});
+
+// ==================== PHASE 3: LEAD SERVER.TS INTEGRATION TESTS ====================
+
+function extractCardIdFromToolResult(res: unknown): string {
+  const rec = res as { isError?: boolean; content?: Array<{ type: string; text: string }> };
+  assert.notEqual(rec.isError, true, `Unexpected tool error: ${rec.content?.[0]?.text ?? ""}`);
+  const text = rec.content?.[0]?.text ?? "";
+  const match = text.match(/::profi-card\{id="([^"]+)"\}/);
+  assert.ok(match, `Expected ::profi-card directive in tool result, got: ${text}`);
+  return match[1];
+}
+
+test("server.ts integration (Lead): profi_propose_launch creates pending proposal and route-proposal card without executing any launch", async () => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+  });
+
+  try {
+    await plugin(host.bb);
+    const proposeTool = host.getTool("profi_propose_launch");
+    assert.ok(proposeTool);
+
+    const toolRes = await proposeTool.execute(
+      {
+        route: "left-thread",
+        stage: "plan",
+        reason: "Draft a clear step-by-step plan in the left chat.",
+        prompt: "Write an implementation plan for the new export button.",
+      },
+      { threadId: "thr_comp" },
+    );
+
+    const cardId = extractCardIdFromToolResult(toolRes);
+    const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload | null };
+    assert.ok(card);
+    assert.equal(card.kind, "route-proposal");
+    assert.equal(card.proposal?.route, "left-thread");
+    assert.equal(card.proposal?.stage, "plan");
+    assert.equal(card.proposal?.reason, "Draft a clear step-by-step plan in the left chat.");
+    assert.equal(card.proposal?.prompt, "Write an implementation plan for the new export button.");
+
+    const state = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+    assert.equal(state.proposals?.length, 1);
+    assert.equal(state.proposals?.[0].id, card.proposal?.proposalId);
+    assert.equal(state.proposals?.[0].status, "pending");
+
+    // Strictly zero side effects before explicit owner confirmation
+    assert.equal(host.spawnCalls.length, 0);
+    assert.equal(host.sentCalls.length, 0);
+    assert.equal(host.pluginRpcCalls.filter((c) => c.pluginId === "aif-chat").length, 0);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("server.ts integration (Lead): confirming dispatches self, left-thread, new-thread, and handoff cleanly", async () => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_42", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async (req) => {
+      if (req.pluginId === "aif-chat" && req.method === "handoffLaunchPlan") {
+        return { threadId: "thr_handoff_9", taskId: "task_99", status: "running" };
+      }
+      throw new Error(`Unexpected plugin RPC: ${req.pluginId}.${req.method}`);
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    // 1. route: "self" -> completes immediately and notifies right companion thread
+    const selfCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        { route: "self", stage: "explore", reason: "Clarify scope directly here." },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const selfCard = ((await host.getRpc().getCard({ cardId: selfCardId })) as { card: ProfiCardPayload }).card;
+    const selfRes = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: selfCard.proposal!.proposalId,
+    })) as { ok: boolean; proposal?: CopilotProposal; state: CopilotState };
+
+    assert.equal(selfRes.ok, true);
+    assert.equal(selfRes.proposal?.status, "completed");
+    assert.equal(host.sentCalls.length, 1);
+    assert.equal(host.sentCalls[0].threadId, "thr_comp");
+
+    // 2. route: "left-thread" -> sends prompt to mainThreadId
+    const leftCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "plan",
+          reason: "Ask main agent to draft the plan.",
+          prompt: "Draft a short plan for adding CSV export.",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const leftCard = ((await host.getRpc().getCard({ cardId: leftCardId })) as { card: ProfiCardPayload }).card;
+    const leftRes = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: leftCard.proposal!.proposalId,
+    })) as { ok: boolean; proposal?: CopilotProposal; state: CopilotState };
+
+    assert.equal(leftRes.ok, true);
+    assert.equal(leftRes.proposal?.status, "running");
+    assert.equal(leftRes.proposal?.targetThreadId, "thr_main");
+    assert.equal(host.sentCalls.length, 2);
+    assert.equal(host.sentCalls[1].threadId, "thr_main");
+    assert.deepEqual(host.sentCalls[1].input, [
+      { type: "text", text: "Draft a short plan for adding CSV export.", mentions: [] },
+    ]);
+
+    // 3. route: "new-thread" -> spawns visible thread in same project & environment
+    const newCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "new-thread",
+          stage: "implement",
+          reason: "Run implementation in a clean thread.",
+          prompt: "Implement CSV export with unit tests.",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const newCard = ((await host.getRpc().getCard({ cardId: newCardId })) as { card: ProfiCardPayload }).card;
+    const newRes = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: newCard.proposal!.proposalId,
+    })) as { ok: boolean; proposal?: CopilotProposal; state: CopilotState };
+
+    assert.equal(newRes.ok, true);
+    assert.equal(newRes.proposal?.status, "running");
+    assert.equal(newRes.proposal?.targetThreadId, "thr_watch_1");
+    assert.equal(host.spawnCalls.length, 1);
+    assert.equal(host.spawnCalls[0].projectId, "proj_1");
+    assert.deepEqual(host.spawnCalls[0].environment, { type: "reuse", environmentId: "env_42" });
+    assert.equal(host.spawnCalls[0].visibility, undefined);
+    assert.equal(host.spawnCalls[0].prompt, "Implement CSV export with unit tests.");
+
+    // 4. route: "handoff" -> calls aif-chat handoffLaunchPlan with threadId, planPath, planTitle
+    const handoffCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "handoff",
+          stage: "verify",
+          reason: "Execute the saved plan via aif-chat.",
+          planPath: ".ai-factory/plans/csv-export.md",
+          planTitle: "CSV Export Plan",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const handoffCard = ((await host.getRpc().getCard({ cardId: handoffCardId })) as { card: ProfiCardPayload }).card;
+    const handoffRes = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: handoffCard.proposal!.proposalId,
+    })) as { ok: boolean; proposal?: CopilotProposal; state: CopilotState };
+
+    assert.equal(handoffRes.ok, true);
+    assert.equal(handoffRes.proposal?.status, "running");
+    assert.equal(handoffRes.proposal?.targetThreadId, "thr_handoff_9");
+    assert.equal(handoffRes.proposal?.handoffTaskId, "task_99");
+
+    const aifCalls = host.pluginRpcCalls.filter((c) => c.pluginId === "aif-chat");
+    assert.deepEqual(aifCalls, [
+      {
+        pluginId: "aif-chat",
+        method: "handoffLaunchPlan",
+        input: {
+          threadId: "thr_main",
+          planPath: ".ai-factory/plans/csv-export.md",
+          planTitle: "CSV Export Plan",
+        },
+      },
+    ]);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("server.ts integration (Lead): double-click confirm is idempotent both sequentially and concurrently (Promise.all)", async () => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onSpawn: async (_args, seq) => {
+      await delay(15);
+      return { id: `thr_spawn_${seq}` };
+    },
+    onPluginCallRpc: async (req) => {
+      if (req.pluginId === "aif-chat" && req.method === "handoffLaunchPlan") {
+        await delay(15);
+        return { threadId: "thr_handoff_once", taskId: "task_once", status: "running" };
+      }
+      throw new Error(`Unexpected RPC: ${req.pluginId}.${req.method}`);
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    // 1. Sequential double-click on left-thread -> 1 send total
+    const leftCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "plan",
+          reason: "Send once to left chat.",
+          prompt: "Draft plan",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const leftProposalId = ((await host.getRpc().getCard({ cardId: leftCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const seq1 = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: leftProposalId,
+    })) as { ok: boolean; alreadyLaunched?: boolean };
+    const seq2 = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: leftProposalId,
+    })) as { ok: boolean; alreadyLaunched?: boolean };
+
+    assert.equal(seq1.ok, true);
+    assert.equal(seq1.alreadyLaunched, undefined);
+    assert.equal(seq2.ok, true);
+    assert.equal(seq2.alreadyLaunched, true);
+    assert.equal(host.sentCalls.length, 1);
+
+    // 2. Concurrent Promise.all double-click on new-thread -> 1 spawn total
+    const newCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "new-thread",
+          stage: "implement",
+          reason: "Spawn once.",
+          prompt: "Implement feature",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const newProposalId = ((await host.getRpc().getCard({ cardId: newCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const [concNew1, concNew2] = (await Promise.all([
+      host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: newProposalId }),
+      host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: newProposalId }),
+    ])) as Array<{ ok: boolean; alreadyLaunched?: boolean }>;
+
+    assert.equal(concNew1.ok, true);
+    assert.equal(concNew2.ok, true);
+    assert.equal([concNew1.alreadyLaunched, concNew2.alreadyLaunched].filter((v) => v === true).length, 1);
+    assert.equal(host.spawnCalls.length, 1);
+
+    // 3. Concurrent Promise.all double-click on handoff -> 1 aif-chat callRpc total
+    const handoffCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "handoff",
+          stage: "verify",
+          reason: "Handoff once.",
+          planPath: ".ai-factory/plans/once.md",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const handoffProposalId = (
+      (await host.getRpc().getCard({ cardId: handoffCardId })) as { card: ProfiCardPayload }
+    ).card.proposal!.proposalId;
+
+    const [concHo1, concHo2] = (await Promise.all([
+      host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: handoffProposalId }),
+      host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: handoffProposalId }),
+    ])) as Array<{ ok: boolean; alreadyLaunched?: boolean }>;
+
+    assert.equal(concHo1.ok, true);
+    assert.equal(concHo2.ok, true);
+    assert.equal([concHo1.alreadyLaunched, concHo2.alreadyLaunched].filter((v) => v === true).length, 1);
+    assert.equal(
+      host.pluginRpcCalls.filter((c) => c.pluginId === "aif-chat" && c.method === "handoffLaunchPlan").length,
+      1,
+    );
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("server.ts integration (Lead): aif-chat absent/disabled hides handoff from instructions and rejects handoff proposals while other routes work", async () => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+      },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: false, status: "stopped" }],
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+
+    const state = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+    assert.equal(state.mode, "lead");
+    assert.equal(state.aifChatAvailable, false);
+
+    // Lead instructions injected into companion omit handoff completely
+    const configure = host.getConfigure();
+    assert.ok(configure);
+    const compConfig = (await configure({
+      pluginMetadata: host.metadata.thr_comp,
+    })) as { instructions?: string };
+    const leadSectionIdx = compConfig.instructions?.indexOf("COPILOT LEAD MODE (ACTIVE):") ?? -1;
+    assert.ok(leadSectionIdx >= 0);
+    const leadSection = compConfig.instructions!.slice(leadSectionIdx);
+    assert.ok(leadSection.includes("`self` | `left-thread` | `new-thread`"));
+    assert.equal(leadSection.toLowerCase().includes("handoff"), false);
+    assert.equal(leadSection.includes("planPath"), false);
+
+    // profi_propose_launch with route: "handoff" is rejected cleanly
+    const proposeTool = host.getTool("profi_propose_launch")!;
+    const rejectedHandoff = (await proposeTool.execute(
+      {
+        route: "handoff",
+        stage: "implement",
+        reason: "Try handoff without aif-chat.",
+        planPath: ".ai-factory/plans/test.md",
+      },
+      { threadId: "thr_comp" },
+    )) as { isError?: boolean; content: Array<{ type: string; text: string }> };
+    assert.equal(rejectedHandoff.isError, true);
+    assert.ok(rejectedHandoff.content[0].text.includes("aif-chat plugin is not available"));
+
+    // self, left-thread, and new-thread continue working normally
+    for (const [route, prompt] of [
+      ["self", undefined],
+      ["left-thread", "Run check in left thread"],
+      ["new-thread", "Run check in new thread"],
+    ] as const) {
+      const cardId = extractCardIdFromToolResult(
+        await proposeTool.execute(
+          {
+            route,
+            stage: "explore",
+            reason: `Use ${route} route`,
+            ...(prompt ? { prompt } : {}),
+          },
+          { threadId: "thr_comp" },
+        ),
+      );
+      const card = ((await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload }).card;
+      const confirmRes = (await host.getRpc().confirmCopilotProposal({
+        scopeKey: "thread:thr_main",
+        proposalId: card.proposal!.proposalId,
+      })) as { ok: boolean };
+      assert.equal(confirmRes.ok, true);
+    }
+
+    assert.equal(host.sentCalls.length, 1);
+    assert.equal(host.spawnCalls.length, 1);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("server.ts integration (Lead): thread.idle on launched left-thread and new-thread delivers 3-part return summary, completes proposal, and advances LeadCycleState", async () => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    // 1. Launch left-thread (no fast model -> immediate fallback 3-part summary)
+    const leftCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "explore",
+          reason: "Inspect existing auth code.",
+          prompt: "Inspect auth.ts and report findings.",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const leftProposalId = ((await host.getRpc().getCard({ cardId: leftCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: leftProposalId });
+    assert.equal(host.sentCalls.length, 1); // prompt sent to thr_main
+
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_main,
+      lastAssistantText: "Found token expiry bug in auth.ts.",
+    });
+
+    await waitForCondition(() => host.sentCalls.length === 2);
+    assert.equal(host.sentCalls[1].threadId, "thr_comp");
+    const leftSummaryText = (host.sentCalls[1].input as Array<{ text: string }>)[0].text;
+    assert.ok(leftSummaryText.includes("What was done:"));
+    assert.ok(leftSummaryText.includes("Found token expiry bug in auth.ts."));
+    assert.ok(leftSummaryText.includes("What is unverified:"));
+    assert.ok(leftSummaryText.includes("Decision needed:"));
+
+    let state = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+    assert.equal(state.proposals?.find((p) => p.id === leftProposalId)?.status, "completed");
+    assert.equal(state.leadCycle?.currentStage, "plan");
+    assert.deepEqual(state.leadCycle?.completedStages, ["explore"]);
+
+    // 2. Launch new-thread with fast observer model configured -> summarizer worker produces 3-part RU/EN summary
+    await host.getRpc().setPrefs({
+      uiLocale: "ru",
+      copilotProviderId: "antigravity-pool",
+      copilotModel: "gemini-4-hydrogen",
+    });
+
+    const newCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "new-thread",
+          stage: "implement",
+          reason: "Исправить баг с токеном в отдельном чате.",
+          prompt: "Fix token expiry in auth.ts and add unit test.",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const newProposalId = ((await host.getRpc().getCard({ cardId: newCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const newConfirm = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: newProposalId,
+    })) as { proposal?: CopilotProposal };
+    const launchedThreadId = newConfirm.proposal!.targetThreadId!;
+    assert.equal(launchedThreadId, "thr_watch_1");
+
+    // Launched new-thread finishes -> spawns hidden summarizer worker (thr_watch_2)
+    await host.emitEvent("thread.idle", {
+      thread: host.threads[launchedThreadId],
+      lastAssistantText: "Updated auth.ts and added unit tests.",
+    });
+    await waitForCondition(() => host.spawnCalls.length === 2);
+    assert.equal(host.spawnCalls[1].visibility, "hidden");
+    assert.equal((host.spawnCalls[1].pluginMetadata as Record<string, unknown>).role, "profi-lead-summarizer");
+
+    // Summarizer worker finishes with structured JSON
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_watch_2,
+      lastAssistantText: JSON.stringify({
+        done: "Исправлена проверка срока действия токена и добавлен тест.",
+        unverified: "Не проверен вход через мобильное приложение.",
+        decisionNeeded: "Перейти к финальной проверке перед коммитом?",
+      }),
+    });
+
+    await waitForCondition(() => host.sentCalls.length === 3);
+    assert.equal(host.sentCalls[2].threadId, "thr_comp");
+    const newSummaryText = (host.sentCalls[2].input as Array<{ text: string }>)[0].text;
+    assert.ok(newSummaryText.includes("Что сделано: Исправлена проверка срока действия токена и добавлен тест."));
+    assert.ok(newSummaryText.includes("Что не проверено: Не проверен вход через мобильное приложение."));
+    assert.ok(newSummaryText.includes("Какое решение нужно: Перейти к финальной проверке перед коммитом?"));
+
+    state = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+    assert.equal(state.proposals?.find((p) => p.id === newProposalId)?.status, "completed");
+    assert.equal(state.leadCycle?.currentStage, "verify");
+    assert.deepEqual(state.leadCycle?.completedStages, ["explore", "plan", "improve", "implement"]);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("server.ts integration (Lead): busy checkout handoff error and thread.failed on launched thread settle proposal to failed and log warnings", async () => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async (req) => {
+      if (req.pluginId === "aif-chat" && req.method === "handoffLaunchPlan") {
+        throw new Error("Checkout is busy with another active run");
+      }
+      throw new Error(`Unexpected RPC: ${req.pluginId}.${req.method}`);
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    // 1. Busy checkout error from aif-chat handoffLaunchPlan
+    const handoffCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "handoff",
+          stage: "implement",
+          reason: "Launch plan via aif-chat.",
+          planPath: ".ai-factory/plans/busy.md",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const handoffProposalId = (
+      (await host.getRpc().getCard({ cardId: handoffCardId })) as { card: ProfiCardPayload }
+    ).card.proposal!.proposalId;
+
+    const handoffConfirm = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: handoffProposalId,
+    })) as { ok: boolean; error?: string; proposal?: CopilotProposal };
+
+    assert.equal(handoffConfirm.ok, false);
+    assert.equal(handoffConfirm.proposal?.status, "failed");
+    assert.ok(handoffConfirm.error?.includes("Checkout is busy"));
+    assert.ok(
+      host.logs.warn.some(
+        (line) => line.includes("[copilot.lead] confirm-failed") && line.includes("Checkout is busy"),
+      ),
+    );
+
+    // 2. thread.failed on a launched new-thread settles proposal to "failed" and delivers failure summary
+    const newCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "new-thread",
+          stage: "verify",
+          reason: "Run verification suite.",
+          prompt: "Run npm test",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const newProposalId = ((await host.getRpc().getCard({ cardId: newCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const newConfirm = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: newProposalId,
+    })) as { ok: boolean; proposal?: CopilotProposal };
+    assert.equal(newConfirm.ok, true);
+    const launchedId = newConfirm.proposal!.targetThreadId!;
+
+    await host.emitEvent("thread.failed", {
+      thread: host.threads[launchedId],
+      error: "Provider timeout during test run",
+    });
+
+    await waitForCondition(async () => {
+      const st = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+      return st.proposals?.find((p) => p.id === newProposalId)?.status === "failed";
+    });
+
+    const state = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+    const failedProp = state.proposals?.find((p) => p.id === newProposalId);
+    assert.equal(failedProp?.status, "failed");
+    assert.equal(failedProp?.error, "Provider timeout during test run");
+    assert.equal(host.sentCalls.length, 1);
+    assert.equal(host.sentCalls[0].threadId, "thr_comp");
+    const failureSummary = (host.sentCalls[0].input as Array<{ text: string }>)[0].text;
+    assert.ok(failureSummary.includes("Provider timeout during test run"));
+    assert.ok(failureSummary.includes("What is unverified:"));
+    assert.ok(failureSummary.includes("Decision needed:"));
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("server.ts integration (Lead): mode lead and LeadCycleState survive a fresh plugin(bb) reload over shared KV", async () => {
+  const sharedKv = new Map<string, unknown>();
+
+  const host1 = createWatchMockBb({
+    kv: sharedKv,
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+  });
+  try {
+    await plugin(host1.bb);
+    await host1.getRpc().setCopilotMode({ scopeKey: "thread:thr_lead_reload", mode: "lead" });
+    const staged = (await host1.getRpc().setLeadStage({
+      scopeKey: "thread:thr_lead_reload",
+      stage: "implement",
+    })) as CopilotState;
+    assert.equal(staged.mode, "lead");
+    assert.equal(staged.leadCycle?.currentStage, "implement");
+    assert.deepEqual(staged.leadCycle?.completedStages, ["explore", "plan", "improve"]);
+  } finally {
+    host1.cleanup();
+  }
+
+  const host2 = createWatchMockBb({
+    kv: sharedKv,
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+  });
+  try {
+    await plugin(host2.bb);
+    const reloaded = (await host2.getRpc().getCopilotState({
+      scopeKey: "thread:thr_lead_reload",
+    })) as CopilotState;
+    assert.equal(reloaded.mode, "lead");
+    assert.equal(reloaded.aifChatAvailable, true);
+    assert.equal(reloaded.leadCycle?.currentStage, "implement");
+    assert.deepEqual(reloaded.leadCycle?.completedStages, ["explore", "plan", "improve"]);
+  } finally {
+    host2.cleanup();
   }
 });

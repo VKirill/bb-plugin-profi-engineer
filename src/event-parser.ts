@@ -1,4 +1,4 @@
-import type { CardGlossaryEntry, StyleVariant, TermItem } from "./types";
+import type { CardGlossaryEntry, ProfiCardKind, ProfiCardProposal, StyleVariant, TermItem } from "./types";
 
 const HINDSIGHT_RE = /<hindsight-memory[\s\S]*?<\/hindsight-memory>/gi;
 
@@ -243,7 +243,7 @@ export function resolveGlossaryInput(
 }
 
 export interface NormalizedCardInput {
-  kind: "style-gallery" | "term-picker" | "before-after" | "visual-card" | "prompt-bridge" | "critic";
+  kind: ProfiCardKind;
   title: string;
   subtitle?: string;
   variants?: StyleVariant[];
@@ -255,6 +255,7 @@ export interface NormalizedCardInput {
   mockupHtml?: string;
   score?: number;
   weaknesses?: string[];
+  proposal?: ProfiCardProposal;
   speechText?: string;
 }
 
@@ -350,6 +351,22 @@ export function validateCardByKind(
     case "visual-card": {
       if (!mockupHtml && !visualQuery) {
         return { ok: false, error: "visual-card requires either mockupHtml or visualQuery." };
+      }
+      break;
+    }
+    case "route-proposal": {
+      if (!input.proposal) {
+        return { ok: false, error: "route-proposal requires a proposal payload." };
+      }
+      if (
+        !input.proposal.proposalId?.trim() ||
+        !input.proposal.scopeKey?.trim() ||
+        !input.proposal.reason?.trim()
+      ) {
+        return {
+          ok: false,
+          error: "route-proposal requires non-empty proposalId, scopeKey, and reason.",
+        };
       }
       break;
     }

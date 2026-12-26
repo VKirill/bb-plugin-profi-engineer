@@ -29,6 +29,7 @@ The companion agent emits structured cards via the `profi_emit_card` tool. Every
 | `visual-card` | Explain a concept or show a draft screen | Built-in SVG, Wikimedia reference photo, or sandboxed HTML/CSS mockup iframe |
 | `prompt-bridge` | Final ready-to-send prompt with optional explanation | Plain-language summary, optional 1-click **▶ Listen to explanation** (Gemini 3.8 TTS), prompt preview & send actions |
 | `critic` | Honest critique of a draft or agent reply | Numeric score (`/ 10`), concrete weak spots, and fix-oriented prompt |
+| `route-proposal` | Lead-mode execution launch proposal (`profi_propose_launch`) | Target route (`self`, `left-thread`, `new-thread`, `handoff-aif`), summary, and explicit **Confirm** / **Cancel** controls |
 
 ## 3. Saved Prompts Library (`Prompts`)
 
@@ -80,6 +81,14 @@ Click **📞 Call** in the sidebar header to talk with Profi Engineer in real ti
 - **Audio + optional screen share:** toggle **🎙 Mic** and **🖥 Screen** during the call.
 - **Live drafting into the left composer:** Profi Engineer drafts or submits prompts into the exact left composer while preserving your original draft across multiple voice drafts (`LiveDraftState`).
 - **Server-relayed security:** the server mints a short-lived ephemeral token and proxies `/live-ws` (`{ auth: "local" }`) to Google so your Gemini API key never reaches the browser.
+
+## 7. Copilot "Nearby" Mode (`Off / Watch / Lead`)
+
+Switch the per-thread mode pill in the sidebar header (`CopilotModeSwitcher`) to control how actively Profi Engineer works alongside the main thread:
+
+- **Off:** standard passive companion — replies only when you ask.
+- **Watch:** a background observer watches the left thread (and can check drafts on demand via `checkCopilotDraft`) using the configured Copilot observer fast model (falling back to the glossary fast model). When it spots a risk, misconception, or sharper wording, it surfaces a compact hint bar above the left composer (`WatchComposerBanner`) that you can dismiss or send to Profi Engineer in 1 click.
+- **Lead:** guides complex work through a 6-step engineering cycle (`explore → plan → improve → implement → verify → commit`) tracked in `LeadProgressBar`. Before launching execution in the left thread, a new thread, or handing off a plan to `aif-chat` (`handoffLaunchPlan`), the companion calls `profi_propose_launch` to emit a `route-proposal` card requiring explicit user confirmation.
 
 ## See Also
 

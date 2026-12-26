@@ -1,3 +1,5 @@
+import type { CopilotRoute, LeadStage } from "./modules/copilot/models/types.ts";
+
 export type SendMode = "draft" | "send";
 
 export type UiLocalePref = "auto" | "en" | "ru";
@@ -230,9 +232,30 @@ export interface StyleVariant {
   prompt: string;
 }
 
+export type ProfiCardKind =
+  | "style-gallery"
+  | "term-picker"
+  | "before-after"
+  | "visual-card"
+  | "prompt-bridge"
+  | "critic"
+  | "route-proposal";
+
+export interface ProfiCardProposal {
+  proposalId: string;
+  scopeKey: string;
+  route: CopilotRoute;
+  stage: LeadStage;
+  reason: string;
+  prompt?: string;
+  planPath?: string;
+  planTitle?: string;
+  aifChatAvailable?: boolean;
+}
+
 export interface ProfiCardPayload {
   id: string;
-  kind: "style-gallery" | "term-picker" | "before-after" | "visual-card" | "prompt-bridge" | "critic";
+  kind: ProfiCardKind;
   title: string;
   subtitle?: string;
   /** Linked main thread ID (when emitted from a thread-bound companion) so composer actions target the exact thread. */
@@ -266,6 +289,8 @@ export interface ProfiCardPayload {
   /** Critic fields */
   score?: number;
   weaknesses?: string[];
+  /** Lead-mode route proposal card payload */
+  proposal?: ProfiCardProposal;
   /** Optional concise Russian text for on-demand 1-click TTS playback */
   speechText?: string;
   createdAt: number;

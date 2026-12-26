@@ -4,32 +4,32 @@
 
 ## Project Overview
 
-BB plugin («Профи Инженер», v1.3.5) providing a personal dialog, specialist roles catalog, saved prompts library, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
+BB plugin («Профи Инженер», v1.3.5) providing a personal dialog, Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), specialist roles catalog, saved prompts library, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, observes or leads multi-step work (`explore → plan → improve → implement → verify → commit`) with `aif-chat` handoff, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
 
 ## Tech Stack
 
 - **Programming language:** TypeScript 5.7 (`strict: true`, ES2022, ESM `"type": "module"`, `allowImportingTsExtensions: true`)
 - **Framework:** BB Plugin SDK (`@get-bb/plugin-sdk` 0.6.255; engines `bb >=0.51.0`, `bbPluginSdk >=0.6.216`), React 19 (`react-jsx`)
 - **Architecture:** Structured Modules — Technical Layers (gradual migration; see [`.ai-factory/ARCHITECTURE.md`](.ai-factory/ARCHITECTURE.md))
-- **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 31 RPC methods); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 10 read queries)
-- **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `glossary:v1`, `roles:v1`, `rubric:*`, `prompts:v1`) + `0600` local fallback secret file
-- **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` plugin RPC
-- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test src/*.test.ts`, 30 tests)
+- **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 39 RPC methods: 31 original + 8 Copilot); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 12 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`)
+- **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `glossary:v1`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`) + `0600` local fallback secret file
+- **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` & `aif-chat` (`handoffLaunchPlan`) plugin RPC
+- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test src/*.test.ts`, 63 tests: 30 in `src/profi.test.ts` + 33 in `src/copilot.test.ts`)
 
 ## Project Structure
 
 ```tree
 bb-plugin-profi-engineer/
-├── server.ts                       # BB server entry: 31 RPC methods, 5 agent tools, /live-ws relay, KV, env-catalog, async glossary & Role Scout workers
-├── app.tsx                         # BB app entry: sidebar tab, New Thread action, thread action, composer menus/banner, card directive, settings slot
+├── server.ts                       # BB server entry: 39 RPC methods, 6 agent tools, /live-ws relay, KV, env-catalog, async workers & Copilot hooks
+├── app.tsx                         # BB app entry: sidebar tab, New Thread action, thread action, composer menus/banners, card directive, settings slot
 ├── app.css                         # Container-query responsive plugin stylesheet (desktop & mobile)
 ├── assets/icon.svg                 # Plugin branding icon
 ├── screenshots/                    # Marketplace screenshots (roles catalog, passport rubric, glossary mastery)
 ├── skills/profi-engineer/SKILL.md  # Bundled companion methodology skill
 ├── docs/SPEC.md                    # Product & UX specification
 ├── src/
-│   ├── contract.ts                 # Server Zod RPC contract (31 methods)
-│   ├── client-contract.ts          # Zero-Zod Standard Schema V1 client read contract (10 queries)
+│   ├── contract.ts                 # Server Zod RPC contract (39 methods)
+│   ├── client-contract.ts          # Zero-Zod Standard Schema V1 client read contract (12 queries)
 │   ├── events.ts                   # Realtime event constants
 │   ├── types.ts                    # Shared types, defaults, normalizePrefs
 │   ├── event-parser.ts             # Main-thread event extraction, card validation, boundary tag escaping
@@ -44,8 +44,12 @@ bb-plugin-profi-engineer/
 │   ├── glossary.tsx                # ProfiGlossaryTab UI (mastery toggles & search)
 │   ├── settings.tsx                # Lazy-loaded ProfiSettingsSection UI
 │   ├── profi.test.ts               # 30 unit & server.ts integration tests
+│   ├── copilot.test.ts             # 33 unit & integration tests (background-workers, companion, Copilot Watch/Lead)
 │   └── modules/                    # Target Structured Modules feature directories
+│       ├── background-workers/     # Shared hidden worker runner (timeout, cancellation, token invalidation, guaranteed thread cleanup)
+│       ├── companion/              # Main-thread reader, companion repository & lifecycle, bb.agents.configure routing, SidebarHeaderBar UI
 │       ├── composer-bridge/        # Native composer '+' & 'Send' menu handoffs, TTL queue, native Compose redirect
+│       ├── copilot/                # Nearby mode (Off/Watch/Lead), Watch observer & hint bar, Lead 6-step cycle, route-proposal & aif-chat handoff
 │       ├── i18n/                   # Full EN/RU localization dictionary, locale detection & useLocale hook
 │       ├── prompts/                # Saved Prompts Library (models, KV repository, PromptsLibraryTab UI)
 │       └── session-brief/          # Two-Stage Role Scout, domain mastery, role similarity/cross-breeding, Passport & Roles Catalog UI
@@ -56,11 +60,11 @@ bb-plugin-profi-engineer/
 
 | File | Purpose |
 | --- | --- |
-| `server.ts` | Registers `rpcContract`, 5 agent tools (`profi_read_main_thread`, `profi_emit_card`, `profi_set_persona`, `profi_save_prompt`, `profi_list_prompts`), `/live-ws` Gemini Live relay, `thread.idle`/`thread.failed` async glossary & Role Scout hooks, KV persistence, and secret resolution |
-| `app.tsx` | Registers BB slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`) and hosts the 4-tab sidebar (`Chat`, `Prompts`, `Roles`, `Glossary`) + live voice call UI |
-| `src/contract.ts` & `src/client-contract.ts` | Server Zod RPC contract and zero-Zod browser read contract with matching BB cache tags |
-| `src/modules/` | Feature modules (`composer-bridge`, `i18n`, `prompts`, `session-brief`) exposing public APIs via `index.ts` |
-| `src/profi.test.ts` | Unit and `server.ts` integration tests covering contracts, safety guards, live draft state, composer bridge, i18n, role similarity, prompts, ownership, and async workers |
+| `server.ts` | Registers `rpcContract` (39 methods), 6 agent tools (`profi_read_main_thread`, `profi_emit_card`, `profi_set_persona`, `profi_save_prompt`, `profi_list_prompts`, `profi_propose_launch`), `/live-ws` Gemini Live relay, `thread.idle`/`thread.failed` async glossary, Role Scout & Copilot Watch/Lead hooks, KV persistence, and secret resolution |
+| `app.tsx` | Registers BB slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`) and hosts the 4-tab sidebar (`Chat`, `Prompts`, `Roles`, `Glossary`), Copilot mode/progress UI, and live voice call UI |
+| `src/contract.ts` & `src/client-contract.ts` | Server Zod RPC contract (39 methods) and zero-Zod browser read contract (12 queries) with matching BB cache tags |
+| `src/modules/` | Feature modules (`background-workers`, `companion`, `composer-bridge`, `copilot`, `i18n`, `prompts`, `session-brief`) exposing public APIs via `index.ts` |
+| `src/profi.test.ts` & `src/copilot.test.ts` | 63 unit and `server.ts` integration tests covering contracts, safety guards, live draft state, composer bridge, i18n, role similarity, prompts, ownership, background workers, companion lifecycle, and Copilot Watch/Lead |
 | `package.json` | Manifest (`bb.server`, `bb.app`, `bb.skills`), marketplace metadata, engines, dependencies, and verification scripts |
 
 ## Documentation
@@ -93,6 +97,7 @@ npm run build        # npm run typecheck && npm test && bb plugin build .
 - **Two-stage information barrier:** Role Scout Stage 2 rubric compilation must stay strictly chat-blind (`{ role, domain }` only) so one-off chat details never leak into cross-project role rubrics.
 - **Untrusted content safety:** Escape untrusted text inside XML boundary tags (`escapeBoundaryTag`) and wrap all `mockupHtml` through `wrapMockupHtml` (strips `<script>` tags) inside sandboxed iframes.
 - **Manual persona pin protection:** Agent calls (`profi_set_persona`, `profi_emit_card`) and automatic Role Scout runs must never overwrite a user's `manual` pinned `PersonaLens`.
+- **Diagnostics & privacy invariants:** Structured `bb.log` prefixes (`[background-workers]`, `[companion.*]`, `[copilot.watch]`, `[copilot.lead]`) must never log API keys, tokens, or full user private drafts.
 - **Relative `.ts` imports on server:** Server-side and shared pure files keep `.ts` extensions on relative imports so `node --experimental-strip-types --test` runs directly.
 
 ## AI Context Files

@@ -1,5 +1,5 @@
 import type { StandardSchemaV1 } from "@get-bb/plugin-sdk/app";
-import type { CopilotState } from "./modules/copilot/models/types";
+import type { CopilotProposal, CopilotState } from "./modules/copilot/models/types";
 import type { StoredPromptItem } from "./modules/prompts/models/types";
 import type { DomainMasterySummary, StoredRoleProfile } from "./modules/session-brief/models/types";
 import type { PersonaLens, ProfiCardPayload, ProfiPrefs, StoredGlossaryItem } from "./types";
@@ -88,6 +88,11 @@ export const clientReadContract = {
   getCopilotState: {
     input: pass<{ scopeKey: string }>(),
     output: pass<CopilotState>(),
+    tags: (input: { scopeKey: string }) => ["copilot", `copilot:${input.scopeKey}`] as const,
+  },
+  getCopilotProposalStatus: {
+    input: pass<{ scopeKey: string; proposalId: string }>(),
+    output: pass<{ proposal: CopilotProposal | null; state: CopilotState }>(),
     tags: (input: { scopeKey: string }) => ["copilot", `copilot:${input.scopeKey}`] as const,
   },
 } as const;

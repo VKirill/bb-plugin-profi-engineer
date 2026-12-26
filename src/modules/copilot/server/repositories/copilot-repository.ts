@@ -1,23 +1,34 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { COPILOT_CHANGED_EVENT } from "../../../../events.ts";
+import { createDefaultLeadCycleState } from "../../models/lead-state.ts";
 import { normalizeCopilotMode, normalizeCopilotState } from "../../models/mode-state.ts";
 import {
   COPILOT_MODE_PREFIX,
   COPILOT_STATE_PREFIX,
   MAX_SEEN_HINT_FINGERPRINTS,
   type CopilotMode,
+  type CopilotProposal,
   type CopilotState,
+  type LeadCycleState,
 } from "../../models/types.ts";
 
 const MAX_MODE_CACHE = 200;
+const MAX_STORED_PROPOSALS = 30;
 
 export interface CopilotRepository {
   getCachedMode(scopeKey: string): CopilotMode;
+  getCachedLeadCycle(scopeKey: string): LeadCycleState | null;
   getState(scopeKey: string): Promise<CopilotState>;
   setMode(scopeKey: string, mode: CopilotMode): Promise<CopilotState>;
   saveState(state: CopilotState): Promise<CopilotState>;
   dismissHint(scopeKey: string, hintId?: string): Promise<CopilotState>;
   setChecking(scopeKey: string, checking: boolean): Promise<CopilotState>;
+  upsertProposal(scopeKey: string, proposal: CopilotProposal): Promise<CopilotState>;
+  getProposal(
+    scopeKey: string,
+    proposalId: string,
+  ): Promise<{ state: CopilotState; proposal: CopilotProposal | null }>;
+  setLeadCycle(scopeKey: string, leadCycle: LeadCycleState): Promise<CopilotState>;
 }
 
 function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -51,9 +62,14 @@ function clampFingerprints(fingerprints: readonly string[]): string[] {
 
 export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
   const modeCache = new Map<string, CopilotMode>();
+  const leadCycleCache = new Map<string, LeadCycleState | null>();
 
   const cacheMode = (scopeKey: string, mode: CopilotMode): void => {
     setBoundedEntry(modeCache, scopeKey, mode, MAX_MODE_CACHE);
+  };
+
+  const cacheLeadCycle = (scopeKey: string, leadCycle: LeadCycleState | undefined): void => {
+    setBoundedEntry(leadCycleCache, scopeKey, leadCycle ?? null, MAX_MODE_CACHE);
   };
 
   const notifyChanged = (state: CopilotState): void => {
@@ -80,6 +96,10 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
     return modeCache.get(scopeKey) ?? "off";
   };
 
+  const getCachedLeadCycle = (scopeKey: string): LeadCycleState | null => {
+    return leadCycleCache.get(scopeKey) ?? null;
+  };
+
   const getState = async (scopeKey: string): Promise<CopilotState> => {
     const [rawMode, rawState] = await Promise.all([
       bb.storage.kv.get<unknown>(`${COPILOT_MODE_PREFIX}${scopeKey}`),
@@ -89,17 +109,23 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
       rawMode !== undefined && rawMode !== null ? normalizeCopilotMode(rawMode) : undefined;
     const normalized = normalizeCopilotState(scopeKey, rawState, modeOverride);
     cacheMode(scopeKey, normalized.mode);
+    cacheLeadCycle(scopeKey, normalized.leadCycle);
     return normalized;
   };
 
   const persistState = async (state: CopilotState): Promise<CopilotState> => {
     const clampedFingerprints = clampFingerprints(state.seenFingerprints);
+    const boundedProposals =
+      state.proposals && state.proposals.length > MAX_STORED_PROPOSALS
+        ? state.proposals.slice(-MAX_STORED_PROPOSALS)
+        : state.proposals;
     const normalized = stripUndefined(
       normalizeCopilotState(
         state.scopeKey,
         {
           ...state,
           seenFingerprints: clampedFingerprints,
+          ...(boundedProposals !== undefined ? { proposals: boundedProposals } : {}),
           updatedAt: Date.now(),
         },
         state.mode,
@@ -110,6 +136,7 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
       bb.storage.kv.set(`${COPILOT_STATE_PREFIX}${normalized.scopeKey}`, normalized),
     ]);
     cacheMode(normalized.scopeKey, normalized.mode);
+    cacheLeadCycle(normalized.scopeKey, normalized.leadCycle);
     notifyChanged(normalized);
     return normalized;
   };
@@ -121,6 +148,9 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
       ...current,
       mode: nextMode,
       ...(nextMode === "off" ? { activeHint: null, checking: false } : {}),
+      ...(nextMode === "lead" && !current.leadCycle
+        ? { leadCycle: createDefaultLeadCycleState() }
+        : {}),
       updatedAt: Date.now(),
     };
     return persistState(next);
@@ -154,12 +184,56 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
     });
   };
 
+  const upsertProposal = async (
+    scopeKey: string,
+    proposal: CopilotProposal,
+  ): Promise<CopilotState> => {
+    const current = await getState(scopeKey);
+    const existing = [...(current.proposals ?? [])];
+    const idx = existing.findIndex((item) => item.id === proposal.id);
+    if (idx >= 0) {
+      existing[idx] = proposal;
+    } else {
+      existing.push(proposal);
+    }
+    const bounded =
+      existing.length > MAX_STORED_PROPOSALS ? existing.slice(-MAX_STORED_PROPOSALS) : existing;
+    return persistState({
+      ...current,
+      proposals: bounded,
+    });
+  };
+
+  const getProposal = async (
+    scopeKey: string,
+    proposalId: string,
+  ): Promise<{ state: CopilotState; proposal: CopilotProposal | null }> => {
+    const state = await getState(scopeKey);
+    const proposal = state.proposals?.find((item) => item.id === proposalId) ?? null;
+    return { state, proposal };
+  };
+
+  const setLeadCycle = async (
+    scopeKey: string,
+    leadCycle: LeadCycleState,
+  ): Promise<CopilotState> => {
+    const current = await getState(scopeKey);
+    return persistState({
+      ...current,
+      leadCycle,
+    });
+  };
+
   return {
     getCachedMode,
+    getCachedLeadCycle,
     getState,
     setMode,
     saveState,
     dismissHint,
     setChecking,
+    upsertProposal,
+    getProposal,
+    setLeadCycle,
   };
 }
