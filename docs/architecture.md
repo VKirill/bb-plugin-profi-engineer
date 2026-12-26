@@ -1,0 +1,84 @@
+[← Features & Workflow](features.md) · [Back to README](../README.md) · [Product & UX Spec (RU) →](SPEC.md)
+
+# Architecture & Development
+
+This reference describes the runtime architecture, module layout, contracts, security invariants, and local verification workflow for contributors working on `bb-plugin-profi-engineer`.
+
+## Runtime Overview
+
+Profi Engineer runs across two BB plugin runtimes declared in `package.json` (no `bb.host` runtime):
+
+| Runtime | Entry Point | Responsibilities |
+| --- | --- | --- |
+| **Server** | `server.ts` | 31 typed RPC methods (`rpcContract`), 5 companion agent tools, `/live-ws` Gemini Live WebSocket relay, `thread.idle`/`thread.failed` async glossary & Role Scout workers, KV persistence, Wikimedia image search, Gemini token/TTS adapters, `env-catalog` + `0600` secret resolution. |
+| **App (Browser)** | `app.tsx` | Registers BB UI slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`), hosts the 4-tab sidebar, live voice WebSocket/Audio/Screen client, and main-composer bridge. |
+| **Skill** | `skills/profi-engineer/SKILL.md` | Bundled companion methodology skill attached to companion threads. |
+
+## Module Structure
+
+The codebase follows **Structured Modules — Technical Layers** under gradual migration (see [`.ai-factory/ARCHITECTURE.md`](../.ai-factory/ARCHITECTURE.md)):
+
+- **Active feature modules (`src/modules/`):**
+  - `src/modules/composer-bridge/` — scope resolution, TTL-bounded handoff queue (`HANDOFF_TTL_MS`), native sidebar opening, and Compose redirect recovery.
+  - `src/modules/i18n/` — typed EN/RU dictionary (`t()`, `formatLineUnit`), BB DOM & browser locale detection, and `useLocale()` hook.
+  - `src/modules/prompts/` — Saved Prompts Library models, normalization, `prompts:v1` KV repository, and `PromptsLibraryTab`.
+  - `src/modules/session-brief/` — Two-Stage Role Scout prompt/parser services, domain mastery calculator, stem/token role similarity & cross-breeding, `PersonaPassportPopover`, and `RolesCatalogTab`.
+- **Legacy root & flat `src/` files:** `server.ts`, `app.tsx`, `app.css`, and flat helpers (`src/contract.ts`, `src/client-contract.ts`, `src/events.ts`, `src/types.ts`, `src/event-parser.ts`, `src/prompts.ts`, `src/smart-actions.ts`, `src/gemini.ts`, `src/visuals.ts`, `src/glossary-extractor.ts`, `src/live-draft.ts`, `src/live-call.ts`, `src/cards.tsx`, `src/glossary.tsx`, `src/settings.tsx`) remain in place and migrate incrementally when touched.
+
+All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `server/{handlers,services,repositories}/`, `ui/`).
+
+## Contracts & Agent Tools
+
+### Dual RPC Contract (Zero-Zod Browser Bundle)
+
+- **Server (`src/contract.ts`):** full Zod 4 validation across 31 RPC methods (`getPrefs`, `setPrefs`, `listSetupOptions`, `getCompanion`, `listCompanions`, `selectCompanion`, `startCompanion`, `resetCompanion`, `syncMainDraft`, `getCard`, `createLiveSession`, `synthesizeTts`, `searchTermImage`, `getPersona`, `setPersona`, `prepareSessionBrief`, `getDomainMastery`, `listRoles`, `selectSavedRole`, `deleteSavedRole`, `consolidateRoles`, `listGlossary`, `toggleGlossaryMastered`, `deleteGlossaryTerm`, `updateGlossaryTerm`, `recordGlossaryUse`, `listPrompts`, `savePrompt`, `deletePrompt`, `togglePromptPinned`, `recordPromptUse`).
+- **Client (`src/client-contract.ts`):** zero-dependency Standard Schema V1 pass-through for the 10 read queries used by `experimental_useRpcQuery`. Never import `zod` at runtime in `app.tsx` or `src/**/*.tsx` — this keeps ~198 KB of Zod out of `dist/app.js`.
+
+### Companion Agent Tools
+
+| Tool Name | Purpose |
+| --- | --- |
+| `profi_read_main_thread` | Paginates backward over main-thread events and includes live synced left-composer drafts |
+| `profi_emit_card` | Validates and persists an interactive card (`style-gallery`, `term-picker`, `before-after`, `visual-card`, `prompt-bridge`, `critic`), triggers async glossary enrichment |
+| `profi_set_persona` | Updates the active specialist role/domain/focus (blocked when user pinned a `manual` role) |
+| `profi_save_prompt` | Saves or deduplicates a reusable prompt into `prompts:v1` with `source: "agent"` |
+| `profi_list_prompts` | Lists saved prompts so the companion can reuse or reference existing templates |
+
+## Persistence (BB KV & Local Secrets)
+
+| Key / Path | Owner | Purpose |
+| --- | --- | --- |
+| `prefs` | `settings` | Normalized `ProfiPrefs` (never stores raw API keys) |
+| `<dataDir>/secrets.json` (`0600`) | `settings` | Optional manual fallback Gemini API key |
+| `companion:<scopeKey>` | `companion` | Active companion thread ID per main thread or new-thread scope |
+| `history:<scopeKey>` | `companion` | Bounded (`<= 200`) companion dialog history per scope |
+| `card:<cardId>` | `cards` | Persisted `ProfiCardPayload` rendered by `ProfiCardDirective` |
+| `persona:<scopeKey>` | `persona` | Active `PersonaLens` (`auto` or `manual`) |
+| `glossary:v1` | `glossary` | Bounded (`<= 500`) cross-domain glossary items with `mastered` state |
+| `roles:v1` | `session-brief` | Cross-project `StoredRoleProfile[]` catalog with criteria, red flags, and aliases |
+| `rubric:<roleKey>` | `session-brief` | Cached Stage 2 chat-blind rubrics keyed by normalized `{ role, domain }` |
+| `prompts:v1` | `prompts` | Bounded (`<= 200`) saved prompts (`user` and `agent` sources) |
+
+## Security & Isolation Invariants
+
+1. **Strict secret isolation:** Gemini API keys never leave the server, are never saved in KV, and are never logged. Live calls mint short-lived ephemeral tokens and proxy through `/live-ws` (`{ auth: "local" }`).
+2. **Thread isolation & fail-closed ownership:** companion and worker threads spawn with `lifecycleOwnerThreadId` (never `parentThreadId`). `selectCompanion` verifies ownership metadata and fails closed on metadata errors.
+3. **Two-stage information barrier:** Stage 2 rubric compilation receives `{ role, domain }` only — never raw chat history.
+4. **Untrusted content & HTML safety:** all untrusted text placed inside XML prompt boundaries goes through `escapeBoundaryTag`; all `mockupHtml` passes through `wrapMockupHtml` (strips `<script>` tags) inside sandboxed iframes.
+5. **Manual persona protection:** `profi_set_persona`, `profi_emit_card`, and automatic Role Scout runs never overwrite a `manual` pinned `PersonaLens`.
+
+## Development & Verification Commands
+
+Server and pure shared files use explicit `.ts` extensions on relative imports (`allowImportingTsExtensions: true`) so Node executes tests directly without a transpile step:
+
+```sh
+npm run typecheck    # tsc --noEmit
+npm test             # node --experimental-strip-types --test src/*.test.ts (30 tests)
+npm run build        # npm run typecheck && npm test && bb plugin build .
+```
+
+## See Also
+
+- [Getting Started](getting-started.md) — installation and plugin configuration
+- [Features & Workflow](features.md) — user-facing behavior of tabs, cards, and live voice
+- [Product & UX Spec (RU)](SPEC.md) — Russian product specification
