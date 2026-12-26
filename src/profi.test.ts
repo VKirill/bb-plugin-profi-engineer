@@ -2221,8 +2221,11 @@ test("composer-bridge resolves scopes, queues handoffs with TTL, and redirects t
   );
   assert.equal(redirected, "navigated-to-compose");
   assert.deepEqual(navigatedTo, { projectId: "proj_selected" });
-  assert.equal(store.consumeNativeComposeOpen(), true);
-  assert.equal(store.consumeNativeComposeOpen(), false);
+  // Must stay armed until the destination native panel actually succeeds (prevents source-page consumption race)
+  assert.equal(store.hasPendingNativeComposeOpen(), true);
+  assert.equal(store.hasPendingNativeComposeOpen(), true);
+  store.clearNativeComposeOpen();
+  assert.equal(store.hasPendingNativeComposeOpen(), false);
 });
 
 test("server.ts integration: startCompanion on a new-thread automatically launches Role Scout when fast model is configured", async () => {

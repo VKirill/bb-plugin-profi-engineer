@@ -100,6 +100,8 @@ export interface ComposerBridgeStore {
   peekPromptHandoff(): PendingPromptHandoff | null;
   subscribeHandoff(listener: () => void): () => void;
   requestNativeComposeOpen(now?: number): void;
+  hasPendingNativeComposeOpen(now?: number): boolean;
+  clearNativeComposeOpen(): void;
   consumeNativeComposeOpen(now?: number): boolean;
   subscribeNativeOpen(listener: () => void): () => void;
 }
@@ -159,6 +161,19 @@ export function createComposerBridgeStore(): ComposerBridgeStore {
     requestNativeComposeOpen(now = Date.now()) {
       pendingNativeOpenAt = now;
       emitNativeOpen();
+    },
+
+    hasPendingNativeComposeOpen(now = Date.now()) {
+      if (pendingNativeOpenAt === null) return false;
+      if (now - pendingNativeOpenAt > HANDOFF_TTL_MS) {
+        pendingNativeOpenAt = null;
+        return false;
+      }
+      return true;
+    },
+
+    clearNativeComposeOpen() {
+      pendingNativeOpenAt = null;
     },
 
     consumeNativeComposeOpen(now = Date.now()) {

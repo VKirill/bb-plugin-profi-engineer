@@ -1201,14 +1201,32 @@ function ProfiAutoOpenWatcher() {
 
   useEffect(() => {
     if (!shouldCheck) return;
-    const tryOpenFromRedirect = () => {
-      if (!composerBridge.consumeNativeComposeOpen()) return;
-      panel.openTab({
+    let timer: number | null = null;
+    const attemptOpen = (): boolean => {
+      if (!composerBridge.hasPendingNativeComposeOpen()) return true;
+      const opened = panel.openTab({
         tab: { id: TAB_ID, context: { kind: "thread" }, availability: "action" },
       });
+      if (opened) {
+        composerBridge.clearNativeComposeOpen();
+        return true;
+      }
+      return false;
     };
-    tryOpenFromRedirect();
-    return composerBridge.subscribeNativeOpen(tryOpenFromRedirect);
+    const schedule = () => {
+      if (attemptOpen()) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        attemptOpen();
+      }, 160);
+    };
+    schedule();
+    const unsub = composerBridge.subscribeNativeOpen(schedule);
+    return () => {
+      unsub();
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [panel, shouldCheck]);
 
   useEffect(() => {
