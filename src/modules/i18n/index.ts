@@ -294,6 +294,8 @@ const en = {
   sendMenuToEngineerLabel: "To Engineer",
   sendMenuToEngineerDesc: "Send draft to Profi Engineer on the right",
   composerOpenProfiTitle: "Open Profi Engineer",
+  composerOpenProfiActiveTitle: "Open active Profi Engineer chat",
+  overlayCloseLabel: "Hide",
   overlayCloseAria: "Close Profi Engineer panel",
 } as const;
 
@@ -587,6 +589,8 @@ const ru: Record<I18nKey, string> = {
   sendMenuToEngineerLabel: "Инженеру",
   sendMenuToEngineerDesc: "Отправить черновик Профи Инженеру справа",
   composerOpenProfiTitle: "Открыть Профи Инженера",
+  composerOpenProfiActiveTitle: "Открыть чат Профи Инженера (есть активный диалог)",
+  overlayCloseLabel: "Свернуть",
   overlayCloseAria: "Закрыть панель Профи Инженера",
 };
 

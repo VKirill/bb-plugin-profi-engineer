@@ -7,6 +7,7 @@ import {
 
 export interface ProfiOverlayDrawerProps {
   title: string;
+  closeLabel: string;
   closeAriaLabel: string;
   icon: ReactNode;
   renderContent: (state: OverlayDrawerState) => ReactNode;
@@ -14,6 +15,7 @@ export interface ProfiOverlayDrawerProps {
 
 export function ProfiOverlayDrawer({
   title,
+  closeLabel,
   closeAriaLabel,
   icon,
   renderContent,
@@ -74,19 +76,17 @@ export function ProfiOverlayDrawer({
     }
   }, [state.open]);
 
-  // Dismiss on Escape when focus is inside the non-modal drawer and no inner dialog/menu handled it.
+  // Dismiss on Escape from anywhere on the page unless a nested menu/dialog already handled it.
   useEffect(() => {
     if (!state.open) return;
-    const el = dialogRef.current;
-    if (!el) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
         composerBridge.closeOverlay();
       }
     };
-    el.addEventListener("keydown", onKeyDown);
-    return () => el.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [state.open]);
 
   return (
@@ -110,7 +110,8 @@ export function ProfiOverlayDrawer({
               title={closeAriaLabel}
               onClick={() => composerBridge.closeOverlay()}
             >
-              ✕
+              <span>✕</span>
+              <span>{closeLabel}</span>
             </button>
           </div>
           <div className="pe-overlay-drawer-body">{renderContent(state)}</div>

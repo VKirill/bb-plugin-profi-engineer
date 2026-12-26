@@ -2225,3 +2225,33 @@ test("composer-bridge resolves scopes, queues handoffs with TTL, and falls back 
   assert.equal(toggledClosed, "closed-overlay");
   assert.equal(store.getOverlayState().open, false);
 });
+
+test("server.ts integration: startCompanion on a new-thread automatically launches Role Scout when fast model is configured", async () => {
+  const host = createMockBb();
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({
+      glossaryProviderId: "openrouter",
+      glossaryModel: "deepseek-v4.1-flash",
+    });
+
+    const started = (await host.getRpc().startCompanion({
+      scopeKey: "new-thread:proj_demo",
+      mainThreadId: null,
+      projectId: "proj_demo",
+      prompt: "Хочу заложить методологию AI Factory и оркестрацию задач через aif-helper",
+    })) as { companionThreadId: string };
+    assert.ok(started.companionThreadId);
+
+    // Give the async microtask inside spawnBriefScoutWorker a tick to spawn the classifier scout
+    await new Promise((r) => setTimeout(r, 25));
+
+    const scoutSpawn = host.spawnedCalls.find(
+      (c) => (c.pluginMetadata as Record<string, unknown> | undefined)?.role === "profi-brief-classifier",
+    );
+    assert.ok(scoutSpawn, "startCompanion on new-thread must auto-spawn Role Scout");
+    assert.match(String(scoutSpawn.prompt ?? ""), /AI Factory/);
+  } finally {
+    host.cleanup();
+  }
+});

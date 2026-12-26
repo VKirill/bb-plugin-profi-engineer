@@ -1190,24 +1190,45 @@ function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
 function ProfiComposerActionButton() {
   const composer = useComposer();
   const panel = experimental_useAppPanel();
-  if (composer.key.includes(PROFI_DRAFT_KEY_PREFIX)) return null;
-  if (composer.scope.kind !== "new-thread" && composer.scope.kind !== "thread") return null;
+  const isOwnProfi = composer.key.includes(PROFI_DRAFT_KEY_PREFIX);
+  const isSupportedScope =
+    !isOwnProfi && (composer.scope.kind === "new-thread" || composer.scope.kind === "thread");
+  const target = isSupportedScope
+    ? resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX)
+    : null;
 
+  const companionQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getCompanion",
+    input: {
+      scopeKey: target?.scopeKey ?? "new-thread:personal",
+      mainThreadId: target?.mainThreadId ?? null,
+    },
+    enabled: Boolean(target),
+  });
+
+  if (!target) return null;
+
+  const hasActiveChat = Boolean(companionQuery.data?.companionThreadId);
   const locale = resolveLocale(readCachedLocalePref() ?? "auto");
-  const label = t("composerOpenProfiTitle", {}, locale);
+  const label = t(
+    hasActiveChat ? "composerOpenProfiActiveTitle" : "composerOpenProfiTitle",
+    {},
+    locale,
+  );
 
   return (
     <button
       type="button"
-      className="pe-composer-trigger"
+      className={`pe-composer-trigger ${hasActiveChat ? "has-active" : ""}`}
       title={label}
       aria-label={label}
       onClick={() => {
-        const target = resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX);
         toggleProfiSurface(panel, target, composerBridge);
       }}
     >
       <ProfiEngineerIcon className="pe-composer-trigger-ico" />
+      {hasActiveChat && <span className="pe-composer-trigger-dot" aria-hidden="true" />}
     </button>
   );
 }
@@ -1218,6 +1239,7 @@ function ProfiOverlayHost() {
   return (
     <ProfiOverlayDrawer
       title={t("pluginTitle", {}, locale)}
+      closeLabel={t("overlayCloseLabel", {}, locale)}
       closeAriaLabel={t("overlayCloseAria", {}, locale)}
       icon={<ProfiEngineerIcon className="pe-topbar-icon" />}
       renderContent={(state) => (

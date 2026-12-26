@@ -2495,6 +2495,24 @@ export default async function plugin(bb: BbPluginApi) {
             });
           }
           setBoundedCache(companionCache, scopeKey, existingId);
+          const reuseScoutText = (prompt ?? extractFirstTextFromInput(composerRequest?.input) ?? mainDraftText ?? "").trim();
+          if (
+            prefs.glossaryProviderId &&
+            prefs.glossaryModel &&
+            reuseScoutText &&
+            (!latestPersona || (latestPersona.mode !== "manual" && latestPersona.status !== "ready"))
+          ) {
+            spawnBriefScoutWorker({
+              scopeKey,
+              mainThreadId,
+              projectId: resolvedProjectId,
+              companionThreadId: existingId,
+              mode: "auto",
+              mainDraftText: reuseScoutText,
+              notifyLiveChat: true,
+              prefs,
+            });
+          }
           return { companionThreadId: existingId };
         } catch {
           // recreate below
@@ -2563,6 +2581,27 @@ export default async function plugin(bb: BbPluginApi) {
       setBoundedCache(companionCache, scopeKey, newId);
       bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
       bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
+
+      // Kick off automatic Role Scout on new-thread / first-turn starts when no ready or manual persona exists yet.
+      const scoutSeedText = (firstText || mainDraftText || "").trim();
+      if (
+        prefs.glossaryProviderId &&
+        prefs.glossaryModel &&
+        scoutSeedText &&
+        (!savedScopePersona || (savedScopePersona.mode !== "manual" && savedScopePersona.status !== "ready"))
+      ) {
+        spawnBriefScoutWorker({
+          scopeKey,
+          mainThreadId,
+          projectId: resolvedProjectId,
+          companionThreadId: newId,
+          mode: "auto",
+          mainDraftText: scoutSeedText,
+          notifyLiveChat: true,
+          prefs,
+        });
+      }
+
       return { companionThreadId: newId };
     },
 
