@@ -30,11 +30,9 @@ import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
 import {
   composerBridge,
   computeProfiScopeKey,
-  openProfiSurface,
+  openNativeProfiSidebar,
   resolveComposerTarget,
-  toggleProfiSurface,
 } from "./src/modules/composer-bridge/index";
-import { ProfiOverlayDrawer } from "./src/modules/composer-bridge/ui/ProfiOverlayDrawer";
 import { PersonaPassportPopover } from "./src/modules/session-brief/ui/PersonaPassportPopover";
 import { RolesCatalogTab } from "./src/modules/session-brief/ui/RolesCatalogTab";
 import {
@@ -1186,75 +1184,7 @@ function NewThreadProfiPanel(props: PluginNewThreadPanelProps) {
   );
 }
 
-/** Compact 🔥 trigger button in the left composer action bar (works on root New Thread, threads, and plugin pages like Проекты и разделы). */
-function ProfiComposerActionButton() {
-  const composer = useComposer();
-  const panel = experimental_useAppPanel();
-  const isOwnProfi = composer.key.includes(PROFI_DRAFT_KEY_PREFIX);
-  const isSupportedScope =
-    !isOwnProfi && (composer.scope.kind === "new-thread" || composer.scope.kind === "thread");
-  const target = isSupportedScope
-    ? resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX)
-    : null;
-
-  const companionQuery = experimental_useRpcQuery({
-    contract: clientReadContract,
-    method: "getCompanion",
-    input: {
-      scopeKey: target?.scopeKey ?? "new-thread:personal",
-      mainThreadId: target?.mainThreadId ?? null,
-    },
-    enabled: Boolean(target),
-  });
-
-  if (!target) return null;
-
-  const hasActiveChat = Boolean(companionQuery.data?.companionThreadId);
-  const locale = resolveLocale(readCachedLocalePref() ?? "auto");
-  const label = t(
-    hasActiveChat ? "composerOpenProfiActiveTitle" : "composerOpenProfiTitle",
-    {},
-    locale,
-  );
-
-  return (
-    <button
-      type="button"
-      className={`pe-composer-trigger ${hasActiveChat ? "has-active" : ""}`}
-      title={label}
-      aria-label={label}
-      onClick={() => {
-        toggleProfiSurface(panel, target, composerBridge);
-      }}
-    >
-      <ProfiEngineerIcon className="pe-composer-trigger-ico" />
-      {hasActiveChat && <span className="pe-composer-trigger-dot" aria-hidden="true" />}
-    </button>
-  );
-}
-
-/** Fallback non-modal right drawer for plugin pages (e.g. Проекты и разделы) where BB does not host foreign side-panel tabs. */
-function ProfiOverlayHost() {
-  const locale = resolveLocale(readCachedLocalePref() ?? "auto");
-  return (
-    <ProfiOverlayDrawer
-      title={t("pluginTitle", {}, locale)}
-      closeLabel={t("overlayCloseLabel", {}, locale)}
-      closeAriaLabel={t("overlayCloseAria", {}, locale)}
-      icon={<ProfiEngineerIcon className="pe-topbar-icon" />}
-      renderContent={(state) => (
-        <ProfiEngineerSidebar
-          mainThreadId={state.mainThreadId}
-          projectId={state.projectId}
-          sectionId={state.sectionId}
-          environmentId={state.environmentId}
-        />
-      )}
-    />
-  );
-}
-
-/** Silent watcher for the "autoOpenOnNewThread" preference (shares cached getPrefs query, renders nothing). */
+/** Silent watcher that opens Profi Engineer in BB's native right sidebar on New Thread (via preference or Send→"Инженеру" redirect). */
 function ProfiAutoOpenWatcher() {
   const panel = experimental_useAppPanel();
   const composer = useComposer();
@@ -1268,6 +1198,18 @@ function ProfiAutoOpenWatcher() {
     input: {},
     enabled: shouldCheck,
   });
+
+  useEffect(() => {
+    if (!shouldCheck) return;
+    const tryOpenFromRedirect = () => {
+      if (!composerBridge.consumeNativeComposeOpen()) return;
+      panel.openTab({
+        tab: { id: TAB_ID, context: { kind: "thread" }, availability: "action" },
+      });
+    };
+    tryOpenFromRedirect();
+    return composerBridge.subscribeNativeOpen(tryOpenFromRedirect);
+  }, [panel, shouldCheck]);
 
   useEffect(() => {
     if (!shouldCheck || autoOpenedRef.current || !prefsQuery.data?.autoOpenOnNewThread) {
@@ -1308,11 +1250,6 @@ export default definePluginApp((app) => {
     component: NewThreadProfiPanel,
   });
 
-  app.slots.experimental_appOverlay({
-    id: "profi-engineer-drawer",
-    component: ProfiOverlayHost,
-  });
-
   app.slots.experimental_threadAction({
     id: "open-profi-engineer",
     title: "Профи Инженер",
@@ -1332,7 +1269,6 @@ export default definePluginApp((app) => {
   app.composer.customize({
     id: "profi-engineer-auto-open",
     scopes: ["new-thread", "thread"],
-    actions: [{ id: "profi-open", component: ProfiComposerActionButton }],
     banners: [{ id: "auto-open-new-thread", chrome: "bare", component: ProfiAutoOpenWatcher }],
     sendMenu: [
       {
@@ -1342,24 +1278,28 @@ export default definePluginApp((app) => {
         description: t("sendMenuToEngineerDesc", {}, bootLocale),
         disabled: (composer) =>
           composer.isEmpty || composer.key.includes(PROFI_DRAFT_KEY_PREFIX),
-        run: ({ composer, panel }) => {
+        run: ({ composer, panel, navigate }) => {
           const text = composer.text.trim();
           if (!text || composer.key.includes(PROFI_DRAFT_KEY_PREFIX)) return;
           const target = resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX);
+          const clearDraft = () => {
+            try {
+              if (composer.text.trim() === text) {
+                composer.replace({ text: "", mentions: [] });
+              }
+            } catch {
+              // composer unmounted or unavailable
+            }
+          };
           composerBridge.queuePromptHandoff({
             scopeKey: target.scopeKey,
             text,
-            clearSource: () => {
-              try {
-                if (composer.text.trim() === text) {
-                  composer.replace({ text: "", mentions: [] });
-                }
-              } catch {
-                // composer unmounted or unavailable
-              }
-            },
+            clearSource: clearDraft,
           });
-          openProfiSurface(panel, target, composerBridge);
+          const outcome = openNativeProfiSidebar(panel, navigate, target, composerBridge);
+          if (outcome === "navigated-to-compose") {
+            clearDraft();
+          }
         },
       },
     ],

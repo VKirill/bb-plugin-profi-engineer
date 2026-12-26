@@ -33,14 +33,6 @@ export interface PendingPromptHandoff {
   clearSource?: () => void;
 }
 
-export interface OverlayDrawerState {
-  open: boolean;
-  mainThreadId: string | null;
-  projectId: string | null;
-  sectionId: string | null;
-  environmentId: string | null;
-}
-
 export type ProfiFixedTabRef = {
   id: string;
   context: { kind: "thread" };
@@ -59,7 +51,10 @@ export type ProfiOpenTabInput = { tab: ProfiFixedTabRef } | { tab: ProfiActionTa
 
 export interface PanelControllerLike {
   openTab(input: ProfiOpenTabInput): boolean;
-  toggleTab?(input: ProfiOpenTabInput): boolean;
+}
+
+export interface NavigateToComposeLike {
+  toCompose(options?: { projectId?: string }): void;
 }
 
 export function computeProfiScopeKey(mainThreadId: string | null, projectId: string | null): string {
@@ -94,14 +89,6 @@ export function buildProfiTabRef(mainThreadId: string | null): ProfiTabRef {
     : { id: PROFI_TAB_ID, context: { kind: "thread" }, availability: "action" };
 }
 
-const CLOSED_OVERLAY: OverlayDrawerState = {
-  open: false,
-  mainThreadId: null,
-  projectId: null,
-  sectionId: null,
-  environmentId: null,
-};
-
 export interface ComposerBridgeStore {
   queuePromptHandoff(input: {
     scopeKey: string;
@@ -112,24 +99,23 @@ export interface ComposerBridgeStore {
   consumePromptHandoff(scopeKey: string, now?: number): PendingPromptHandoff | null;
   peekPromptHandoff(): PendingPromptHandoff | null;
   subscribeHandoff(listener: () => void): () => void;
-  openOverlay(target: ProfiSurfaceTarget): void;
-  closeOverlay(): void;
-  getOverlayState(): OverlayDrawerState;
-  subscribeOverlay(listener: () => void): () => void;
+  requestNativeComposeOpen(now?: number): void;
+  consumeNativeComposeOpen(now?: number): boolean;
+  subscribeNativeOpen(listener: () => void): () => void;
 }
 
 export function createComposerBridgeStore(): ComposerBridgeStore {
   let nextId = 1;
   let pendingHandoff: PendingPromptHandoff | null = null;
-  let overlayState: OverlayDrawerState = CLOSED_OVERLAY;
+  let pendingNativeOpenAt: number | null = null;
   const handoffListeners = new Set<() => void>();
-  const overlayListeners = new Set<() => void>();
+  const nativeOpenListeners = new Set<() => void>();
 
   const emitHandoff = () => {
     for (const fn of handoffListeners) fn();
   };
-  const emitOverlay = () => {
-    for (const fn of overlayListeners) fn();
+  const emitNativeOpen = () => {
+    for (const fn of nativeOpenListeners) fn();
   };
 
   return {
@@ -170,41 +156,39 @@ export function createComposerBridgeStore(): ComposerBridgeStore {
       };
     },
 
-    openOverlay(target) {
-      overlayState = {
-        open: true,
-        mainThreadId: target.mainThreadId,
-        projectId: target.projectId,
-        sectionId: target.sectionId,
-        environmentId: target.environmentId,
-      };
-      emitOverlay();
+    requestNativeComposeOpen(now = Date.now()) {
+      pendingNativeOpenAt = now;
+      emitNativeOpen();
     },
 
-    closeOverlay() {
-      if (!overlayState.open) return;
-      overlayState = CLOSED_OVERLAY;
-      emitOverlay();
+    consumeNativeComposeOpen(now = Date.now()) {
+      if (pendingNativeOpenAt === null) return false;
+      const fresh = now - pendingNativeOpenAt <= HANDOFF_TTL_MS;
+      pendingNativeOpenAt = null;
+      return fresh;
     },
 
-    getOverlayState() {
-      return overlayState;
-    },
-
-    subscribeOverlay(listener) {
-      overlayListeners.add(listener);
+    subscribeNativeOpen(listener) {
+      nativeOpenListeners.add(listener);
       return () => {
-        overlayListeners.delete(listener);
+        nativeOpenListeners.delete(listener);
       };
     },
   };
 }
 
-export function openProfiSurface(
+/**
+ * Opens Profi Engineer inside BB's native right sidebar.
+ * When invoked on a third-party plugin page (e.g. Проекты и разделы) where BB does not
+ * mount foreign side-panel tabs, transitions cleanly to BB's native root Compose screen
+ * with the same project selected so Profi Engineer opens inside BB's real right sidebar.
+ */
+export function openNativeProfiSidebar(
   panel: PanelControllerLike | null | undefined,
+  navigate: NavigateToComposeLike | null | undefined,
   target: ProfiSurfaceTarget,
   store: ComposerBridgeStore,
-): "native-panel" | "overlay-drawer" {
+): "native-panel" | "navigated-to-compose" | "unavailable" {
   const tab = buildProfiTabRef(target.mainThreadId);
   let openedNative = false;
   try {
@@ -215,43 +199,14 @@ export function openProfiSurface(
     openedNative = false;
   }
   if (openedNative) {
-    store.closeOverlay();
     return "native-panel";
   }
-  store.openOverlay(target);
-  return "overlay-drawer";
-}
-
-export function toggleProfiSurface(
-  panel: PanelControllerLike | null | undefined,
-  target: ProfiSurfaceTarget,
-  store: ComposerBridgeStore,
-): "native-panel" | "overlay-drawer" | "closed-overlay" {
-  if (store.getOverlayState().open) {
-    store.closeOverlay();
-    return "closed-overlay";
+  if (!target.mainThreadId && navigate && typeof navigate.toCompose === "function") {
+    store.requestNativeComposeOpen();
+    navigate.toCompose(target.projectId ? { projectId: target.projectId } : undefined);
+    return "navigated-to-compose";
   }
-  const tab = buildProfiTabRef(target.mainThreadId);
-  let toggledNative = false;
-  try {
-    toggledNative = Boolean(
-      panel?.toggleTab
-        ? tab.availability === "fixed"
-          ? panel.toggleTab({ tab })
-          : panel.toggleTab({ tab })
-        : tab.availability === "fixed"
-          ? panel?.openTab({ tab })
-          : panel?.openTab({ tab }),
-    );
-  } catch {
-    toggledNative = false;
-  }
-  if (toggledNative) {
-    store.closeOverlay();
-    return "native-panel";
-  }
-  store.openOverlay(target);
-  return "overlay-drawer";
+  return "unavailable";
 }
 
 export const composerBridge = createComposerBridgeStore();

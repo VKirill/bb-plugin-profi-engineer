@@ -40,9 +40,8 @@ import {
   buildProfiTabRef,
   computeProfiScopeKey,
   createComposerBridgeStore,
-  openProfiSurface,
+  openNativeProfiSidebar,
   resolveComposerTarget,
-  toggleProfiSurface,
 } from "./modules/composer-bridge/index.ts";
 import {
   applyAiDraftToComposer,
@@ -2141,7 +2140,7 @@ test("server.ts integration: prompts library RPC, agent tools, and startCompanio
   }
 });
 
-test("composer-bridge resolves scopes, queues handoffs with TTL, and falls back to overlay when native panel rejects", () => {
+test("composer-bridge resolves scopes, queues handoffs with TTL, and redirects to native Compose when plugin page rejects foreign panel tab", () => {
   // 1. Scope resolution for new-thread, thread, and own profi composer
   const newTarget = resolveComposerTarget(
     {
@@ -2201,29 +2200,29 @@ test("composer-bridge resolves scopes, queues handoffs with TTL, and falls back 
   );
   unsub();
 
-  // 4. Native panel open succeeds -> overlay stays closed
-  const openedNative = openProfiSurface(
+  // 4. Native panel open succeeds -> stays in place, no redirect
+  let navigatedTo: { projectId?: string } | undefined | null = null;
+  const openedNative = openNativeProfiSidebar(
     { openTab: ({ tab }) => tab.availability === "action" },
+    { toCompose: (opts) => { navigatedTo = opts; } },
     newTarget,
     store,
   );
   assert.equal(openedNative, "native-panel");
-  assert.equal(store.getOverlayState().open, false);
+  assert.equal(navigatedTo, null);
+  assert.equal(store.consumeNativeComposeOpen(), false);
 
-  // 5. Native panel rejects (e.g. Проекты и разделы nav-panel) -> opens fallback overlay drawer
-  const openedOverlay = openProfiSurface(
+  // 5. Native panel rejects (e.g. Проекты и разделы nav-panel) -> navigates to native Compose with same projectId & arms right sidebar open
+  const redirected = openNativeProfiSidebar(
     { openTab: () => false },
+    { toCompose: (opts) => { navigatedTo = opts; } },
     newTarget,
     store,
   );
-  assert.equal(openedOverlay, "overlay-drawer");
-  assert.equal(store.getOverlayState().open, true);
-  assert.equal(store.getOverlayState().projectId, "proj_selected");
-
-  // 6. Toggle while overlay is open closes it cleanly
-  const toggledClosed = toggleProfiSurface({ openTab: () => false, toggleTab: () => false }, newTarget, store);
-  assert.equal(toggledClosed, "closed-overlay");
-  assert.equal(store.getOverlayState().open, false);
+  assert.equal(redirected, "navigated-to-compose");
+  assert.deepEqual(navigatedTo, { projectId: "proj_selected" });
+  assert.equal(store.consumeNativeComposeOpen(), true);
+  assert.equal(store.consumeNativeComposeOpen(), false);
 });
 
 test("server.ts integration: startCompanion on a new-thread automatically launches Role Scout when fast model is configured", async () => {
