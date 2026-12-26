@@ -824,6 +824,28 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                 >
                   {tr("cardBtnSendLeft")}
                 </button>
+                <button
+                  type="button"
+                  className="pe-btn-secondary pe-card-save-prompt-btn"
+                  disabled={noTermsSelected || !finalPrompt.trim()}
+                  title={tr("cardBtnSavePrompt")}
+                  aria-label={tr("cardBtnSavePrompt")}
+                  onClick={() => {
+                    if (!card || !finalPrompt.trim()) return;
+                    void rpc
+                      .call("savePrompt", {
+                        title: card.title,
+                        prompt: finalPrompt,
+                        category: card.domain || card.role || undefined,
+                        note: card.subtitle || undefined,
+                        source: "user",
+                      })
+                      .then(() => setStatusMsg(tr("cardSavedPromptToast")))
+                      .catch(() => undefined);
+                  }}
+                >
+                  ⭐
+                </button>
               </div>
             )}
           </div>

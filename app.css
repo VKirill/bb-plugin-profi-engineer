@@ -45,17 +45,41 @@
 }
 
 .pe-seg-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   border: none;
   background: transparent;
   color: inherit;
   opacity: 0.75;
-  padding: 4px 10px;
+  padding: 4px 9px;
   border-radius: 7px;
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.14s, opacity 0.14s, box-shadow 0.14s;
+}
+.pe-seg-tab-head {
+  display: contents;
+}
+.pe-seg-tab-icon {
+  order: 0;
+  line-height: 1;
+}
+.pe-seg-tab-label {
+  order: 1;
+}
+.pe-seg-tab-count {
+  order: 2;
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.78;
+}
+.pe-seg-tab-count::before {
+  content: "· ";
+  opacity: 0.65;
 }
 .pe-seg-tab:hover {
   opacity: 1;
@@ -2364,6 +2388,40 @@
 }
 
 @container pe-shell (max-width: 440px) {
+  .pe-seg-tab {
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px 4px;
+  }
+
+  .pe-seg-tab-head {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+  }
+
+  .pe-seg-tab-label {
+    font-size: 11px;
+    line-height: 1.15;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pe-seg-tab-count {
+    font-size: 10px;
+    line-height: 1.25;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: rgba(128, 128, 128, 0.22);
+    opacity: 0.9;
+  }
+
+  .pe-seg-tab-count::before {
+    content: none;
+  }
+
   .pe-quick-bar {
     padding: 6px 10px 8px;
     gap: 6px;
@@ -2389,5 +2447,319 @@
 
   .pe-thumb-iframe {
     transform: scale(0.175);
+  }
+}
+
+/* ==================== Prompts Library Tab & Split Button ==================== */
+
+.pe-prompts-toprow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pe-prompts-toprow .pe-glossary-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.pe-prompts-add-toggle {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.pe-prompts-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  background: rgba(99, 102, 241, 0.06);
+}
+
+.pe-prompts-form-row {
+  display: flex;
+  gap: 8px;
+}
+
+.pe-prompts-form-row > .pe-input:first-child {
+  flex: 1.4;
+  min-width: 0;
+}
+
+.pe-prompts-cat-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pe-prompts-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 76px;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.pe-prompts-form-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pe-prompts-pin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  opacity: 0.85;
+  cursor: pointer;
+}
+
+.pe-prompts-form-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pe-prompts-toast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pe-prompt-card.pinned {
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.pe-prompt-pin-btn {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  cursor: pointer;
+  font-size: 12px;
+  opacity: 0.35;
+  transition: opacity 0.14s, transform 0.14s;
+}
+
+.pe-prompt-pin-btn:hover,
+.pe-prompt-pin-btn.active {
+  opacity: 1;
+}
+
+.pe-prompt-agent-chip {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.pe-prompt-preview {
+  font-size: 12.5px;
+  line-height: 1.45;
+  opacity: 0.9;
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.08);
+}
+
+.pe-prompt-preview.expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.pe-prompt-expand-btn {
+  align-self: flex-start;
+  font-size: 11.5px;
+  padding: 0;
+}
+
+.pe-prompt-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.pe-prompt-left-btn {
+  min-height: 30px;
+}
+
+.pe-card-save-prompt-btn {
+  flex: 0 0 auto !important;
+  padding-inline: 10px;
+}
+
+/* Split button: [К Профи-инженеру | ▾] */
+.pe-split-btn {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(99, 102, 241, 0.45);
+  background: rgba(99, 102, 241, 0.14);
+}
+
+.pe-split-main,
+.pe-split-caret {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  min-height: 28px;
+  transition: background 0.14s;
+}
+
+.pe-split-main {
+  padding: 5px 10px;
+  white-space: nowrap;
+}
+
+.pe-split-caret {
+  padding: 5px 8px;
+  border-left: 1px solid rgba(99, 102, 241, 0.35);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pe-split-main:hover,
+.pe-split-caret:hover,
+.pe-split-caret[aria-expanded="true"] {
+  background: rgba(99, 102, 241, 0.24);
+}
+
+.pe-split-main:disabled,
+.pe-split-caret:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Viewport-aware top-layer dropdown popover (CSS Anchor Positioning + progressive fallback) */
+.pe-split-popover {
+  padding: 0;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  border-radius: 10px;
+  background: var(--popover, var(--background, #161822));
+  color: var(--popover-foreground, var(--foreground, #eef1f6));
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+  min-inline-size: 210px;
+  max-inline-size: min(290px, calc(100vw - 16px));
+}
+
+.pe-split-popover:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+@supports (position-area: block-end) {
+  .pe-split-popover {
+    inset: auto;
+    margin: 4px 0 0;
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .pe-split-popover {
+    position: fixed;
+    margin: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pe-split-popover {
+    opacity: 0;
+    translate: 0 -4px;
+    transition: opacity, translate, display, overlay;
+    transition-duration: 0.14s;
+    transition-behavior: allow-discrete;
+  }
+
+  .pe-split-popover:is(:popover-open, .\:popover-open) {
+    opacity: 1;
+    translate: 0 0;
+    transition-duration: 0.1s;
+    @starting-style {
+      opacity: 0;
+      translate: 0 -4px;
+    }
+  }
+}
+
+.pe-split-menu {
+  display: flex;
+  flex-direction: column;
+  padding: 5px;
+  gap: 2px;
+}
+
+.pe-split-menu-item {
+  border: none;
+  background: transparent;
+  color: inherit;
+  border-radius: 7px;
+  padding: 7px 9px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  font-size: 12.5px;
+  cursor: pointer;
+  width: 100%;
+}
+
+.pe-split-menu-item:hover,
+.pe-split-menu-item:focus-visible {
+  background: rgba(99, 102, 241, 0.18);
+  outline: none;
+}
+
+.pe-split-menu-ico {
+  flex: none;
+  inline-size: 16px;
+  line-height: 1.3;
+}
+
+.pe-split-menu-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pe-split-menu-copy strong {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.pe-split-menu-hint {
+  font-size: 11px;
+  opacity: 0.72;
+  line-height: 1.3;
+}
+
+.pe-split-menu-sep {
+  border: none;
+  border-top: 1px solid rgba(128, 128, 128, 0.2);
+  margin: 3px 4px;
+}
+
+@container pe-shell (max-width: 440px) {
+  .pe-prompts-form-row {
+    flex-direction: column;
   }
 }

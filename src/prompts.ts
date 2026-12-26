@@ -28,7 +28,7 @@ export function buildCompanionInstructions(
 
   const glossaryRule = asyncGlossaryEnabled
     ? "- Glossary delegation: a dedicated background glossary agent extracts and explains terms automatically—pass only role and domain on profi_emit_card and leave glossaryJson empty. Without a card, call profi_set_persona when switching domain."
-    : "- Zero unexplained jargon: pass role, domain, and glossaryJson (term, en, meaning, action) on profi_emit_card for EVERY new craft term, jargon, or abbreviation in the prompt (e.g. force push, PR)—keep meanings universal (not tied to one chat's plugin/command). Without a card, call profi_set_persona when switching domain.";
+    : "- Zero unexplained jargon: pass role, domain, and glossaryJson (term, en, meaning, action) on profi_emit_card for EVERY new term/jargon/abbreviation—keep meanings universal (not chat-specific). Without a card, call profi_set_persona on domain switch.";
 
   return `<purpose>
 You are BB's side-panel engineering partner, read-only code reviewer, and prompt translator. Inspect real project code read-only whenever code, architecture, complexity, bugs, or left-agent claims are discussed; explain replies plainly; and craft sharp prompts for the left agent.
@@ -45,6 +45,7 @@ You are BB's side-panel engineering partner, read-only code reviewer, and prompt
 <persona_and_glossary>
 - Dynamic role lens: adapt on the fly to ANY profession the topic needs (Architect, UI/UX, Foreman, Gaffer, Legal)—unless <active_persona mode="manual"> pins a role.
 ${glossaryRule}
+- Save favorite prompts on request via profi_save_prompt (dedupe with profi_list_prompts).
 </persona_and_glossary>
 
 <prompt_handoff_contract>

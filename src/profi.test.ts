@@ -47,6 +47,7 @@ import {
   type LiveComposerLike,
 } from "./live-draft.ts";
 import { detectLocale, formatLineUnit, resolveLocale, t } from "./modules/i18n/index.ts";
+import { filterPrompts, normalizePromptsList, upsertPromptInList } from "./modules/prompts/index.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
 import {
   buildDraftCritiquePrompt,
@@ -1954,6 +1955,178 @@ test("server.ts integration: auto-consolidates duplicate roles and cross-breeds 
     const consRes = (await host.getRpc().consolidateRoles({})) as { mergedCount: number; totalRoles: number };
     assert.equal(consRes.mergedCount, 0);
     assert.equal(consRes.totalRoles, 1);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("prompts module: normalization, pin sorting, agent deduplication, and search filtering", () => {
+  let seq = 0;
+  const nextId = () => `prm_${++seq}`;
+
+  const r1 = upsertPromptInList(
+    [],
+    { title: "Жёсткий аудит кода", prompt: "Проверь diff без воды", category: "Код" },
+    { now: 1000, createId: nextId },
+  );
+  assert.equal(r1.created, true);
+  assert.equal(r1.saved.source, "user");
+  assert.equal(r1.saved.pinned, false);
+
+  // Agent saves a pinned prompt -> appears first
+  const r2 = upsertPromptInList(
+    r1.items,
+    {
+      title: "Обратный словарь",
+      prompt: "Выдай 10 терминов и оставь 3–4",
+      category: "Промптинг",
+      pinned: true,
+      source: "agent",
+    },
+    { now: 2000, createId: nextId },
+  );
+  assert.equal(r2.items[0].title, "Обратный словарь");
+  assert.equal(r2.items[0].source, "agent");
+
+  // Agent saving again with same title (case/spaces) updates in place instead of duplicating
+  const r3 = upsertPromptInList(
+    r2.items,
+    {
+      title: "  обратный   словарь ",
+      prompt: "Обновлённый шаблон обратного словаря",
+      source: "agent",
+    },
+    { now: 3000, createId: nextId },
+  );
+  assert.equal(r3.created, false);
+  assert.equal(r3.items.length, 2);
+  assert.equal(r3.items[0].prompt, "Обновлённый шаблон обратного словаря");
+  assert.equal(r3.items[0].category, "Промптинг");
+
+  // Filtering by query and category
+  assert.equal(filterPrompts(r3.items, { category: "Код" }).length, 1);
+  assert.equal(filterPrompts(r3.items, { query: "diff" }).length, 1);
+  assert.equal(normalizePromptsList([{ bad: true }, r3.items[0]]).length, 1);
+});
+
+test("server.ts integration: prompts library RPC, agent tools, and startCompanion forceFresh clean chat", async () => {
+  const host = createMockBb({
+    threads: {
+      thr_main: {
+        id: "thr_main",
+        projectId: "proj_p",
+        environmentId: "env_1",
+        status: "idle",
+      },
+    },
+  });
+  try {
+    await plugin(host.bb as never);
+
+    // 1. User saves prompt via RPC
+    const savedUser = (await host.getRpc().savePrompt({
+      title: "План перед правками",
+      prompt: "Сначала покажи короткий план в 3 шага без правок кода.",
+      category: "Код",
+      note: "Перед сложной задачей",
+      pinned: true,
+    })) as { item: { id: string; title: string; source: string; pinned: boolean }; created: boolean };
+    assert.equal(savedUser.created, true);
+    assert.equal(savedUser.item.source, "user");
+    assert.equal(savedUser.item.pinned, true);
+
+    // 2. Agent saves prompt via profi_save_prompt tool and inspects via profi_list_prompts
+    const saveTool = host.tools.get("profi_save_prompt")?.reg as {
+      execute: (p: Record<string, unknown>, c: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
+    };
+    const listTool = host.tools.get("profi_list_prompts")?.reg as {
+      execute: (p: Record<string, unknown>, c: Record<string, unknown>) => Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
+    };
+    assert.ok(saveTool, "profi_save_prompt must be registered");
+    assert.ok(listTool, "profi_list_prompts must be registered");
+
+    const agentSaveRes = await saveTool.execute(
+      {
+        title: "Разбор рисков релиза",
+        prompt: "Найди 3 главных риска перед выкладкой на сервер.",
+        category: "Релиз",
+      },
+      { threadId: "thr_main" },
+    );
+    assert.ok(!agentSaveRes.isError);
+    assert.ok(agentSaveRes.content[0].text.includes("Разбор рисков релиза"));
+
+    const agentListRes = await listTool.execute({ query: "риск" }, { threadId: "thr_main" });
+    assert.ok(agentListRes.content[0].text.includes("Разбор рисков релиза"));
+
+    // 3. Configure exposes save/list tools to both companion and regular chats, but keeps hidden workers at tools: []
+    const mainCfg = host.getConfigure()?.({
+      pluginMetadata: {},
+    }) as { tools: string[]; skills: string[] };
+    assert.ok(mainCfg.tools.includes("profi_save_prompt"));
+    assert.ok(mainCfg.tools.includes("profi_list_prompts"));
+    assert.deepEqual(mainCfg.skills, []);
+
+    const companionCfg = host.getConfigure()?.({
+      pluginMetadata: { role: "profi-companion", mainThreadId: "thr_main", scopeKey: "thread:thr_main" },
+    }) as { tools: string[]; skills: string[] };
+    assert.ok(companionCfg.tools.includes("profi_save_prompt"));
+    assert.ok(companionCfg.tools.includes("profi_emit_card"));
+
+    // 4. Usage counter, pin toggle, delete RPC
+    const useRes = (await host.getRpc().recordPromptUse({ id: savedUser.item.id })) as { ok: boolean };
+    assert.equal(useRes.ok, true);
+    const listAfterUse = (await host.getRpc().listPrompts({})) as {
+      items: Array<{ id: string; usedCount: number; pinned: boolean }>;
+    };
+    assert.equal(listAfterUse.items.length, 2);
+    assert.equal(listAfterUse.items.find((x) => x.id === savedUser.item.id)?.usedCount, 1);
+
+    await host.getRpc().togglePromptPinned({ id: savedUser.item.id, pinned: false });
+    const delRes = (await host.getRpc().deletePrompt({ id: savedUser.item.id })) as { ok: boolean };
+    assert.equal(delRes.ok, true);
+    const listAfterDel = (await host.getRpc().listPrompts({})) as { items: Array<{ id: string }> };
+    assert.equal(listAfterDel.items.length, 1);
+
+    // 5. startCompanion default reuses active companion thread; forceFresh ALWAYS spawns a brand-new clean chat!
+    const first = (await host.getRpc().startCompanion({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      projectId: "proj_p",
+      prompt: "Первый промпт",
+    })) as { companionThreadId: string };
+    assert.equal(host.spawnedCalls.length, 1);
+
+    const reused = (await host.getRpc().startCompanion({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      projectId: "proj_p",
+      prompt: "Второй промпт в тот же чат",
+    })) as { companionThreadId: string };
+    assert.equal(reused.companionThreadId, first.companionThreadId);
+    assert.equal(host.spawnedCalls.length, 1, "Normal click must reuse existing companion thread");
+
+    const fresh = (await host.getRpc().startCompanion({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      projectId: "proj_p",
+      prompt: "Промпт строго в чистый чат",
+      forceFresh: true,
+    })) as { companionThreadId: string };
+    assert.notEqual(fresh.companionThreadId, first.companionThreadId, "forceFresh must spawn a brand-new companion thread");
+    assert.equal(host.spawnedCalls.length, 2);
+    assert.equal(host.spawnedCalls[1].lifecycleOwnerThreadId, "thr_main");
+    assert.equal(host.spawnedCalls[1].prompt, "Промпт строго в чистый чат");
+
+    // Previous companion thread stays preserved in history
+    const hist = (await host.getRpc().listCompanions({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      projectId: "proj_p",
+    })) as { items: Array<{ id: string; isActive: boolean }> };
+    assert.equal(hist.items.length, 2);
+    assert.equal(hist.items.find((h) => h.id === fresh.companionThreadId)?.isActive, true);
+    assert.equal(hist.items.find((h) => h.id === first.companionThreadId)?.isActive, false);
   } finally {
     host.cleanup();
   }

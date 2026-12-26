@@ -26,6 +26,7 @@ import {
 import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
+import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
 import { PersonaPassportPopover } from "./src/modules/session-brief/ui/PersonaPassportPopover";
 import { RolesCatalogTab } from "./src/modules/session-brief/ui/RolesCatalogTab";
 import {
@@ -149,10 +150,15 @@ function ProfiEngineerSidebar(props: {
     method: "listRoles",
     input: {},
   });
+  const promptsQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "listPrompts",
+    input: {},
+  });
 
   // Optimistic local override + synchronous sessionStorage fallback for 0ms first frame (zero spinner).
   const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
-  const [activeTab, setActiveTab] = useState<"chat" | "roles" | "glossary">("chat");
+  const [activeTab, setActiveTab] = useState<"chat" | "prompts" | "roles" | "glossary">("chat");
   const [personaOpen, setPersonaOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const [pulling, setPulling] = useState(false);
@@ -163,6 +169,7 @@ function ProfiEngineerSidebar(props: {
   const historyItems = historyQuery.data?.items ?? [];
   const glossaryCount = glossaryQuery.data?.items?.length ?? 0;
   const rolesCount = rolesQuery.data?.items?.length ?? 0;
+  const promptsCount = promptsQuery.data?.items?.length ?? 0;
 
   const companionId = useMemo(() => {
     if (localOverride && localOverride.scopeKey === scopeKey) {
@@ -303,7 +310,7 @@ function ProfiEngineerSidebar(props: {
   }, [settingsOpen]);
 
   const launchCompanionFromChip = useCallback(
-    async (text: string) => {
+    async (text: string, opts?: { fresh?: boolean }) => {
       const clean = text.trim();
       if (!clean || starting) return;
       setStarting(true);
@@ -317,9 +324,11 @@ function ProfiEngineerSidebar(props: {
           sectionId: props.sectionId,
           prompt: clean,
           mainDraftText: draftText,
+          ...(opts?.fresh ? { forceFresh: true } : {}),
         });
         writeCachedCompanion(scopeKey, res.companionThreadId);
         setLocalOverride({ scopeKey, threadId: res.companionThreadId });
+        setActiveTab("chat");
       } catch (err) {
         setStartError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -621,7 +630,23 @@ function ProfiEngineerSidebar(props: {
               className={`pe-seg-tab ${activeTab === "chat" ? "active" : ""}`}
               onClick={() => setActiveTab("chat")}
             >
-              💬 {tr("tabChat")}
+              <span className="pe-seg-tab-head">
+                <span className="pe-seg-tab-icon" aria-hidden="true">💬</span>
+              </span>
+              <span className="pe-seg-tab-label">{tr("tabChat")}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "prompts"}
+              className={`pe-seg-tab ${activeTab === "prompts" ? "active" : ""}`}
+              onClick={() => setActiveTab("prompts")}
+            >
+              <span className="pe-seg-tab-head">
+                <span className="pe-seg-tab-icon" aria-hidden="true">⭐</span>
+                {promptsCount > 0 && <span className="pe-seg-tab-count">{promptsCount}</span>}
+              </span>
+              <span className="pe-seg-tab-label">{tr("tabPrompts")}</span>
             </button>
             <button
               type="button"
@@ -630,7 +655,11 @@ function ProfiEngineerSidebar(props: {
               className={`pe-seg-tab ${activeTab === "roles" ? "active" : ""}`}
               onClick={() => setActiveTab("roles")}
             >
-              🎭 {tr("tabRoles")}{rolesCount > 0 ? ` · ${rolesCount}` : ""}
+              <span className="pe-seg-tab-head">
+                <span className="pe-seg-tab-icon" aria-hidden="true">🎭</span>
+                {rolesCount > 0 && <span className="pe-seg-tab-count">{rolesCount}</span>}
+              </span>
+              <span className="pe-seg-tab-label">{tr("tabRoles")}</span>
             </button>
             <button
               type="button"
@@ -639,7 +668,11 @@ function ProfiEngineerSidebar(props: {
               className={`pe-seg-tab ${activeTab === "glossary" ? "active" : ""}`}
               onClick={() => setActiveTab("glossary")}
             >
-              📚 {tr("tabGlossary")}{glossaryCount > 0 ? ` · ${glossaryCount}` : ""}
+              <span className="pe-seg-tab-head">
+                <span className="pe-seg-tab-icon" aria-hidden="true">📚</span>
+                {glossaryCount > 0 && <span className="pe-seg-tab-count">{glossaryCount}</span>}
+              </span>
+              <span className="pe-seg-tab-label">{tr("tabGlossary")}</span>
             </button>
           </div>
         </div>
@@ -819,7 +852,16 @@ function ProfiEngineerSidebar(props: {
         </div>
       )}
 
-      {activeTab === "glossary" ? (
+      {activeTab === "prompts" ? (
+        <div className="pe-chat-body">
+          <PromptsLibraryTab
+            mainComposer={mainComposer}
+            hasActiveCompanion={Boolean(companionId)}
+            onSendToProfi={(promptText, opts) => launchCompanionFromChip(promptText, opts)}
+            onError={(msg) => setStartError(msg)}
+          />
+        </div>
+      ) : activeTab === "glossary" ? (
         <div className="pe-chat-body">
           <ProfiGlossaryTab mainComposer={mainComposer} />
         </div>

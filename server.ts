@@ -35,6 +35,8 @@ import {
   parseGlossaryWorkerOutput,
   type ExtractedGlossaryCandidate,
 } from "./src/glossary-extractor.ts";
+import { filterPrompts } from "./src/modules/prompts/index.ts";
+import { createPromptsRepository } from "./src/modules/prompts/server/repositories/prompts-repository.ts";
 import {
   buildClassifierInstructions,
   buildClassifierPrompt,
@@ -260,6 +262,7 @@ export default async function plugin(bb: BbPluginApi) {
   const pendingClassifierJobs = new Map<string, PendingClassifierJob>();
   const pendingRubricJobs = new Map<string, PendingRubricJob>();
   const inFlightBriefScopes = new Set<string>();
+  const promptsRepo = createPromptsRepository(bb);
 
   bb.onDispose(() => {
     for (const job of pendingGlossaryJobs.values()) {
@@ -2132,6 +2135,72 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  bb.agents.registerTool({
+    name: "profi_save_prompt",
+    experimental_alwaysListed: true,
+    description:
+      "Save a reusable favorite prompt into Profi Engineer's Prompts library tab so the user can insert it into the left chat or send it to Profi Engineer in one click. Updates an existing agent-saved prompt with the same title.",
+    parameters: z.object({
+      title: z.string().min(1).describe("Short scannable title (2–6 words) in the user's language."),
+      prompt: z.string().min(1).describe("Full reusable prompt text."),
+      category: z
+        .string()
+        .optional()
+        .describe("Optional category pill (e.g. 'Код', 'Контент', 'Аудит', 'Дизайн'). Defaults to 'Общее'."),
+      note: z.string().optional().describe("Optional 1-sentence hint explaining when to use this prompt."),
+      pinned: z.boolean().optional().describe("Pin prompt to the top of the library."),
+    }),
+    execute: async (params) => {
+      try {
+        const { item, created } = await promptsRepo.save({
+          title: params.title,
+          prompt: params.prompt,
+          category: params.category,
+          note: params.note,
+          pinned: params.pinned,
+          source: "agent",
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${created ? "Saved new favorite prompt" : "Updated favorite prompt"} "${item.title}" [${item.category}] (id: ${item.id}) in Profi Engineer's Prompts tab.`,
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Failed to save prompt: ${err instanceof Error ? err.message : String(err)}` }],
+        };
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "profi_list_prompts",
+    experimental_alwaysListed: false,
+    description:
+      "List saved favorite prompts from Profi Engineer's Prompts tab (optionally filtered by search query or category) to inspect existing prompts or avoid duplicates.",
+    parameters: z.object({
+      query: z.string().optional().describe("Optional substring filter across title, prompt, note, or category."),
+      category: z.string().optional().describe("Optional exact category filter."),
+    }),
+    execute: async (params) => {
+      const all = await promptsRepo.list();
+      const matched = filterPrompts(all, { query: params.query, category: params.category });
+      if (matched.length === 0) {
+        return { content: [{ type: "text", text: "No saved prompts match the filter." }] };
+      }
+      const lines = matched.slice(0, 50).map((it) => {
+        const pin = it.pinned ? "📌 " : "";
+        const src = it.source === "agent" ? " [agent]" : "";
+        return `- ${pin}${it.title} [${it.category}]${src} (id: ${it.id}): ${it.prompt.slice(0, 140)}${it.prompt.length > 140 ? "…" : ""}`;
+      });
+      return { content: [{ type: "text", text: lines.join("\n") }] };
+    },
+  });
+
   // Scope skill + tools + strict no-execution role instructions STRICTLY to our companion & worker threads.
   bb.agents.configure((ctx) => {
     if (ctx.pluginMetadata?.role === "profi-glossary-worker") {
@@ -2158,7 +2227,7 @@ export default async function plugin(bb: BbPluginApi) {
     const isCompanion =
       ctx.pluginMetadata?.role === "profi-companion" || ctx.origin?.pluginId === bb.pluginId;
     if (!isCompanion) {
-      return { tools: [], skills: [] };
+      return { tools: ["profi_save_prompt", "profi_list_prompts"], skills: [] };
     }
     const mainId = typeof ctx.pluginMetadata?.mainThreadId === "string" ? ctx.pluginMetadata.mainThreadId : null;
     const scopeKey = typeof ctx.pluginMetadata?.scopeKey === "string" ? ctx.pluginMetadata.scopeKey : null;
@@ -2179,7 +2248,13 @@ export default async function plugin(bb: BbPluginApi) {
         ? computeDomainMastery(cachedGlossary ?? [], activePersona?.domain ?? activePersona?.role)
         : null;
     return {
-      tools: ["profi_read_main_thread", "profi_emit_card", "profi_set_persona"],
+      tools: [
+        "profi_read_main_thread",
+        "profi_emit_card",
+        "profi_set_persona",
+        "profi_save_prompt",
+        "profi_list_prompts",
+      ],
       skills: ["profi-engineer"],
       instructions: buildCompanionInstructions(mainId, activePersona, asyncGlossaryEnabled, {
         userProfile: cachedPrefs?.userProfile,
@@ -2351,7 +2426,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { companionThreadId };
     },
 
-    startCompanion: async ({ scopeKey, mainThreadId, projectId, sectionId, prompt, composerRequest, mainDraftText }) => {
+    startCompanion: async ({ scopeKey, mainThreadId, projectId, sectionId, prompt, composerRequest, mainDraftText, forceFresh }) => {
       const [prefs, parentCtx] = await Promise.all([readPrefs(), resolveMainThreadContext(mainThreadId)]);
 
       const resolvedProjectId =
@@ -2360,9 +2435,11 @@ export default async function plugin(bb: BbPluginApi) {
         (await resolveFallbackProjectId(projectId));
       const resolvedSectionId = parentCtx.sectionId ?? sectionId ?? null;
 
-      const existingId = companionCache.has(scopeKey)
-        ? companionCache.get(scopeKey)
-        : await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
+      const existingId = forceFresh
+        ? null
+        : companionCache.has(scopeKey)
+          ? companionCache.get(scopeKey)
+          : await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
       if (existingId) {
         try {
           await bb.sdk.threads.get({ threadId: existingId });
@@ -2915,5 +2992,23 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return { ok: true };
     },
+
+    listPrompts: async () => ({
+      items: await promptsRepo.list(),
+    }),
+
+    savePrompt: async (input) => promptsRepo.save(input),
+
+    deletePrompt: async ({ id }) => ({
+      ok: await promptsRepo.remove(id),
+    }),
+
+    togglePromptPinned: async ({ id, pinned }) => ({
+      ok: await promptsRepo.togglePinned(id, pinned),
+    }),
+
+    recordPromptUse: async ({ id }) => ({
+      ok: await promptsRepo.recordUse(id),
+    }),
   });
 }

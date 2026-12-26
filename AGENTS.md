@@ -42,7 +42,8 @@ bb-plugin-profi-engineer/
 │   ├── cards.tsx                   # ProfiCardDirective & interactive card renderers
 │   ├── glossary.tsx                # ProfiGlossaryTab UI
 │   ├── settings.tsx                # Lazy-loaded ProfiSettingsSection UI
-│   └── profi.test.ts               # Unit & server.ts integration test suite (20 tests)
+│   ├── modules/prompts/            # Saved Prompts Library module (models, KV repository, UI tab)
+│   └── profi.test.ts               # Unit & server.ts integration test suite
 └── .ai-factory/                    # AI Factory context (config, description, architecture, rules)
 ```
 
@@ -50,7 +51,7 @@ bb-plugin-profi-engineer/
 
 | File | Purpose |
 | --- | --- |
-| `server.ts` | Registers `rpcContract`, tools (`profi_read_main_thread`, `profi_emit_card`, `profi_set_persona`), `/live-ws` Gemini Live relay, `thread.idle`/`thread.failed` async glossary hooks, KV persistence, and secret resolution |
+| `server.ts` | Registers `rpcContract`, tools (`profi_read_main_thread`, `profi_emit_card`, `profi_set_persona`, `profi_save_prompt`, `profi_list_prompts`), `/live-ws` Gemini Live relay, `thread.idle`/`thread.failed` async glossary hooks, KV persistence, and secret resolution |
 | `app.tsx` | Registers BB slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `messageDirective`, `settingsSection`) and hosts `<ThreadChat variant="compact" />` + live voice call UI |
 | `src/contract.ts` & `src/client-contract.ts` | Server Zod RPC contract and zero-Zod browser read contract with matching BB cache tags |
 | `src/profi.test.ts` | Unit and `server.ts` integration tests covering contracts, safety guards, live draft state, ownership, and async glossary worker |

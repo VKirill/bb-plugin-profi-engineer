@@ -5,6 +5,7 @@ export const PREFS_CHANGED_EVENT = "prefs-changed";
 export const COMPANION_CHANGED_EVENT = "companion-changed";
 export const GLOSSARY_CHANGED_EVENT = "glossary-changed";
 export const PERSONA_CHANGED_EVENT = "persona-changed";
+export const PROMPTS_CHANGED_EVENT = "prompts-changed";
 
 const personaLensSchema = z.object({
   mode: z.enum(["auto", "manual"]),
@@ -62,6 +63,19 @@ const storedGlossaryItemSchema = cardGlossaryEntrySchema.extend({
   role: z.string(),
   usedCount: z.number(),
   mastered: z.boolean().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+const storedPromptItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  prompt: z.string(),
+  category: z.string(),
+  note: z.string().optional(),
+  pinned: z.boolean(),
+  source: z.enum(["user", "agent"]),
+  usedCount: z.number(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -253,6 +267,7 @@ export const rpcContract = defineRpcContract({
       prompt: z.string().min(1).optional(),
       composerRequest: composerRequestSchema.optional(),
       mainDraftText: z.string().optional(),
+      forceFresh: z.boolean().optional(),
     }),
     output: z.object({
       companionThreadId: z.string(),
@@ -431,6 +446,47 @@ export const rpcContract = defineRpcContract({
   recordGlossaryUse: {
     input: z.object({
       terms: z.array(z.string().min(1)),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  listPrompts: {
+    input: z.object({}),
+    output: z.object({
+      items: z.array(storedPromptItemSchema),
+    }),
+    tags: () => ["prompts"],
+  },
+  savePrompt: {
+    input: z.object({
+      id: z.string().min(1).optional(),
+      title: z.string().min(1),
+      prompt: z.string().min(1),
+      category: z.string().optional(),
+      note: z.string().optional(),
+      pinned: z.boolean().optional(),
+      source: z.enum(["user", "agent"]).optional(),
+    }),
+    output: z.object({
+      item: storedPromptItemSchema,
+      created: z.boolean(),
+    }),
+  },
+  deletePrompt: {
+    input: z.object({
+      id: z.string().min(1),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  togglePromptPinned: {
+    input: z.object({
+      id: z.string().min(1),
+      pinned: z.boolean(),
+    }),
+    output: z.object({ ok: z.boolean() }),
+  },
+  recordPromptUse: {
+    input: z.object({
+      id: z.string().min(1),
     }),
     output: z.object({ ok: z.boolean() }),
   },
