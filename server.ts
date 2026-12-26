@@ -6,15 +6,12 @@ import { z } from "zod";
 import { rpcContract } from "./src/contract.ts";
 import {
   escapeBoundaryTag,
-  extractMessagesFromEvents,
   resolveGlossaryInput,
   resolveTermsInput,
   resolveVariantsInput,
   validateCardByKind,
-  type ExtractedMessage,
 } from "./src/event-parser.ts";
 import {
-  COMPANION_CHANGED_EVENT,
   GLOSSARY_CHANGED_EVENT,
   PERSONA_CHANGED_EVENT,
   PREFS_CHANGED_EVENT,
@@ -24,24 +21,34 @@ import {
   createGeminiEphemeralToken,
   normalizeLiveModelPath,
   synthesizeGeminiTts,
-  type MainThreadContextStatus,
 } from "./src/gemini.ts";
 import {
   buildCardTextForExtraction,
-  buildGlossaryWorkerInstructions,
   buildGlossaryWorkerPrompt,
   classifyAndPartitionGlossary,
   extractTermKeys,
   parseGlossaryWorkerOutput,
   type ExtractedGlossaryCandidate,
 } from "./src/glossary-extractor.ts";
+import { createBackgroundWorkerRunner } from "./src/modules/background-workers/index.ts";
+import {
+  BRIEF_SCOUT_TITLE_PREFIX,
+  EVENT_PAGE_SIZE,
+  GLOSSARY_WORKER_TITLE_PREFIX,
+  MAX_EVENT_PAGES,
+  RUBRIC_SCOUT_TITLE_PREFIX,
+  createAgentConfigHandler,
+  createCompanionLifecycleService,
+  createCompanionRepository,
+  createMainThreadReader,
+  formatMessagesForContext,
+  unwrapMetadata,
+} from "./src/modules/companion/index.ts";
 import { filterPrompts } from "./src/modules/prompts/index.ts";
 import { createPromptsRepository } from "./src/modules/prompts/server/repositories/prompts-repository.ts";
 import {
-  buildClassifierInstructions,
   buildClassifierPrompt,
   buildRubricEnrichmentPrompt,
-  buildRubricInstructions,
   buildRubricPrompt,
   computeDomainMastery,
   consolidateRoleCatalog,
@@ -57,8 +64,6 @@ import {
   type IndependentRubricPayload,
   type StoredRoleProfile,
 } from "./src/modules/session-brief/index.ts";
-import { buildCompanionInstructions } from "./src/prompts.ts";
-import { formatCompanionTitle } from "./src/smart-actions.ts";
 import {
   normalizePrefs,
   type CardGlossaryEntry,
@@ -72,23 +77,15 @@ import {
 import { matchBuiltinSvgKey, searchWikimediaImage } from "./src/visuals.ts";
 
 const PREFS_KEY = "prefs";
-const COMPANION_PREFIX = "companion:";
-const HISTORY_PREFIX = "history:";
 const CARD_PREFIX = "card:";
 const PERSONA_PREFIX = "persona:";
 const GLOSSARY_KEY = "glossary:v1";
 const ROLES_CATALOG_KEY = "roles:v1";
 const MAX_CACHE_ENTRIES = 200;
-const MAX_HISTORY_ENTRIES = 200;
 const MAX_GLOSSARY_ITEMS = 500;
 const MAX_ROLES_ITEMS = 120;
 const ENV_CATALOG_TTL_MS = 60_000;
 const LIVE_SESSION_TTL_MS = 90_000;
-const MAX_EVENT_PAGES = 5;
-const EVENT_PAGE_SIZE = 100;
-const GLOSSARY_WORKER_TITLE_PREFIX = "📚 Словарь · ";
-const BRIEF_SCOUT_TITLE_PREFIX = "🧭 Бриф · ";
-const RUBRIC_SCOUT_TITLE_PREFIX = "📐 Рубрика · ";
 const RUBRIC_CACHE_PREFIX = "rubric:";
 const GLOSSARY_WORKER_TIMEOUT_MS = 45_000;
 const BRIEF_FRESH_TTL_MS = 10 * 60_000;
@@ -98,84 +95,9 @@ interface PendingLiveRelay {
   expiresAt: number;
 }
 
-interface PendingGlossaryJob {
-  cardId: string;
-  domain?: string;
-  role?: string;
-  timeoutId: ReturnType<typeof setTimeout>;
-}
-
-interface PendingClassifierJob {
-  scopeKey: string;
-  companionThreadId: string | null;
-  projectId: string;
-  environment: { type: "reuse"; environmentId: string } | { type: "project-default" };
-  mode: "auto" | "manual";
-  forceRubric: boolean;
-  notifyLiveChat: boolean;
-  prefs: ProfiPrefs;
-  timeoutId: ReturnType<typeof setTimeout>;
-}
-
-interface PendingRubricJob {
-  scopeKey: string;
-  companionThreadId: string | null;
-  mode: "auto" | "manual";
-  role: string;
-  domain: string;
-  /** Existing canonical role being enriched (cross-bred) rather than creating a new duplicate. */
-  enrichTargetId?: string;
-  subAngleRole?: string;
-  contextSnapshot?: string;
-  notifyLiveChat: boolean;
-  modelLabel: string;
-  timeoutId: ReturnType<typeof setTimeout>;
-}
-
 interface CachedRubricEntry extends IndependentRubricPayload {
   compiledBy: string;
   updatedAt: number;
-}
-
-interface StoredHistoryEntry {
-  id: string;
-  title: string;
-  createdAt: number;
-}
-
-interface MainThreadReadResult {
-  status: MainThreadContextStatus;
-  messages: ExtractedMessage[];
-  threadStatus?: string;
-  error?: string;
-}
-
-function makeCompanionTitle(rawText?: string | null): string {
-  return formatCompanionTitle(rawText);
-}
-
-function extractFirstTextFromInput(input?: unknown[]): string {
-  if (!Array.isArray(input)) return "";
-  for (const part of input) {
-    if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
-      const t = String((part as Record<string, unknown>).text).trim();
-      if (t) return t;
-    }
-  }
-  return "";
-}
-
-function isProfiThreadRow(row: Record<string, unknown>): boolean {
-  const title = typeof row.title === "string" ? row.title : "";
-  if (
-    title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX) ||
-    title.startsWith(BRIEF_SCOUT_TITLE_PREFIX) ||
-    title.startsWith(RUBRIC_SCOUT_TITLE_PREFIX)
-  ) {
-    return false;
-  }
-  if (row.originPluginId === "profi-engineer") return true;
-  return title.startsWith("Профи Инженер") || title.startsWith("🔥 Профи");
 }
 
 function stripUndefined<T>(value: T): T {
@@ -189,28 +111,6 @@ function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V): void {
     const oldest = map.keys().next().value;
     if (oldest !== undefined) map.delete(oldest);
   }
-}
-
-function formatMessagesForContext(messages: readonly ExtractedMessage[]): string {
-  return messages
-    .map((m, i) => {
-      const label =
-        m.role === "user"
-          ? "User"
-          : m.role === "agent_initiator"
-            ? "Prompt (agent-initiated)"
-            : "Main agent";
-      return `[${i + 1}] ${label}:\n${m.text}`;
-    })
-    .join("\n\n---\n\n");
-}
-
-function unwrapMetadata(raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== "object") return {};
-  if ("metadata" in raw && raw.metadata && typeof raw.metadata === "object") {
-    return raw.metadata as Record<string, unknown>;
-  }
-  return raw as Record<string, unknown>;
 }
 
 function secretFilePath(bb: BbPluginApi): string {
@@ -254,29 +154,19 @@ export default async function plugin(bb: BbPluginApi) {
   let cachedGlossary: StoredGlossaryItem[] | null = null;
   let cachedRoles: StoredRoleProfile[] | null = null;
   let cachedEnvCatalog: { expiresAt: number; available: boolean; keys: string[] } | null = null;
-  const companionCache = new Map<string, string | null>();
   const cardCache = new Map<string, ProfiCardPayload>();
   const personaCache = new Map<string, PersonaLens | null>();
   const pendingLiveRelays = new Map<string, PendingLiveRelay>();
-  const pendingGlossaryJobs = new Map<string, PendingGlossaryJob>();
-  const pendingClassifierJobs = new Map<string, PendingClassifierJob>();
-  const pendingRubricJobs = new Map<string, PendingRubricJob>();
   const inFlightBriefScopes = new Set<string>();
   const promptsRepo = createPromptsRepository(bb);
+  const mainThreadReader = createMainThreadReader(bb);
+  const companionRepo = createCompanionRepository(bb);
+  const workerRunner = createBackgroundWorkerRunner(bb);
+  bb.log.debug("[server] Initialized unified background worker runner");
 
   bb.onDispose(() => {
-    for (const job of pendingGlossaryJobs.values()) {
-      clearTimeout(job.timeoutId);
-    }
-    pendingGlossaryJobs.clear();
-    for (const job of pendingClassifierJobs.values()) {
-      clearTimeout(job.timeoutId);
-    }
-    pendingClassifierJobs.clear();
-    for (const job of pendingRubricJobs.values()) {
-      clearTimeout(job.timeoutId);
-    }
-    pendingRubricJobs.clear();
+    bb.log.debug("[server] Disposing unified background worker runner");
+    workerRunner.dispose();
     inFlightBriefScopes.clear();
   });
 
@@ -360,84 +250,6 @@ export default async function plugin(bb: BbPluginApi) {
     const raw = await bb.storage.kv.get<ProfiCardPayload>(`${CARD_PREFIX}${cardId}`);
     if (raw) setBoundedCache(cardCache, cardId, raw);
     return raw ?? null;
-  };
-
-  const finalizeGlossaryWorker = async (
-    workerThreadId: string,
-    rawReplyText: string | null,
-    failed: boolean,
-  ): Promise<void> => {
-    const job = pendingGlossaryJobs.get(workerThreadId);
-    if (!job) return;
-    pendingGlossaryJobs.delete(workerThreadId);
-    clearTimeout(job.timeoutId);
-
-    try {
-      const card = await loadStoredCard(job.cardId);
-      if (card) {
-        if (failed) {
-          const updated: ProfiCardPayload = stripUndefined({
-            ...card,
-            glossaryStatus: "error",
-          });
-          await bb.storage.kv.set(`${CARD_PREFIX}${job.cardId}`, updated);
-          setBoundedCache(cardCache, job.cardId, updated);
-          bb.rpc.experimental_invalidate([`card:${job.cardId}`]);
-        } else {
-          const parsed = parseGlossaryWorkerOutput(rawReplyText);
-          // Keep terms already added as NEW by this very card in `glossary` (never demote them to repeats!)
-          const alreadyNewKeys = new Set<string>();
-          for (const g of card.glossary ?? []) {
-            for (const k of extractTermKeys(g.term, g.en)) alreadyNewKeys.add(k);
-          }
-
-          const filteredCandidates = parsed.filter((cand) => {
-            const keys = extractTermKeys(cand.term, cand.en);
-            return !keys.some((k) => alreadyNewKeys.has(k));
-          });
-
-          const { newEntries, repeatEntries } = await upsertGlossaryEntries(filteredCandidates, {
-            domain: job.domain,
-            role: job.role,
-          });
-
-          const mergedNew = [...(card.glossary ?? []), ...newEntries];
-
-          // Deduplicate repeat entries against existing card.repeatGlossary and mergedNew
-          const mergedNewKeys = new Set<string>();
-          for (const g of mergedNew) {
-            for (const k of extractTermKeys(g.term, g.en)) mergedNewKeys.add(k);
-          }
-          const seenRepeatKeys = new Set<string>();
-          const mergedRepeat: CardGlossaryEntry[] = [];
-          for (const r of [...(card.repeatGlossary ?? []), ...repeatEntries]) {
-            const keys = extractTermKeys(r.term, r.en);
-            if (keys.some((k) => mergedNewKeys.has(k) || seenRepeatKeys.has(k))) continue;
-            for (const k of keys) seenRepeatKeys.add(k);
-            mergedRepeat.push(r);
-          }
-
-          const updated: ProfiCardPayload = stripUndefined({
-            ...card,
-            glossary: mergedNew.length > 0 ? mergedNew : undefined,
-            repeatGlossary: mergedRepeat.length > 0 ? mergedRepeat : undefined,
-            glossaryStatus: "done",
-          });
-          await bb.storage.kv.set(`${CARD_PREFIX}${job.cardId}`, updated);
-          setBoundedCache(cardCache, job.cardId, updated);
-          bb.rpc.experimental_invalidate([`card:${job.cardId}`, "glossary"]);
-        }
-      }
-    } catch (err) {
-      bb.log.warn(
-        `glossary worker finalize failed (card=${job.cardId}): ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      // Ephemeral worker thread — delete immediately so zero clutter accumulates in BB
-      bb.sdk.threads
-        .delete({ threadId: workerThreadId, childThreadsConfirmed: true })
-        .catch(() => undefined);
-    }
   };
 
   const readRoleCatalog = async (): Promise<StoredRoleProfile[]> => {
@@ -695,6 +507,10 @@ export default async function plugin(bb: BbPluginApi) {
     notifyLiveChat: boolean;
     prefs: ProfiPrefs;
   }): Promise<void> => {
+    const targetRole = opts.enrichTarget?.role ?? opts.role;
+    const targetDomain = opts.enrichTarget?.domain ?? opts.domain;
+    const modelLabel = opts.prefs.glossaryModel;
+
     try {
       // STRICT INFORMATION BARRIER: only { role, domain, existing rubric } enters Stage 2—zero chat history!
       const prompt = opts.enrichTarget
@@ -707,37 +523,96 @@ export default async function plugin(bb: BbPluginApi) {
             existingTerms: opts.enrichTarget.craftTerms,
           })
         : buildRubricPrompt({ role: opts.role, domain: opts.domain });
-      const spawned = await bb.sdk.threads.spawn({
+
+      await workerRunner.spawn({
+        jobKey: `rubric:${opts.scopeKey}`,
         projectId: opts.projectId,
         environment: opts.environment,
         providerId: opts.prefs.glossaryProviderId,
         model: opts.prefs.glossaryModel,
-        reasoningLevel: (opts.prefs.glossaryReasoningLevel || "low") as never,
-        title: `${RUBRIC_SCOUT_TITLE_PREFIX}${(opts.enrichTarget?.role ?? opts.role).slice(0, 28)}`,
-        visibility: "hidden",
+        reasoningLevel: opts.prefs.glossaryReasoningLevel || "low",
+        title: `${RUBRIC_SCOUT_TITLE_PREFIX}${targetRole.slice(0, 28)}`,
         pluginMetadata: {
           role: "profi-brief-rubric",
           scopeKey: opts.scopeKey,
         },
         prompt,
-      });
+        timeoutMs: GLOSSARY_WORKER_TIMEOUT_MS,
+        onSuccess: async (rawReplyText) => {
+          try {
+            const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
+            if (opts.mode === "auto" && latest?.mode === "manual") {
+              return;
+            }
 
-      const timeoutId = setTimeout(() => {
-        void finalizeRubricScout(spawned.id, null, true);
-      }, GLOSSARY_WORKER_TIMEOUT_MS);
+            const parsed = parseRubricOutput(rawReplyText, targetRole);
+            if (!parsed) {
+              if (latest && latest.status === "loading") {
+                await persistPersona(
+                  opts.scopeKey,
+                  opts.companionThreadId,
+                  stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
+                );
+              }
+              return;
+            }
 
-      pendingRubricJobs.set(spawned.id, {
-        scopeKey: opts.scopeKey,
-        companionThreadId: opts.companionThreadId,
-        mode: opts.mode,
-        role: opts.enrichTarget?.role ?? opts.role,
-        domain: opts.enrichTarget?.domain ?? opts.domain,
-        enrichTargetId: opts.enrichTarget?.id,
-        subAngleRole: opts.subAngleRole,
-        contextSnapshot: opts.contextSnapshot,
-        notifyLiveChat: opts.notifyLiveChat,
-        modelLabel: opts.prefs.glossaryModel,
-        timeoutId,
+            const savedRole = await writeCachedRubric(
+              opts.subAngleRole || targetRole,
+              targetDomain,
+              {
+                ...parsed,
+                compiledBy: modelLabel,
+                updatedAt: Date.now(),
+              },
+              { targetRoleId: opts.enrichTarget?.id },
+            );
+
+            const nextLens: PersonaLens = stripUndefined({
+              mode: opts.mode,
+              role: savedRole?.role ?? targetRole,
+              domain: savedRole?.domain ?? targetDomain,
+              vocabularyFocus: savedRole?.vocabularyFocus ?? parsed.vocabularyFocus,
+              qualityCriteria: savedRole?.qualityCriteria ?? parsed.qualityCriteria,
+              redFlags: savedRole?.redFlags ?? parsed.redFlags,
+              craftTerms: savedRole?.craftTerms ?? parsed.craftTerms,
+              contextSnapshot: opts.contextSnapshot ?? latest?.contextSnapshot,
+              compiledBy: modelLabel,
+              status: "ready",
+              updatedAt: Date.now(),
+            });
+            await persistPersona(opts.scopeKey, opts.companionThreadId, nextLens);
+            if (opts.notifyLiveChat) {
+              await pushPassportToLiveCompanion(opts.companionThreadId, nextLens);
+            }
+          } catch (err) {
+            bb.log.warn(
+              `rubric scout finalize failed (scope=${opts.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        },
+        onError: async () => {
+          try {
+            const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
+            if (opts.mode === "auto" && latest?.mode === "manual") {
+              return;
+            }
+            if (latest && latest.status === "loading") {
+              await persistPersona(
+                opts.scopeKey,
+                opts.companionThreadId,
+                stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
+              );
+            }
+          } catch (err) {
+            bb.log.warn(
+              `rubric scout finalize failed (scope=${opts.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        },
+        onFinally: () => {
+          inFlightBriefScopes.delete(opts.scopeKey);
+        },
       });
     } catch (err) {
       inFlightBriefScopes.delete(opts.scopeKey);
@@ -755,237 +630,16 @@ export default async function plugin(bb: BbPluginApi) {
     }
   };
 
-  const finalizeRubricScout = async (
-    workerThreadId: string,
-    rawReplyText: string | null,
-    failed: boolean,
-  ): Promise<void> => {
-    const job = pendingRubricJobs.get(workerThreadId);
-    if (!job) return;
-    pendingRubricJobs.delete(workerThreadId);
-    inFlightBriefScopes.delete(job.scopeKey);
-    clearTimeout(job.timeoutId);
-
-    try {
-      const latest = await readPersona(job.scopeKey, job.companionThreadId);
-      if (job.mode === "auto" && latest?.mode === "manual") {
-        return;
-      }
-
-      if (failed) {
-        if (latest && latest.status === "loading") {
-          await persistPersona(
-            job.scopeKey,
-            job.companionThreadId,
-            stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
-          );
-        }
-        return;
-      }
-
-      const parsed = parseRubricOutput(rawReplyText, job.role);
-      if (!parsed) {
-        if (latest && latest.status === "loading") {
-          await persistPersona(
-            job.scopeKey,
-            job.companionThreadId,
-            stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
-          );
-        }
-        return;
-      }
-
-      const savedRole = await writeCachedRubric(
-        job.subAngleRole || job.role,
-        job.domain,
-        {
-          ...parsed,
-          compiledBy: job.modelLabel,
-          updatedAt: Date.now(),
-        },
-        { targetRoleId: job.enrichTargetId },
-      );
-
-      const nextLens: PersonaLens = stripUndefined({
-        mode: job.mode,
-        role: savedRole?.role ?? job.role,
-        domain: savedRole?.domain ?? job.domain,
-        vocabularyFocus: savedRole?.vocabularyFocus ?? parsed.vocabularyFocus,
-        qualityCriteria: savedRole?.qualityCriteria ?? parsed.qualityCriteria,
-        redFlags: savedRole?.redFlags ?? parsed.redFlags,
-        craftTerms: savedRole?.craftTerms ?? parsed.craftTerms,
-        contextSnapshot: job.contextSnapshot ?? latest?.contextSnapshot,
-        compiledBy: job.modelLabel,
-        status: "ready",
-        updatedAt: Date.now(),
-      });
-      await persistPersona(job.scopeKey, job.companionThreadId, nextLens);
-      if (job.notifyLiveChat) {
-        await pushPassportToLiveCompanion(job.companionThreadId, nextLens);
-      }
-    } catch (err) {
-      bb.log.warn(
-        `rubric scout finalize failed (scope=${job.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      bb.sdk.threads
-        .delete({ threadId: workerThreadId, childThreadsConfirmed: true })
-        .catch(() => undefined);
-    }
-  };
-
-  const finalizeClassifierScout = async (
-    workerThreadId: string,
-    rawReplyText: string | null,
-    failed: boolean,
-  ): Promise<void> => {
-    const job = pendingClassifierJobs.get(workerThreadId);
-    if (!job) return;
-    pendingClassifierJobs.delete(workerThreadId);
-    clearTimeout(job.timeoutId);
-
-    let handoffToStage2 = false;
-    try {
-      const latest = await readPersona(job.scopeKey, job.companionThreadId);
-      if (job.mode === "auto" && latest?.mode === "manual") {
-        return;
-      }
-
-      if (failed) {
-        if (latest && latest.status === "loading") {
-          await persistPersona(
-            job.scopeKey,
-            job.companionThreadId,
-            stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
-          );
-        }
-        return;
-      }
-
-      const classified = parseClassifierOutput(rawReplyText, {
-        role: latest?.role,
-        domain: latest?.domain,
-      });
-      if (!classified) {
-        if (latest && latest.status === "loading") {
-          await persistPersona(
-            job.scopeKey,
-            job.companionThreadId,
-            stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
-          );
-        }
-        return;
-      }
-
-      // Check pure craft rubric cache (including mathematical similarity match against existing roles!)
-      const cachedHit = await readCachedRubric(classified.role, classified.domain);
-      const matchedExisting = cachedHit?.matchedRole;
-      const canGrowFurther =
-        matchedExisting &&
-        (matchedExisting.qualityCriteria.length < MAX_EVOLVED_CRITERIA ||
-          matchedExisting.redFlags.length < MAX_EVOLVED_RED_FLAGS ||
-          matchedExisting.craftTerms.length < MAX_EVOLVED_CRAFT_TERMS);
-      const shouldEnrichExisting =
-        Boolean(matchedExisting) &&
-        (job.forceRubric || (!cachedHit?.isExactName && Boolean(canGrowFurther)));
-
-      if (cachedHit && !shouldEnrichExisting) {
-        const canonicalRole = matchedExisting?.role ?? classified.role;
-        const canonicalDomain = matchedExisting?.domain ?? classified.domain;
-        const readyLens: PersonaLens = stripUndefined({
-          mode: job.mode,
-          role: canonicalRole,
-          domain: canonicalDomain,
-          vocabularyFocus: cachedHit.entry.vocabularyFocus,
-          qualityCriteria: cachedHit.entry.qualityCriteria,
-          redFlags: cachedHit.entry.redFlags,
-          craftTerms: cachedHit.entry.craftTerms,
-          contextSnapshot: classified.contextSnapshot,
-          compiledBy: cachedHit.entry.compiledBy,
-          status: "ready",
-          updatedAt: Date.now(),
-        });
-        await persistPersona(job.scopeKey, job.companionThreadId, readyLens);
-        if (job.notifyLiveChat) {
-          await pushPassportToLiveCompanion(job.companionThreadId, readyLens);
-        }
-        return;
-      }
-
-      // Save Stage 1 classification + snapshot immediately, then hand off to chat-blind Stage 2
-      // (either fresh rubric compilation or progressive enrichment of the matched canonical role!)
-      const targetRoleName = matchedExisting?.role ?? classified.role;
-      const targetDomainName = matchedExisting?.domain ?? classified.domain;
-      const intermediateLens: PersonaLens = stripUndefined({
-        mode: job.mode,
-        role: targetRoleName,
-        domain: targetDomainName,
-        vocabularyFocus: matchedExisting?.vocabularyFocus ?? (latest?.role === targetRoleName ? latest.vocabularyFocus : targetRoleName),
-        qualityCriteria: matchedExisting?.qualityCriteria ?? (latest?.role === targetRoleName ? latest.qualityCriteria : undefined),
-        redFlags: matchedExisting?.redFlags ?? (latest?.role === targetRoleName ? latest.redFlags : undefined),
-        craftTerms: matchedExisting?.craftTerms ?? (latest?.role === targetRoleName ? latest.craftTerms : undefined),
-        contextSnapshot: classified.contextSnapshot,
-        compiledBy: job.prefs.glossaryModel,
-        status: "loading",
-        updatedAt: Date.now(),
-      });
-      await persistPersona(job.scopeKey, job.companionThreadId, intermediateLens);
-
-      handoffToStage2 = true;
-      await spawnBlindRubricWorker({
-        scopeKey: job.scopeKey,
-        companionThreadId: job.companionThreadId,
-        projectId: job.projectId,
-        environment: job.environment,
-        mode: job.mode,
-        role: targetRoleName,
-        domain: targetDomainName,
-        enrichTarget: shouldEnrichExisting ? matchedExisting : undefined,
-        subAngleRole: !cachedHit?.isExactName ? classified.role : undefined,
-        contextSnapshot: classified.contextSnapshot,
-        notifyLiveChat: job.notifyLiveChat,
-        prefs: job.prefs,
-      });
-    } catch (err) {
-      bb.log.warn(
-        `classifier scout finalize failed (scope=${job.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
-      );
-    } finally {
-      if (!handoffToStage2) {
-        inFlightBriefScopes.delete(job.scopeKey);
-      }
-      bb.sdk.threads
-        .delete({ threadId: workerThreadId, childThreadsConfirmed: true })
-        .catch(() => undefined);
-    }
-  };
-
   if (bb.events && typeof bb.events.on === "function") {
     bb.events.on("thread.idle", (payload) => {
-      if (pendingGlossaryJobs.has(payload.thread.id)) {
-        void finalizeGlossaryWorker(payload.thread.id, payload.lastAssistantText, false);
-        return;
-      }
-      if (pendingClassifierJobs.has(payload.thread.id)) {
-        void finalizeClassifierScout(payload.thread.id, payload.lastAssistantText, false);
-        return;
-      }
-      if (pendingRubricJobs.has(payload.thread.id)) {
-        void finalizeRubricScout(payload.thread.id, payload.lastAssistantText, false);
-      }
+      void workerRunner.handleThreadIdle(payload.thread.id, payload.lastAssistantText ?? null);
     });
     bb.events.on("thread.failed", (payload) => {
-      if (pendingGlossaryJobs.has(payload.thread.id)) {
-        void finalizeGlossaryWorker(payload.thread.id, null, true);
-        return;
-      }
-      if (pendingClassifierJobs.has(payload.thread.id)) {
-        void finalizeClassifierScout(payload.thread.id, null, true);
-        return;
-      }
-      if (pendingRubricJobs.has(payload.thread.id)) {
-        void finalizeRubricScout(payload.thread.id, null, true);
-      }
+      const errorMessage =
+        typeof (payload as unknown as { error?: unknown }).error === "string"
+          ? String((payload as unknown as { error?: unknown }).error)
+          : null;
+      void workerRunner.handleThreadFailed(payload.thread.id, errorMessage);
     });
   }
 
@@ -1008,10 +662,10 @@ export default async function plugin(bb: BbPluginApi) {
     void (async () => {
       try {
         const parentCtx = opts.mainThreadId
-          ? await resolveMainThreadContext(opts.mainThreadId)
+          ? await mainThreadReader.resolveMainThreadContext(opts.mainThreadId)
           : { projectId: opts.projectId, sectionId: null, environmentId: null };
         const resolvedProjectId =
-          parentCtx.projectId ?? (await resolveFallbackProjectId(opts.projectId));
+          parentCtx.projectId ?? (await mainThreadReader.resolveFallbackProjectId(opts.projectId));
         const environment = parentCtx.environmentId
           ? ({ type: "reuse", environmentId: parentCtx.environmentId } as const)
           : ({ type: "project-default" } as const);
@@ -1063,7 +717,9 @@ export default async function plugin(bb: BbPluginApi) {
 
         // Auto mode -> Stage 1 reads chat ONLY for { role, domain, contextSnapshot }
         const [mainCtx, glossary, existingRoles] = await Promise.all([
-          opts.mainThreadId ? readMainThreadContext(opts.mainThreadId, 6) : Promise.resolve(null),
+          opts.mainThreadId
+            ? mainThreadReader.readMainThreadContext(opts.mainThreadId, 6)
+            : Promise.resolve(null),
           readGlossary(),
           readRoleCatalog(),
         ]);
@@ -1087,35 +743,150 @@ export default async function plugin(bb: BbPluginApi) {
           existingRoles,
         });
 
-        const spawned = await bb.sdk.threads.spawn({
+        let handoffToStage2 = false;
+        await workerRunner.spawn({
+          jobKey: `brief:${opts.scopeKey}`,
           projectId: resolvedProjectId,
           environment,
           providerId: opts.prefs.glossaryProviderId,
           model: opts.prefs.glossaryModel,
-          reasoningLevel: (opts.prefs.glossaryReasoningLevel || "low") as never,
+          reasoningLevel: opts.prefs.glossaryReasoningLevel || "low",
           title: `${BRIEF_SCOUT_TITLE_PREFIX}${opts.scopeKey.slice(-16)}`,
-          visibility: "hidden",
           pluginMetadata: {
             role: "profi-brief-classifier",
             scopeKey: opts.scopeKey,
           },
           prompt: workerPrompt,
-        });
+          timeoutMs: GLOSSARY_WORKER_TIMEOUT_MS,
+          onSuccess: async (rawReplyText) => {
+            try {
+              const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
+              if (opts.mode === "auto" && latest?.mode === "manual") {
+                return;
+              }
 
-        const timeoutId = setTimeout(() => {
-          void finalizeClassifierScout(spawned.id, null, true);
-        }, GLOSSARY_WORKER_TIMEOUT_MS);
+              const classified = parseClassifierOutput(rawReplyText, {
+                role: latest?.role,
+                domain: latest?.domain,
+              });
+              if (!classified) {
+                if (latest && latest.status === "loading") {
+                  await persistPersona(
+                    opts.scopeKey,
+                    opts.companionThreadId,
+                    stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
+                  );
+                }
+                return;
+              }
 
-        pendingClassifierJobs.set(spawned.id, {
-          scopeKey: opts.scopeKey,
-          companionThreadId: opts.companionThreadId,
-          projectId: resolvedProjectId,
-          environment,
-          mode: opts.mode,
-          forceRubric: Boolean(opts.forceRubric),
-          notifyLiveChat: Boolean(opts.notifyLiveChat),
-          prefs: opts.prefs,
-          timeoutId,
+              // Check pure craft rubric cache (including mathematical similarity match against existing roles!)
+              const cachedHit = await readCachedRubric(classified.role, classified.domain);
+              const matchedExisting = cachedHit?.matchedRole;
+              const canGrowFurther =
+                matchedExisting &&
+                (matchedExisting.qualityCriteria.length < MAX_EVOLVED_CRITERIA ||
+                  matchedExisting.redFlags.length < MAX_EVOLVED_RED_FLAGS ||
+                  matchedExisting.craftTerms.length < MAX_EVOLVED_CRAFT_TERMS);
+              const shouldEnrichExisting =
+                Boolean(matchedExisting) &&
+                (Boolean(opts.forceRubric) || (!cachedHit?.isExactName && Boolean(canGrowFurther)));
+
+              if (cachedHit && !shouldEnrichExisting) {
+                const canonicalRole = matchedExisting?.role ?? classified.role;
+                const canonicalDomain = matchedExisting?.domain ?? classified.domain;
+                const readyLens: PersonaLens = stripUndefined({
+                  mode: opts.mode,
+                  role: canonicalRole,
+                  domain: canonicalDomain,
+                  vocabularyFocus: cachedHit.entry.vocabularyFocus,
+                  qualityCriteria: cachedHit.entry.qualityCriteria,
+                  redFlags: cachedHit.entry.redFlags,
+                  craftTerms: cachedHit.entry.craftTerms,
+                  contextSnapshot: classified.contextSnapshot,
+                  compiledBy: cachedHit.entry.compiledBy,
+                  status: "ready",
+                  updatedAt: Date.now(),
+                });
+                await persistPersona(opts.scopeKey, opts.companionThreadId, readyLens);
+                if (opts.notifyLiveChat) {
+                  await pushPassportToLiveCompanion(opts.companionThreadId, readyLens);
+                }
+                return;
+              }
+
+              // Save Stage 1 classification + snapshot immediately, then hand off to chat-blind Stage 2
+              // (either fresh rubric compilation or progressive enrichment of the matched canonical role!)
+              const targetRoleName = matchedExisting?.role ?? classified.role;
+              const targetDomainName = matchedExisting?.domain ?? classified.domain;
+              const intermediateLens: PersonaLens = stripUndefined({
+                mode: opts.mode,
+                role: targetRoleName,
+                domain: targetDomainName,
+                vocabularyFocus:
+                  matchedExisting?.vocabularyFocus ??
+                  (latest?.role === targetRoleName ? latest.vocabularyFocus : targetRoleName),
+                qualityCriteria:
+                  matchedExisting?.qualityCriteria ??
+                  (latest?.role === targetRoleName ? latest.qualityCriteria : undefined),
+                redFlags:
+                  matchedExisting?.redFlags ??
+                  (latest?.role === targetRoleName ? latest.redFlags : undefined),
+                craftTerms:
+                  matchedExisting?.craftTerms ??
+                  (latest?.role === targetRoleName ? latest.craftTerms : undefined),
+                contextSnapshot: classified.contextSnapshot,
+                compiledBy: opts.prefs.glossaryModel,
+                status: "loading",
+                updatedAt: Date.now(),
+              });
+              await persistPersona(opts.scopeKey, opts.companionThreadId, intermediateLens);
+
+              handoffToStage2 = true;
+              await spawnBlindRubricWorker({
+                scopeKey: opts.scopeKey,
+                companionThreadId: opts.companionThreadId,
+                projectId: resolvedProjectId,
+                environment,
+                mode: opts.mode,
+                role: targetRoleName,
+                domain: targetDomainName,
+                enrichTarget: shouldEnrichExisting ? matchedExisting : undefined,
+                subAngleRole: !cachedHit?.isExactName ? classified.role : undefined,
+                contextSnapshot: classified.contextSnapshot,
+                notifyLiveChat: Boolean(opts.notifyLiveChat),
+                prefs: opts.prefs,
+              });
+            } catch (err) {
+              bb.log.warn(
+                `classifier scout finalize failed (scope=${opts.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          },
+          onError: async () => {
+            try {
+              const latest = await readPersona(opts.scopeKey, opts.companionThreadId);
+              if (opts.mode === "auto" && latest?.mode === "manual") {
+                return;
+              }
+              if (latest && latest.status === "loading") {
+                await persistPersona(
+                  opts.scopeKey,
+                  opts.companionThreadId,
+                  stripUndefined({ ...latest, status: "error", updatedAt: Date.now() }),
+                );
+              }
+            } catch (err) {
+              bb.log.warn(
+                `classifier scout finalize failed (scope=${opts.scopeKey}): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          },
+          onFinally: () => {
+            if (!handoffToStage2) {
+              inFlightBriefScopes.delete(opts.scopeKey);
+            }
+          },
         });
       } catch (err) {
         inFlightBriefScopes.delete(opts.scopeKey);
@@ -1161,7 +932,7 @@ export default async function plugin(bb: BbPluginApi) {
         const projectId =
           typeof compObj.projectId === "string" && compObj.projectId.trim()
             ? compObj.projectId
-            : await resolveFallbackProjectId(null);
+            : await mainThreadReader.resolveFallbackProjectId(null);
         const envId =
           typeof compObj.environmentId === "string" && compObj.environmentId.trim()
             ? compObj.environmentId
@@ -1177,30 +948,90 @@ export default async function plugin(bb: BbPluginApi) {
           domain: card.domain,
         });
 
-        const spawned = await bb.sdk.threads.spawn({
+        await workerRunner.spawn({
+          jobKey: `glossary:${card.id}`,
           projectId,
           environment,
           providerId: prefs.glossaryProviderId,
           model: prefs.glossaryModel,
-          reasoningLevel: (prefs.glossaryReasoningLevel || "low") as never,
+          reasoningLevel: prefs.glossaryReasoningLevel || "low",
           title: `${GLOSSARY_WORKER_TITLE_PREFIX}${card.id}`,
-          visibility: "hidden",
           pluginMetadata: {
             role: "profi-glossary-worker",
             cardId: card.id,
           },
           prompt: workerPrompt,
-        });
+          timeoutMs: GLOSSARY_WORKER_TIMEOUT_MS,
+          onSuccess: async (rawReplyText) => {
+            try {
+              const storedCard = await loadStoredCard(card.id);
+              if (!storedCard) return;
 
-        // Register synchronously before any further `await` per BB SDK event ordering contract
-        const timeoutId = setTimeout(() => {
-          void finalizeGlossaryWorker(spawned.id, null, true);
-        }, GLOSSARY_WORKER_TIMEOUT_MS);
-        pendingGlossaryJobs.set(spawned.id, {
-          cardId: card.id,
-          domain: card.domain,
-          role: card.role,
-          timeoutId,
+              const parsed = parseGlossaryWorkerOutput(rawReplyText);
+              // Keep terms already added as NEW by this very card in `glossary` (never demote them to repeats!)
+              const alreadyNewKeys = new Set<string>();
+              for (const g of storedCard.glossary ?? []) {
+                for (const k of extractTermKeys(g.term, g.en)) alreadyNewKeys.add(k);
+              }
+
+              const filteredCandidates = parsed.filter((cand) => {
+                const keys = extractTermKeys(cand.term, cand.en);
+                return !keys.some((k) => alreadyNewKeys.has(k));
+              });
+
+              const { newEntries, repeatEntries } = await upsertGlossaryEntries(filteredCandidates, {
+                domain: card.domain,
+                role: card.role,
+              });
+
+              const mergedNew = [...(storedCard.glossary ?? []), ...newEntries];
+
+              // Deduplicate repeat entries against existing card.repeatGlossary and mergedNew
+              const mergedNewKeys = new Set<string>();
+              for (const g of mergedNew) {
+                for (const k of extractTermKeys(g.term, g.en)) mergedNewKeys.add(k);
+              }
+              const seenRepeatKeys = new Set<string>();
+              const mergedRepeat: CardGlossaryEntry[] = [];
+              for (const r of [...(storedCard.repeatGlossary ?? []), ...repeatEntries]) {
+                const keys = extractTermKeys(r.term, r.en);
+                if (keys.some((k) => mergedNewKeys.has(k) || seenRepeatKeys.has(k))) continue;
+                for (const k of keys) seenRepeatKeys.add(k);
+                mergedRepeat.push(r);
+              }
+
+              const updated: ProfiCardPayload = stripUndefined({
+                ...storedCard,
+                glossary: mergedNew.length > 0 ? mergedNew : undefined,
+                repeatGlossary: mergedRepeat.length > 0 ? mergedRepeat : undefined,
+                glossaryStatus: "done",
+              });
+              await bb.storage.kv.set(`${CARD_PREFIX}${card.id}`, updated);
+              setBoundedCache(cardCache, card.id, updated);
+              bb.rpc.experimental_invalidate([`card:${card.id}`, "glossary"]);
+            } catch (err) {
+              bb.log.warn(
+                `glossary worker finalize failed (card=${card.id}): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          },
+          onError: async () => {
+            try {
+              const storedCard = await loadStoredCard(card.id);
+              if (!storedCard) return;
+              const updated: ProfiCardPayload = stripUndefined({
+                ...storedCard,
+                glossaryStatus: "error",
+              });
+              await bb.storage.kv.set(`${CARD_PREFIX}${card.id}`, updated);
+              setBoundedCache(cardCache, card.id, updated);
+              bb.rpc.experimental_invalidate([`card:${card.id}`]);
+            } catch (err) {
+              bb.log.warn(
+                `glossary worker finalize failed (card=${card.id}): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          },
         });
       } catch (err) {
         bb.log.warn(
@@ -1456,203 +1287,17 @@ export default async function plugin(bb: BbPluginApi) {
     return { key: null, source: "Не настроен" };
   };
 
-  /**
-   * Reads up to `limit` user/assistant messages from the linked main thread.
-   * Fast path: 1 page (100 events). Automatically pages backward via `beforeSeq`
-   * (up to MAX_EVENT_PAGES) only when tool events starve page 1 of text messages.
-   */
-  const readMainThreadContext = async (
-    mainThreadId: string | null,
-    limit: number,
-  ): Promise<MainThreadReadResult> => {
-    if (!mainThreadId) return { status: "no_thread", messages: [] };
-    try {
-      const [threadInfo, firstPageRaw] = await Promise.all([
-        bb.sdk.threads.get({ threadId: mainThreadId }).catch(() => null),
-        bb.sdk.threads.events.list({
-          threadId: mainThreadId,
-          limit: EVENT_PAGE_SIZE,
-          order: "desc",
-          types: ["client/turn/requested", "item/completed"],
-        }),
-      ]);
-
-      const threadStatus =
-        threadInfo && typeof (threadInfo as unknown as Record<string, unknown>).status === "string"
-          ? String((threadInfo as unknown as Record<string, unknown>).status)
-          : undefined;
-
-      const allEventsDesc: unknown[] = [];
-      let currentPage = Array.isArray(firstPageRaw) ? (firstPageRaw as unknown[]) : [];
-      allEventsDesc.push(...currentPage);
-
-      let msgs = extractMessagesFromEvents(allEventsDesc, limit);
-      let pagesFetched = 1;
-      let hasMoreEvents = currentPage.length >= EVENT_PAGE_SIZE;
-
-      while (msgs.length < limit && hasMoreEvents && pagesFetched < MAX_EVENT_PAGES) {
-        const lastEv = currentPage[currentPage.length - 1] as Record<string, unknown> | undefined;
-        const seq = lastEv?.seq;
-        if (typeof seq !== "number" && typeof seq !== "string") break;
-        const nextPageRaw = await bb.sdk.threads.events.list({
-          threadId: mainThreadId,
-          limit: EVENT_PAGE_SIZE,
-          order: "desc",
-          beforeSeq: seq,
-          types: ["client/turn/requested", "item/completed"],
-        });
-        currentPage = Array.isArray(nextPageRaw) ? (nextPageRaw as unknown[]) : [];
-        if (currentPage.length === 0) {
-          hasMoreEvents = false;
-          break;
-        }
-        allEventsDesc.push(...currentPage);
-        pagesFetched += 1;
-        hasMoreEvents = currentPage.length >= EVENT_PAGE_SIZE;
-        msgs = extractMessagesFromEvents(allEventsDesc, limit);
-      }
-
-      if (msgs.length === 0) {
-        return {
-          status: hasMoreEvents ? "partial" : "empty",
-          messages: [],
-          threadStatus,
-        };
-      }
-
-      return {
-        status: msgs.length < limit && hasMoreEvents ? "partial" : "ok",
-        messages: msgs,
-        threadStatus,
-      };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      bb.log.warn(`Failed to read main thread events (${mainThreadId}): ${message}`);
-      return { status: "unavailable", messages: [], error: message };
-    }
-  };
-
-  const readHistoryEntries = async (scopeKey: string): Promise<StoredHistoryEntry[]> => {
-    const raw = await bb.storage.kv.get<StoredHistoryEntry[]>(`${HISTORY_PREFIX}${scopeKey}`);
-    return Array.isArray(raw) ? raw.filter((e) => e && typeof e.id === "string") : [];
-  };
-
-  const recordHistoryEntry = async (scopeKey: string, entry: StoredHistoryEntry): Promise<void> => {
-    const prev = await readHistoryEntries(scopeKey);
-    const next = [entry, ...prev.filter((e) => e.id !== entry.id)].slice(0, MAX_HISTORY_ENTRIES);
-    await bb.storage.kv.set(`${HISTORY_PREFIX}${scopeKey}`, next);
-  };
-
-  const listSubthreadCompanions = async (opts: {
-    mainThreadId?: string | null;
-    projectId?: string | null;
-  }): Promise<StoredHistoryEntry[]> => {
-    try {
-      const merged = new Map<string, StoredHistoryEntry>();
-      const ingest = (listRes: unknown, filterMode: "match-parent" | "root-only" | "all") => {
-        if (!listRes) return;
-        const rows = Array.isArray(listRes)
-          ? listRes
-          : ((listRes as unknown as { threads?: unknown[] }).threads ?? []);
-        for (const raw of rows) {
-          if (!raw || typeof raw !== "object") continue;
-          const r = raw as Record<string, unknown>;
-          if (!isProfiThreadRow(r) || typeof r.id !== "string") continue;
-          if (
-            filterMode === "match-parent" &&
-            opts.mainThreadId &&
-            r.parentThreadId !== opts.mainThreadId &&
-            r.lifecycleOwnerThreadId !== opts.mainThreadId
-          ) {
-            continue;
-          }
-          if (filterMode === "root-only" && (r.parentThreadId || r.lifecycleOwnerThreadId)) {
-            continue;
-          }
-          if (!merged.has(r.id)) {
-            merged.set(r.id, {
-              id: r.id,
-              title: typeof r.title === "string" && r.title.trim() ? r.title : "🔥 Профи Инженер",
-              createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
-            });
-          }
-        }
-      };
-
-      if (opts.mainThreadId) {
-        const [childrenRes, projectRes] = await Promise.all([
-          bb.sdk.threads.list({
-            parentThreadId: opts.mainThreadId,
-            includeHidden: true,
-            limit: 200,
-          }),
-          opts.projectId
-            ? bb.sdk.threads.list({
-                projectId: opts.projectId,
-                includeHidden: true,
-                limit: 200,
-              })
-            : Promise.resolve(null),
-        ]);
-        ingest(childrenRes, "all");
-        ingest(projectRes, "match-parent");
-      } else if (opts.projectId) {
-        const projectRes = await bb.sdk.threads.list({
-          projectId: opts.projectId,
-          includeHidden: true,
-          limit: 200,
-        });
-        ingest(projectRes, "root-only");
-      }
-
-      return [...merged.values()].sort((a, b) => b.createdAt - a.createdAt);
-    } catch {
-      return [];
-    }
-  };
-
-  const resolveMainThreadContext = async (
-    mainThreadId: string | null,
-  ): Promise<{ projectId: string | null; sectionId: string | null; environmentId: string | null }> => {
-    if (!mainThreadId) return { projectId: null, sectionId: null, environmentId: null };
-    try {
-      const t = (await bb.sdk.threads.get({ threadId: mainThreadId })) as unknown as Record<string, unknown>;
-      return {
-        projectId: typeof t.projectId === "string" ? t.projectId : null,
-        sectionId: typeof t.sectionId === "string" ? t.sectionId : null,
-        environmentId: typeof t.environmentId === "string" ? t.environmentId : null,
-      };
-    } catch {
-      return { projectId: null, sectionId: null, environmentId: null };
-    }
-  };
-
-  const resolveProjectName = async (projectId: string | null): Promise<string | undefined> => {
-    if (!projectId) return undefined;
-    try {
-      const projects = await bb.sdk.projects.list();
-      const list = Array.isArray(projects)
-        ? projects
-        : ((projects as unknown as { projects?: Array<{ id: string; name?: string }> }).projects ?? []);
-      const found = list.find((p) => p.id === projectId);
-      return typeof found?.name === "string" && found.name.trim() ? found.name.trim() : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-
-  const resolveFallbackProjectId = async (requested: string | null): Promise<string> => {
-    if (requested) return requested;
-    const projects = await bb.sdk.projects.list();
-    const list = Array.isArray(projects)
-      ? projects
-      : ((projects as unknown as { projects?: Array<{ id: string; kind?: string }> }).projects ?? []);
-    const personal = list.find((p) => p.kind === "personal") ?? list[0];
-    if (!personal?.id) {
-      throw new Error("Не найден проект BB для запуска Профи Инженера.");
-    }
-    return personal.id;
-  };
+  const companionLifecycle = createCompanionLifecycleService({
+    bb,
+    companionRepo,
+    mainThreadReader,
+    readPrefs,
+    readPersona,
+    readGlossary,
+    onAutoLaunchScout: (args) => {
+      spawnBriefScoutWorker(args);
+    },
+  });
 
   // ==================== AGENT TOOLS ====================
 
@@ -1732,7 +1377,7 @@ export default async function plugin(bb: BbPluginApi) {
         };
       }
 
-      const res = await readMainThreadContext(mainThreadId, limit);
+      const res = await mainThreadReader.readMainThreadContext(mainThreadId, limit);
 
       if (res.status === "unavailable") {
         return {
@@ -2202,66 +1847,14 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   // Scope skill + tools + strict no-execution role instructions STRICTLY to our companion & worker threads.
-  bb.agents.configure((ctx) => {
-    if (ctx.pluginMetadata?.role === "profi-glossary-worker") {
-      return {
-        tools: [],
-        skills: [],
-        instructions: buildGlossaryWorkerInstructions(),
-      };
-    }
-    if (ctx.pluginMetadata?.role === "profi-brief-classifier") {
-      return {
-        tools: [],
-        skills: [],
-        instructions: buildClassifierInstructions(),
-      };
-    }
-    if (ctx.pluginMetadata?.role === "profi-brief-rubric") {
-      return {
-        tools: [],
-        skills: [],
-        instructions: buildRubricInstructions(),
-      };
-    }
-    const isCompanion =
-      ctx.pluginMetadata?.role === "profi-companion" || ctx.origin?.pluginId === bb.pluginId;
-    if (!isCompanion) {
-      return { tools: ["profi_save_prompt", "profi_list_prompts"], skills: [] };
-    }
-    const mainId = typeof ctx.pluginMetadata?.mainThreadId === "string" ? ctx.pluginMetadata.mainThreadId : null;
-    const scopeKey = typeof ctx.pluginMetadata?.scopeKey === "string" ? ctx.pluginMetadata.scopeKey : null;
-    const rawPersona = ctx.pluginMetadata?.activePersona as unknown as PersonaLens | undefined;
-    const cachedPersona = scopeKey ? personaCache.get(scopeKey) ?? null : null;
-    const metaPersona =
-      rawPersona && typeof rawPersona === "object" && typeof rawPersona.role === "string"
-        ? rawPersona
-        : null;
-    // Prefer whichever persona snapshot is fresher (so a pre-warmed Hydrogen rubric applies immediately!)
-    const activePersona =
-      cachedPersona && (!metaPersona || cachedPersona.updatedAt >= metaPersona.updatedAt)
-        ? cachedPersona
-        : metaPersona;
-    const asyncGlossaryEnabled = Boolean(cachedPrefs?.glossaryProviderId && cachedPrefs?.glossaryModel);
-    const mastery =
-      activePersona || (cachedGlossary && cachedGlossary.length > 0)
-        ? computeDomainMastery(cachedGlossary ?? [], activePersona?.domain ?? activePersona?.role)
-        : null;
-    return {
-      tools: [
-        "profi_read_main_thread",
-        "profi_emit_card",
-        "profi_set_persona",
-        "profi_save_prompt",
-        "profi_list_prompts",
-      ],
-      skills: ["profi-engineer"],
-      instructions: buildCompanionInstructions(mainId, activePersona, asyncGlossaryEnabled, {
-        userProfile: cachedPrefs?.userProfile,
-        mastery,
-      }),
-    };
-  });
+  bb.agents.configure(
+    createAgentConfigHandler({
+      pluginId: bb.pluginId,
+      getCachedPersona: (scopeKey) => personaCache.get(scopeKey) ?? null,
+      getCachedPrefs: () => cachedPrefs,
+      getCachedGlossary: () => cachedGlossary,
+    }),
+  );
 
   // ==================== RPC HANDLERS ====================
 
@@ -2318,300 +1911,15 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
 
-    getCompanion: async ({ scopeKey, mainThreadId }) => {
-      if (companionCache.has(scopeKey)) {
-        return { companionThreadId: companionCache.get(scopeKey) ?? null };
-      }
-      const saved = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
-      if (saved) {
-        try {
-          await bb.sdk.threads.get({ threadId: saved });
-          setBoundedCache(companionCache, scopeKey, saved);
-          return { companionThreadId: saved };
-        } catch {
-          await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
-        }
-      }
+    getCompanion: (input) => companionLifecycle.getCompanion(input),
 
-      if (mainThreadId) {
-        const parentCtx = await resolveMainThreadContext(mainThreadId);
-        const children = await listSubthreadCompanions({ mainThreadId, projectId: parentCtx.projectId });
-        if (children.length > 0) {
-          const latest = children[0].id;
-          await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, latest);
-          setBoundedCache(companionCache, scopeKey, latest);
-          return { companionThreadId: latest };
-        }
-      }
+    listCompanions: (input) => companionLifecycle.listCompanions(input),
 
-      setBoundedCache(companionCache, scopeKey, null);
-      return { companionThreadId: null };
-    },
+    selectCompanion: (input) => companionLifecycle.selectCompanion(input),
 
-    listCompanions: async ({ scopeKey, mainThreadId, projectId }) => {
-      const activeId = companionCache.has(scopeKey)
-        ? companionCache.get(scopeKey)
-        : await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
+    startCompanion: (input) => companionLifecycle.startCompanion(input),
 
-      const [stored, live] = await Promise.all([
-        readHistoryEntries(scopeKey),
-        listSubthreadCompanions({ mainThreadId: mainThreadId ?? null, projectId: projectId ?? null }),
-      ]);
-
-      const merged = new Map<string, StoredHistoryEntry>();
-      for (const item of live) merged.set(item.id, item);
-      for (const item of stored) {
-        if (!merged.has(item.id)) merged.set(item.id, item);
-      }
-
-      const items = [...merged.values()]
-        .sort((a, b) => b.createdAt - a.createdAt)
-        .slice(0, MAX_HISTORY_ENTRIES)
-        .map((e) => ({
-          id: e.id,
-          title: e.title,
-          createdAt: e.createdAt,
-          isActive: e.id === activeId,
-        }));
-
-      return { items };
-    },
-
-    selectCompanion: async ({ scopeKey, companionThreadId }) => {
-      const [threadRaw, metaRaw] = await Promise.all([
-        bb.sdk.threads.get({ threadId: companionThreadId }),
-        bb.sdk.threads.getPluginMetadata({
-          pluginId: bb.pluginId,
-          threadId: companionThreadId,
-        }),
-      ]);
-
-      const threadObj = (threadRaw && typeof threadRaw === "object" ? threadRaw : {}) as Record<string, unknown>;
-      const metaObj = unwrapMetadata(metaRaw);
-      const boundMainId =
-        typeof metaObj.mainThreadId === "string"
-          ? metaObj.mainThreadId
-          : typeof threadObj.parentThreadId === "string"
-            ? threadObj.parentThreadId
-            : typeof threadObj.lifecycleOwnerThreadId === "string"
-              ? threadObj.lifecycleOwnerThreadId
-              : null;
-
-      if (scopeKey.startsWith("thread:")) {
-        const expectedMainId = scopeKey.slice("thread:".length);
-        if (boundMainId && boundMainId !== expectedMainId) {
-          throw new Error(
-            `Companion thread ${companionThreadId} belongs to another main thread (${boundMainId}).`,
-          );
-        }
-        if (metaObj.mainThreadId !== expectedMainId) {
-          await bb.sdk.threads.updatePluginMetadata({
-            pluginId: bb.pluginId,
-            threadId: companionThreadId,
-            set: { mainThreadId: expectedMainId, scopeKey },
-          });
-        }
-      } else if (scopeKey.startsWith("new-thread:")) {
-        if (boundMainId) {
-          throw new Error(
-            `Companion thread ${companionThreadId} belongs to thread ${boundMainId} and cannot be opened on New Thread screen.`,
-          );
-        }
-      }
-
-      await bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, companionThreadId);
-      setBoundedCache(companionCache, scopeKey, companionThreadId);
-      bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
-      bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId });
-      return { companionThreadId };
-    },
-
-    startCompanion: async ({ scopeKey, mainThreadId, projectId, sectionId, prompt, composerRequest, mainDraftText, forceFresh }) => {
-      const [prefs, parentCtx] = await Promise.all([readPrefs(), resolveMainThreadContext(mainThreadId)]);
-
-      const resolvedProjectId =
-        parentCtx.projectId ??
-        composerRequest?.projectId ??
-        (await resolveFallbackProjectId(projectId));
-      const resolvedSectionId = parentCtx.sectionId ?? sectionId ?? null;
-
-      const existingId = forceFresh
-        ? null
-        : companionCache.has(scopeKey)
-          ? companionCache.get(scopeKey)
-          : await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
-      if (existingId) {
-        try {
-          await bb.sdk.threads.get({ threadId: existingId });
-          const existingMeta = unwrapMetadata(
-            await bb.sdk.threads
-              .getPluginMetadata({ pluginId: bb.pluginId, threadId: existingId })
-              .catch(() => ({})),
-          );
-          const latestPersona = await readPersona(scopeKey, existingId);
-          const deliveredAt =
-            typeof existingMeta.deliveredPersonaAt === "number" ? existingMeta.deliveredPersonaAt : 0;
-          let personaPrefix = "";
-          let nextDeliveredAt: number | undefined;
-          if (latestPersona?.role && latestPersona.status === "ready" && latestPersona.updatedAt > deliveredAt) {
-            const glossary = await readGlossary();
-            const mastery = computeDomainMastery(glossary, latestPersona.domain || latestPersona.role);
-            const tail = formatDynamicContextTail({
-              userProfile: prefs.userProfile,
-              mastery,
-              persona: latestPersona,
-            }).trim();
-            if (tail) {
-              personaPrefix = `Updated session passport (apply from this turn onward):\n${tail}\n\n`;
-              nextDeliveredAt = latestPersona.updatedAt;
-            }
-          }
-
-          if (typeof mainDraftText === "string" || nextDeliveredAt !== undefined) {
-            await bb.sdk.threads
-              .updatePluginMetadata({
-                pluginId: bb.pluginId,
-                threadId: existingId,
-                set: {
-                  ...(typeof mainDraftText === "string"
-                    ? { lastMainDraft: mainDraftText, lastMainDraftAt: Date.now() }
-                    : {}),
-                  ...(mainThreadId ? { mainThreadId } : {}),
-                  ...(nextDeliveredAt !== undefined ? { deliveredPersonaAt: nextDeliveredAt } : {}),
-                },
-              })
-              .catch(() => undefined);
-          }
-          const nextInput = composerRequest?.input
-            ? (composerRequest.input as Parameters<typeof bb.sdk.threads.send>[0]["input"])
-            : prompt
-              ? [{ type: "text" as const, text: `${personaPrefix}${prompt}`, mentions: [] }]
-              : null;
-          if (nextInput) {
-            await bb.sdk.threads.send({
-              threadId: existingId,
-              input: nextInput,
-              mode: "auto",
-            });
-          }
-          setBoundedCache(companionCache, scopeKey, existingId);
-          const reuseScoutText = (prompt ?? extractFirstTextFromInput(composerRequest?.input) ?? mainDraftText ?? "").trim();
-          if (
-            prefs.glossaryProviderId &&
-            prefs.glossaryModel &&
-            reuseScoutText &&
-            (!latestPersona || (latestPersona.mode !== "manual" && latestPersona.status !== "ready"))
-          ) {
-            spawnBriefScoutWorker({
-              scopeKey,
-              mainThreadId,
-              projectId: resolvedProjectId,
-              companionThreadId: existingId,
-              mode: "auto",
-              mainDraftText: reuseScoutText,
-              notifyLiveChat: true,
-              prefs,
-            });
-          }
-          return { companionThreadId: existingId };
-        } catch {
-          // recreate below
-        }
-      }
-
-      const firstText = prompt ?? extractFirstTextFromInput(composerRequest?.input);
-      const title = makeCompanionTitle(firstText);
-
-      const savedScopePersona = await readPersona(scopeKey, null);
-      const pluginMetadata = stripUndefined({
-        role: "profi-companion",
-        mainThreadId: mainThreadId ?? null,
-        lastMainDraft: mainDraftText ?? "",
-        lastMainDraftAt: Date.now(),
-        scopeKey,
-        deliveredPersonaAt: savedScopePersona?.status === "ready" ? savedScopePersona.updatedAt : 0,
-        ...(savedScopePersona ? { activePersona: savedScopePersona } : {}),
-      }) as unknown as Record<string, never>;
-
-      const defaultEnv = parentCtx.environmentId
-        ? ({ type: "reuse", environmentId: parentCtx.environmentId } as const)
-        : ({ type: "project-default" } as const);
-
-      const created = composerRequest
-        ? await bb.sdk.threads.spawn({
-            projectId: resolvedProjectId,
-            ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
-            providerId: composerRequest.providerId,
-            model: composerRequest.model,
-            reasoningLevel: composerRequest.reasoningLevel as never,
-            permissionMode: composerRequest.permissionMode as never,
-            ...(composerRequest.serviceTier ? { serviceTier: composerRequest.serviceTier as never } : {}),
-            ...(composerRequest.sessionOptions ? { sessionOptions: composerRequest.sessionOptions as never } : {}),
-            ...(composerRequest.executionInputSources
-              ? { executionInputSources: composerRequest.executionInputSources as never }
-              : {}),
-            environment: composerRequest.environment as never,
-            input: composerRequest.input as never,
-            ...(typeof composerRequest.sendAt === "number" ? { sendAt: composerRequest.sendAt } : {}),
-            ...(composerRequest.pluginSubmission ? { pluginSubmission: composerRequest.pluginSubmission as never } : {}),
-            title,
-            visibility: "hidden",
-            pluginMetadata,
-          })
-        : await bb.sdk.threads.spawn({
-            projectId: resolvedProjectId,
-            ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-            ...(mainThreadId ? { lifecycleOwnerThreadId: mainThreadId } : {}),
-            environment: defaultEnv,
-            title,
-            visibility: "hidden",
-            ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
-            ...(prefs.model ? { model: prefs.model } : {}),
-            ...(prefs.reasoningLevel ? { reasoningLevel: prefs.reasoningLevel as never } : {}),
-            pluginMetadata,
-            prompt: prompt?.trim() || "Помоги сформулировать задачу точными терминами.",
-          });
-
-      const newId = created.id;
-      await Promise.all([
-        bb.storage.kv.set(`${COMPANION_PREFIX}${scopeKey}`, newId),
-        recordHistoryEntry(scopeKey, { id: newId, title, createdAt: Date.now() }),
-      ]);
-      setBoundedCache(companionCache, scopeKey, newId);
-      bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
-      bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
-
-      // Kick off automatic Role Scout on new-thread / first-turn starts when no ready or manual persona exists yet.
-      const scoutSeedText = (firstText || mainDraftText || "").trim();
-      if (
-        prefs.glossaryProviderId &&
-        prefs.glossaryModel &&
-        scoutSeedText &&
-        (!savedScopePersona || (savedScopePersona.mode !== "manual" && savedScopePersona.status !== "ready"))
-      ) {
-        spawnBriefScoutWorker({
-          scopeKey,
-          mainThreadId,
-          projectId: resolvedProjectId,
-          companionThreadId: newId,
-          mode: "auto",
-          mainDraftText: scoutSeedText,
-          notifyLiveChat: true,
-          prefs,
-        });
-      }
-
-      return { companionThreadId: newId };
-    },
-
-    resetCompanion: async ({ scopeKey }) => {
-      await bb.storage.kv.delete(`${COMPANION_PREFIX}${scopeKey}`);
-      setBoundedCache(companionCache, scopeKey, null);
-      bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
-      bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: null });
-      return { ok: true };
-    },
+    resetCompanion: (input) => companionLifecycle.resetCompanion(input),
 
     syncMainDraft: async ({ companionThreadId, mainDraftText }) => {
       try {
@@ -2632,7 +1940,7 @@ export default async function plugin(bb: BbPluginApi) {
     getCard: async ({ cardId }) => {
       const healCard = (card: ProfiCardPayload): ProfiCardPayload => {
         if (card.glossaryStatus === "loading") {
-          const isRunning = [...pendingGlossaryJobs.values()].some((j) => j.cardId === card.id);
+          const isRunning = workerRunner.hasJobKey(`glossary:${card.id}`);
           if (!isRunning) {
             return stripUndefined({ ...card, glossaryStatus: "done" });
           }
@@ -2662,8 +1970,8 @@ export default async function plugin(bb: BbPluginApi) {
 
       const [tokenRes, mainCtx, threadCtx] = await Promise.all([
         createGeminiEphemeralToken(key),
-        readMainThreadContext(mainThreadId, prefs.contextMessagesLimit),
-        projectName || projectId ? Promise.resolve(null) : resolveMainThreadContext(mainThreadId),
+        mainThreadReader.readMainThreadContext(mainThreadId, prefs.contextMessagesLimit),
+        projectName || projectId ? Promise.resolve(null) : mainThreadReader.resolveMainThreadContext(mainThreadId),
       ]);
 
       if (!tokenRes.ok) {
@@ -2672,7 +1980,8 @@ export default async function plugin(bb: BbPluginApi) {
 
       const effectiveProjectId = projectId ?? threadCtx?.projectId ?? null;
       const resolvedProjectName =
-        projectName?.trim() || (effectiveProjectId ? await resolveProjectName(effectiveProjectId) : undefined);
+        projectName?.trim() ||
+        (effectiveProjectId ? await mainThreadReader.resolveProjectName(effectiveProjectId) : undefined);
 
       const mainSummary = mainCtx.messages.length > 0 ? formatMessagesForContext(mainCtx.messages) : "";
       const systemInstruction = buildLiveSystemInstruction({

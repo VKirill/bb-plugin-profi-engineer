@@ -1,0 +1,158 @@
+import type { PluginAgentConfigurationContext } from "@get-bb/plugin-sdk";
+import type { ExtractedMessage } from "../../../event-parser.ts";
+import type { MainThreadContextStatus } from "../../../gemini.ts";
+import type { PersonaLens, ProfiPrefs, StoredGlossaryItem } from "../../../types.ts";
+
+export const COMPANION_PREFIX = "companion:";
+export const HISTORY_PREFIX = "history:";
+export const MAX_HISTORY_ENTRIES = 200;
+export const MAX_COMPANION_CACHE = 200;
+export const EVENT_PAGE_SIZE = 100;
+export const MAX_EVENT_PAGES = 5;
+
+export const GLOSSARY_WORKER_TITLE_PREFIX = "📚 Словарь · ";
+export const BRIEF_SCOUT_TITLE_PREFIX = "🧭 Бриф · ";
+export const RUBRIC_SCOUT_TITLE_PREFIX = "📐 Рубрика · ";
+
+export interface StoredHistoryEntry {
+  id: string;
+  title: string;
+  createdAt: number;
+}
+
+export interface CompanionSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  isActive: boolean;
+}
+
+export interface MainThreadReadResult {
+  status: MainThreadContextStatus;
+  messages: ExtractedMessage[];
+  threadStatus?: string;
+  error?: string;
+}
+
+export interface MainThreadContextInfo {
+  projectId: string | null;
+  sectionId: string | null;
+  environmentId: string | null;
+}
+
+export interface ComposerRequestInput {
+  projectId: string;
+  providerId: string;
+  model: string;
+  reasoningLevel: string;
+  permissionMode: string;
+  serviceTier?: string;
+  sessionOptions?: Record<string, unknown>;
+  executionInputSources?: Record<string, unknown>;
+  environment: unknown;
+  input: unknown[];
+  sendAt?: number;
+  pluginSubmission?: {
+    pluginId: string;
+    data: unknown;
+  };
+  [key: string]: unknown;
+}
+
+export interface StartCompanionInput {
+  scopeKey: string;
+  mainThreadId: string | null;
+  projectId: string | null;
+  sectionId?: string | null;
+  prompt?: string;
+  composerRequest?: ComposerRequestInput;
+  mainDraftText?: string;
+  forceFresh?: boolean;
+}
+
+export interface CompanionScoutLaunchArgs {
+  scopeKey: string;
+  mainThreadId: string | null;
+  projectId: string | null;
+  companionThreadId: string | null;
+  mode: "auto" | "manual";
+  mainDraftText?: string;
+  notifyLiveChat?: boolean;
+  prefs: ProfiPrefs;
+}
+
+export interface ExtraWorkerRoleResult {
+  instructions: string;
+  tools?: string[];
+  skills?: string[];
+}
+
+export type ExtraWorkerRoleConfig = (
+  ctx: PluginAgentConfigurationContext,
+) => ExtraWorkerRoleResult | null;
+
+/**
+ * Synchronous provider for additional companion instructions (e.g. Lead mode).
+ * Must be synchronous (backed by in-memory cache) because `bb.agents.configure`
+ * is strictly synchronous in the BB Plugin SDK.
+ */
+export type CompanionModeContextProvider = (
+  scopeKey: string | null,
+  mainThreadId: string | null,
+) => string | null | undefined;
+
+export interface AgentConfigureContextDeps {
+  pluginId: string;
+  getCachedPersona: (scopeKey: string) => PersonaLens | null;
+  getCachedPrefs: () => ProfiPrefs | null;
+  getCachedGlossary: () => StoredGlossaryItem[] | null;
+  extraWorkerRoles?: Record<string, ExtraWorkerRoleConfig>;
+  getExtraCompanionInstructions?: CompanionModeContextProvider;
+  extraCompanionTools?: readonly string[];
+}
+
+export function isProfiThreadRow(row: Record<string, unknown>): boolean {
+  const title = typeof row.title === "string" ? row.title : "";
+  if (
+    title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX) ||
+    title.startsWith(BRIEF_SCOUT_TITLE_PREFIX) ||
+    title.startsWith(RUBRIC_SCOUT_TITLE_PREFIX)
+  ) {
+    return false;
+  }
+  if (row.originPluginId === "profi-engineer") return true;
+  return title.startsWith("Профи Инженер") || title.startsWith("🔥 Профи");
+}
+
+export function extractFirstTextFromInput(input?: unknown[]): string {
+  if (!Array.isArray(input)) return "";
+  for (const part of input) {
+    if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+      const t = String((part as Record<string, unknown>).text).trim();
+      if (t) return t;
+    }
+  }
+  return "";
+}
+
+export function unwrapMetadata(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object") return {};
+  if ("metadata" in raw && raw.metadata && typeof raw.metadata === "object") {
+    return raw.metadata as Record<string, unknown>;
+  }
+  return raw as Record<string, unknown>;
+}
+
+export function formatMessagesForContext(messages: readonly ExtractedMessage[]): string {
+  return messages
+    .map((m, i) => {
+      const label =
+        m.role === "user"
+          ? "User"
+          : m.role === "agent_initiator"
+            ? "Prompt (agent-initiated)"
+            : "Main agent";
+      return `[${i + 1}] ${label}:\n${m.text}`;
+    })
+    .join("\n\n---\n\n");
+}

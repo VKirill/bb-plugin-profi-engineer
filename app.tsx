@@ -26,6 +26,7 @@ import {
 import { clientReadContract } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
 import { ProfiGlossaryTab } from "./src/glossary";
+import { SidebarHeaderBar, type SidebarTabId } from "./src/modules/companion/ui/SidebarHeaderBar";
 import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
 import {
   composerBridge,
@@ -104,19 +105,6 @@ function ProfiEngineerIcon({ className = "size-4" }: { className?: string }) {
   );
 }
 
-function formatShortTime(ts: number): string {
-  try {
-    return new Date(ts).toLocaleString("ru-RU", {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  } catch {
-    return "";
-  }
-}
-
 function ProfiEngineerSidebar(props: {
   mainThreadId: string | null;
   projectId: string | null;
@@ -162,7 +150,7 @@ function ProfiEngineerSidebar(props: {
 
   // Optimistic local override + synchronous sessionStorage fallback for 0ms first frame (zero spinner).
   const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
-  const [activeTab, setActiveTab] = useState<"chat" | "prompts" | "roles" | "glossary">("chat");
+  const [activeTab, setActiveTab] = useState<SidebarTabId>("chat");
   const [personaOpen, setPersonaOpen] = useState(false);
   const [starting, setStarting] = useState(false);
   const startingRef = useRef(false);
@@ -644,135 +632,26 @@ function ProfiEngineerSidebar(props: {
 
   return (
     <div className="pe-shell">
-      <div className="pe-topbar">
-        <div className="pe-topbar-left">
-          <ProfiEngineerIcon className="pe-topbar-icon" />
-          <div className="pe-seg-tabs" role="tablist" aria-label={tr("tablistAria")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "chat"}
-              className={`pe-seg-tab ${activeTab === "chat" ? "active" : ""}`}
-              onClick={() => setActiveTab("chat")}
-            >
-              <span className="pe-seg-tab-head">
-                <span className="pe-seg-tab-icon" aria-hidden="true">💬</span>
-              </span>
-              <span className="pe-seg-tab-label">{tr("tabChat")}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "prompts"}
-              className={`pe-seg-tab ${activeTab === "prompts" ? "active" : ""}`}
-              onClick={() => setActiveTab("prompts")}
-            >
-              <span className="pe-seg-tab-head">
-                <span className="pe-seg-tab-icon" aria-hidden="true">⭐</span>
-                {promptsCount > 0 && <span className="pe-seg-tab-count">{promptsCount}</span>}
-              </span>
-              <span className="pe-seg-tab-label">{tr("tabPrompts")}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "roles"}
-              className={`pe-seg-tab ${activeTab === "roles" ? "active" : ""}`}
-              onClick={() => setActiveTab("roles")}
-            >
-              <span className="pe-seg-tab-head">
-                <span className="pe-seg-tab-icon" aria-hidden="true">🎭</span>
-                {rolesCount > 0 && <span className="pe-seg-tab-count">{rolesCount}</span>}
-              </span>
-              <span className="pe-seg-tab-label">{tr("tabRoles")}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "glossary"}
-              className={`pe-seg-tab ${activeTab === "glossary" ? "active" : ""}`}
-              onClick={() => setActiveTab("glossary")}
-            >
-              <span className="pe-seg-tab-head">
-                <span className="pe-seg-tab-icon" aria-hidden="true">📚</span>
-                {glossaryCount > 0 && <span className="pe-seg-tab-count">{glossaryCount}</span>}
-              </span>
-              <span className="pe-seg-tab-label">{tr("tabGlossary")}</span>
-            </button>
-          </div>
-        </div>
-        <div className="pe-topbar-actions">
-          <button
-            type="button"
-            className={`pe-call-btn ${isCallOpen ? "active" : ""}`}
-            onClick={() => void toggleCall()}
-          >
-            {isCallOpen ? tr("callEnd") : tr("callStart")}
-          </button>
-          <div className="pe-history-anchor">
-            <button
-              type="button"
-              className={`pe-icon-btn ${historyOpen ? "active" : ""}`}
-              title={tr("historyTitle")}
-              aria-label={tr("historyAria")}
-              onClick={() => setHistoryOpen((v) => !v)}
-            >
-              🕒{historyItems.length > 0 ? ` ${historyItems.length}` : ""}
-            </button>
-            {historyOpen && (
-              <div className="pe-history-menu">
-                <div className="pe-history-head">
-                  <span>{props.mainThreadId ? tr("historySubthreads") : tr("historyProjectDialogs")}</span>
-                  <button
-                    type="button"
-                    className="pe-link-btn"
-                    onClick={() => void handleReset()}
-                  >
-                    {tr("historyNew")}
-                  </button>
-                </div>
-                {historyItems.length === 0 ? (
-                  <div className="pe-history-empty">{tr("historyEmpty")}</div>
-                ) : (
-                  <div className="pe-history-list">
-                    {historyItems.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className={`pe-history-item ${item.id === companionId ? "active" : ""}`}
-                        onClick={() => void handleSelectCompanion(item.id)}
-                      >
-                        <span className="pe-history-title">{item.title}</span>
-                        <span className="pe-history-time">{formatShortTime(item.createdAt)}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-          <button
-            type="button"
-            className={`pe-icon-btn ${settingsOpen ? "active" : ""}`}
-            title={tr("settingsTitle")}
-            aria-label={tr("settingsAria")}
-            onClick={() => setSettingsOpen(true)}
-          >
-            ⚙
-          </button>
-          {companionId && (
-            <button
-              type="button"
-              className="pe-icon-btn"
-              title={tr("newDialogTitle")}
-              aria-label={tr("newDialogAria")}
-              onClick={() => void handleReset()}
-            >
-              ＋
-            </button>
-          )}
-        </div>
-      </div>
+      <SidebarHeaderBar
+        icon={<ProfiEngineerIcon className="pe-topbar-icon" />}
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        promptsCount={promptsCount}
+        rolesCount={rolesCount}
+        glossaryCount={glossaryCount}
+        isCallOpen={isCallOpen}
+        onToggleCall={() => void toggleCall()}
+        historyOpen={historyOpen}
+        onToggleHistory={() => setHistoryOpen((v) => !v)}
+        historyItems={historyItems}
+        hasMainThread={Boolean(props.mainThreadId)}
+        activeCompanionId={companionId}
+        onSelectCompanion={(id) => void handleSelectCompanion(id)}
+        onReset={() => void handleReset()}
+        settingsOpen={settingsOpen}
+        onOpenSettings={() => setSettingsOpen(true)}
+        tr={tr}
+      />
 
       {isCallOpen && (
         <div className="pe-live-panel">
