@@ -2,6 +2,18 @@
 
 All notable changes to `bb-plugin-profi-engineer` are documented in this file.
 
+## [1.5.0] - 2026-12-28
+
+### Added
+- **Saved Prompts auto-fill (`src/modules/prompts/`):** the Prompts form now puts the prompt text field first as the only required input, with optional title, category, and note fields marked as auto-filled. Saving creates the prompt immediately with a temporary title derived from the first words and runs a background worker on the configured fast model to fill empty fields (reusing existing categories, matching the prompt language, and never overwriting manual fields or prompt text). Includes live «Заполняю…» / `Filling…` indicator, a manual «Заполнить автоматически» / `Auto-fill` retry button for failed or older prompts, edit-form diff payloads so in-flight autofill is never clobbered, synchronous double-click deduplication, and localized default category (`General` / `Общее`) on cards and filters.
+- **Reworked Watch («Слежу») mode (`src/modules/copilot/`):** finished left-chat turns now relay automatically once to the linked right Profi chat as a compact 1-line visible header (`👁️ Автопередача…` / `👁️ Auto-relay…`) plus an `agent-only` escaped untrusted-data payload with explicit message author attribution (`owner` / `agent` / `system`). Accumulates turns while the right chat is busy (with a 96 KB UTF-8 KV byte budget safely below BB's 256 KB cap), flushes on settle or right-chat switch, retries transient errors with exponential backoff, preserves head + tail on long text truncation (`8,000` reply / `2,400` incoming chars), prevents loops and duplicates when the left agent already sent a direct `bb thread tell` (including tells after the final text), and strips queued turn texts from client state RPCs. Explicit `Check before sending` remains click-only with a neutral «Подсказка» / `Hint` badge.
+- Added `--test-timeout=15000` to `npm test` and expanded the test suite to **219 tests** (`src/prompts-autofill.test.ts`, `src/watch-relay.test.ts`, `src/copilot.test.ts`, `src/profi.test.ts`).
+
+### Fixed
+- **Strict JSON RPC results (`Lead` cancel & `Stop tracking`):** removed explicit `undefined` keys from `rejectCopilotProposal`, `confirmCopilotProposal`, and `getCopilotProposalStatus` responses so cancelling or stopping tracking no longer triggers red client RPC serialization errors; enforced strict JSON checks globally across all mock RPC calls in tests.
+- **Pause notice deduplication & timezone-independent `retryAfter`:** track delivered pause episodes in memory when KV persistence fails, render `retryAfter` as localized relative time (independent of server timezone), and humanize `manualReview.handoffReason` labels.
+- **Atomic Watch mode activation:** capture the pre-Watch turn baseline before persisting mode so enabling Watch emits a single KV write and single realtime notification.
+
 ## [1.4.2] - 2026-12-27
 
 ### Fixed

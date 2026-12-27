@@ -4,17 +4,17 @@
 
 ## Project Overview
 
-BB plugin («Профи Инженер», v1.4.1) providing a personal dialog, Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), specialist roles catalog, saved prompts library, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, observes or leads multi-step work (`explore → plan → improve → implement → verify → commit`) with `aif-chat` handoff, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
+BB plugin («Профи Инженер», v1.5.0) providing a personal dialog, Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), specialist roles catalog, saved prompts library with fast-model auto-fill, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, relays left-chat turns in Watch mode or leads multi-step work (`explore → plan → improve → implement → verify → commit`) with `aif-chat` handoff, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
 
 ## Tech Stack
 
 - **Programming language:** TypeScript 5.7 (`strict: true`, ES2022, ESM `"type": "module"`, `allowImportingTsExtensions: true`)
 - **Framework:** BB Plugin SDK (`@get-bb/plugin-sdk` 0.6.255; engines `bb >=0.51.0`, `bbPluginSdk >=0.6.216`), React 19 (`react-jsx`)
 - **Architecture:** Structured Modules — Technical Layers (gradual migration; see [`.ai-factory/ARCHITECTURE.md`](.ai-factory/ARCHITECTURE.md))
-- **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 39 RPC methods: 31 original + 8 Copilot); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 12 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`)
+- **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 40 RPC methods: 31 original + 8 Copilot + `autofillPrompt`); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 12 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`)
 - **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `glossary:v1`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*`, `copilot:shared-handoff:*`) + `0600` local fallback secret file
 - **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` & `aif-chat` (`handoffLaunchPlan`) plugin RPC
-- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test src/*.test.ts`, 180 tests: 30 in `src/profi.test.ts` + 150 in `src/copilot.test.ts`)
+- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts`, 219 tests: 30 in `src/profi.test.ts` + 165 in `src/copilot.test.ts` + 10 in `src/prompts-autofill.test.ts` + 14 in `src/watch-relay.test.ts`)
 
 ## Project Structure
 
