@@ -4,7 +4,7 @@
 
 ## Project Overview
 
-BB plugin («Профи Инженер», v1.3.5) providing a personal dialog, Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), specialist roles catalog, saved prompts library, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, observes or leads multi-step work (`explore → plan → improve → implement → verify → commit`) with `aif-chat` handoff, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
+BB plugin («Профи Инженер», v1.4.0) providing a personal dialog, Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), specialist roles catalog, saved prompts library, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, observes or leads multi-step work (`explore → plan → improve → implement → verify → commit`) with `aif-chat` handoff, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
 
 ## Tech Stack
 
@@ -14,7 +14,7 @@ BB plugin («Профи Инженер», v1.3.5) providing a personal dialog, C
 - **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 39 RPC methods: 31 original + 8 Copilot); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 12 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`)
 - **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `glossary:v1`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*`, `copilot:shared-handoff:*`) + `0600` local fallback secret file
 - **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` & `aif-chat` (`handoffLaunchPlan`) plugin RPC
-- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test src/*.test.ts`, 161 tests: 30 in `src/profi.test.ts` + 131 in `src/copilot.test.ts`)
+- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test src/*.test.ts`, 180 tests: 30 in `src/profi.test.ts` + 150 in `src/copilot.test.ts`)
 
 ## Project Structure
 
@@ -64,7 +64,7 @@ bb-plugin-profi-engineer/
 | `app.tsx` | Registers BB slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`) and hosts the 4-tab sidebar (`Chat`, `Prompts`, `Roles`, `Glossary`), Copilot mode/progress UI, and live voice call UI |
 | `src/contract.ts` & `src/client-contract.ts` | Server Zod RPC contract (39 methods) and zero-Zod browser read contract (12 queries) with matching BB cache tags |
 | `src/modules/` | Feature modules (`background-workers`, `companion`, `composer-bridge`, `copilot`, `i18n`, `prompts`, `session-brief`) exposing public APIs via `index.ts` |
-| `src/profi.test.ts` & `src/copilot.test.ts` | 161 unit and `server.ts` integration tests covering contracts, safety guards, live draft state, composer bridge, i18n, role similarity, prompts, ownership, background workers, companion lifecycle, and Copilot Watch/Lead |
+| `src/profi.test.ts` & `src/copilot.test.ts` | 180 unit and `server.ts` integration tests covering contracts, safety guards, live draft state, composer bridge, i18n, role similarity, prompts, ownership, background workers, companion lifecycle, and Copilot Watch/Lead |
 | `package.json` | Manifest (`bb.server`, `bb.app`, `bb.skills`), marketplace metadata, engines, dependencies, and verification scripts |
 
 ## Documentation
