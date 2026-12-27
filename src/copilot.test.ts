@@ -32,6 +32,7 @@ import {
   progressLeadStage,
   resolveDraftBoundValue,
   resolveObserverModelTriple,
+  runOptimisticDismiss,
   validateRelativePlanPath,
   type CopilotProposal,
   type CopilotState,
@@ -2837,6 +2838,7 @@ test("server.ts integration (Lead): profi_propose_launch creates pending proposa
     const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload | null };
     assert.ok(card);
     assert.equal(card.kind, "route-proposal");
+    assert.equal(card.subtitle, undefined);
     assert.equal(card.proposal?.route, "left-thread");
     assert.equal(card.proposal?.stage, "plan");
     assert.equal(card.proposal?.reason, "Draft a clear step-by-step plan in the left chat.");
@@ -6608,4 +6610,903 @@ test("review 98a3a40c6283: thread events publish only forward Handoff progress",
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal((await rpc.getCopilotState(launch) as CopilotState).leadCycle?.currentStage, "verify");
   assert.equal(host.realtimePublished.length, before + 1);
+});
+
+test("real aif-chat contract: handoffStatus id field settles via verified with one summary", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_live_001",
+    threadId: "thr_hoff_1",
+    status: "implementing",
+    summary: null,
+  };
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_1", taskId: "task_live_001", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "implement",
+      reason: "Execute ready plan via Handoff.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+      planTitle: "QA Smoke",
+    },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+  handoffResponse = {
+    id: "task_live_001",
+    threadId: "thr_hoff_1",
+    status: "verified",
+    summary: "Appended QA smoke ok to README.md and verified.",
+  };
+
+  const res = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(res.proposal.status, "completed");
+  assert.match(res.proposal.summary!, /Appended QA smoke ok/);
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+});
+
+test("real aif-chat contract: done delivers summary naming owner approval and subsequent verified sends no duplicate", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_done_1",
+    threadId: "thr_hoff_done",
+    status: "done",
+    summary: "Добавлена строка QA smoke ok в README.md.",
+  };
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_done", taskId: "task_done_1", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "implement",
+      reason: "Выполнить готовый план через Handoff.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+  const doneRes = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(doneRes.proposal.status, "completed");
+  assert.match(doneRes.proposal.summary!, /Примите результат в Handoff/i);
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+
+  // Owner approves in Handoff -> status becomes verified, thread emits idle -> must NOT send a 2nd summary
+  handoffResponse = {
+    id: "task_done_1",
+    threadId: "thr_hoff_done",
+    status: "verified",
+    summary: "Добавлена строка QA smoke ok в README.md.",
+  };
+  await host.emitEvent("thread.idle", { thread: { id: "thr_hoff_done" }, lastAssistantText: "Verified" });
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId });
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+});
+
+test("real aif-chat contract: blocked_external pauses once, survives reload without duplicate, polls without thread.idle, resumes to running, and delivers one final summary", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const threads: Record<string, Record<string, unknown>> = {
+    thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    thr_hoff_pause: { id: "thr_hoff_pause", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+  };
+  const metadata: Record<string, Record<string, unknown>> = {
+    thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+  };
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_pause_1",
+    threadId: "thr_hoff_pause",
+    status: "blocked_external",
+    revision: 12,
+    summary: "Task 1 implemented.",
+    block: {
+      blockedReason: "Verify stage returned a blocking gate result.",
+      gateBlockers: [{ id: "b1", severity: "error", summary: "Missing reference contract file." }],
+    },
+  };
+  let statusPollCount = 0;
+
+  const makeHost = () =>
+    createWatchMockBb({
+      kv,
+      threads,
+      metadata,
+      pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+      onPluginCallRpc: async ({ pluginId, method }) => {
+        if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+          return { threadId: "thr_hoff_pause", taskId: "task_pause_1", status: "plan_ready" };
+        }
+        if (pluginId === "aif-chat" && method === "handoffStatus") {
+          statusPollCount += 1;
+          return handoffResponse;
+        }
+        throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+      },
+    });
+
+  const first = makeHost();
+  let proposalId = "";
+  try {
+    await plugin(first.bb);
+    await enableLeadModeForTest(first);
+    const proposeTool = first.getTool("profi_propose_launch")!;
+    const toolRes = await proposeTool.execute(
+      {
+        route: "handoff",
+        stage: "implement",
+        reason: "Run plan via Handoff.",
+        planPath: ".ai-factory/plans/qa-smoke.md",
+      },
+      { threadId: "thr_comp" },
+    );
+    const cardId = extractCardIdFromToolResult(toolRes);
+    const { card } = (await first.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+    proposalId = card.proposal!.proposalId;
+
+    await first.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+
+    // First poll sees blocked_external -> awaiting_decision + 1 pause notice
+    const paused1 = (await first.getRpc().getCopilotProposalStatus({
+      scopeKey: "thread:thr_main",
+      proposalId,
+    })) as { proposal: CopilotProposal };
+    assert.equal(paused1.proposal.status, "awaiting_decision");
+    assert.match(paused1.proposal.pauseReason!, /Missing reference contract file/);
+    assert.equal(first.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+
+    // Repeated poll while still paused must NOT duplicate the pause notice
+    const paused2 = (await first.getRpc().getCopilotProposalStatus({
+      scopeKey: "thread:thr_main",
+      proposalId,
+    })) as { proposal: CopilotProposal };
+    assert.equal(paused2.proposal.status, "awaiting_decision");
+    assert.equal(first.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+  } finally {
+    first.cleanup();
+  }
+
+  // Reload plugin while still paused -> must NOT duplicate pause notice and MUST keep polling without thread.idle
+  const reloaded = makeHost();
+  t.after(() => reloaded.cleanup());
+  const pollsBeforeReload = statusPollCount;
+  await plugin(reloaded.bb);
+
+  // Explicit poll after reload while still paused -> still 0 new messages sent
+  const afterReloadPaused = (await reloaded.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(afterReloadPaused.proposal.status, "awaiting_decision");
+  assert.equal(reloaded.sentCalls.filter((c) => c.threadId === "thr_comp").length, 0);
+
+  // Handoff resumes -> card goes back to running and polling continues without any thread.idle event
+  handoffResponse = {
+    id: "task_pause_1",
+    threadId: "thr_hoff_pause",
+    status: "implementing",
+    revision: 13,
+    summary: null,
+  };
+  await waitForCondition(() => statusPollCount > pollsBeforeReload + 1, 5000);
+  const resumed = (await reloaded.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(resumed.proposal.status, "running");
+  assert.equal(resumed.proposal.pauseReason, undefined);
+  assert.equal(reloaded.sentCalls.filter((c) => c.threadId === "thr_comp").length, 0);
+
+  // Handoff finishes -> automatic poll settles WITHOUT any thread.idle and delivers exactly 1 final summary
+  handoffResponse = {
+    id: "task_pause_1",
+    threadId: "thr_hoff_pause",
+    status: "verified",
+    revision: 14,
+    summary: "Plan completed and verified cleanly.",
+  };
+  await waitForCondition(() => reloaded.sentCalls.filter((c) => c.threadId === "thr_comp").length === 1, 6000);
+  const settled = (await reloaded.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(settled.proposal.status, "completed");
+  assert.match(settled.proposal.summary!, /Plan completed and verified cleanly/);
+  assert.equal(reloaded.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+});
+
+test("real aif-chat contract: stopped is treated as resumable pause (awaiting_decision -> running -> completed)", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_stop_1",
+    threadId: "thr_hoff_stop",
+    status: "stopped",
+  };
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_stop", taskId: "task_stop_1", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "implement",
+      reason: "Execute plan.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+  const stoppedRes = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(stoppedRes.proposal.status, "awaiting_decision");
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+
+  // Resume same task -> running, then verified -> completed with 1 final summary (total 2 messages: 1 pause + 1 final)
+  handoffResponse = { id: "task_stop_1", threadId: "thr_hoff_stop", status: "verify" };
+  const resumedRes = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(resumedRes.proposal.status, "running");
+
+  handoffResponse = {
+    id: "task_stop_1",
+    threadId: "thr_hoff_stop",
+    status: "verified",
+    summary: "Resumed task verified.",
+  };
+  const doneRes = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(doneRes.proposal.status, "completed");
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 2);
+});
+
+test("real aif-chat contract: foreign id on shared Handoff thread is ignored for both pause and terminal states", async (t) => {
+  const kv = new Map<string, unknown>([
+    ["companion:thread:thr_main", "thr_comp"],
+    ["copilot:shared-handoff:thr_shared_hoff", true],
+  ]);
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_FOREIGN",
+    threadId: "thr_shared_hoff",
+    status: "blocked_external",
+    block: { blockedReason: "Foreign blocker" },
+  };
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_shared_hoff", taskId: "task_MINE", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "implement",
+      reason: "Run mine.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+
+  // Foreign blocked_external ignored
+  const afterForeignPause = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(afterForeignPause.proposal.status, "running");
+  assert.equal(host.sentCalls.length, 0);
+
+  // Foreign verified ignored
+  handoffResponse = { id: "task_FOREIGN", threadId: "thr_shared_hoff", status: "verified", summary: "Wrong task" };
+  await host.emitEvent("thread.idle", { thread: { id: "thr_shared_hoff" }, lastAssistantText: "Wrong" });
+  const afterForeignDone = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(afterForeignDone.proposal.status, "running");
+  assert.equal(host.sentCalls.length, 0);
+
+  // Own verified accepted
+  handoffResponse = { id: "task_MINE", threadId: "thr_shared_hoff", status: "verified", summary: "Right task done" };
+  const afterOwnDone = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(afterOwnDone.proposal.status, "completed");
+  assert.match(afterOwnDone.proposal.summary!, /Right task done/);
+  assert.equal(host.sentCalls.length, 1);
+});
+
+test("Watch dismiss hides hint optimistically before RPC resolves and restores hint on RPC error", async () => {
+  const hint = {
+    id: "hint_opt_1",
+    kind: "risk" as const,
+    message: "Risky command detected.",
+    fingerprint: "risk:risky command detected",
+    createdAt: 1,
+    source: "idle" as const,
+  };
+  let dismissedId: string | null = null;
+  let refetched = 0;
+  let errorText: string | null = null;
+
+  // 1. Success path: hides immediately before RPC finishes, triggers refetch on resolve
+  const okRpc = createDeferred<void>();
+  const okPromise = runOptimisticDismiss({
+    hintId: hint.id,
+    onOptimisticHide: (id) => {
+      dismissedId = id;
+    },
+    onRestore: (id) => {
+      if (dismissedId === id) dismissedId = null;
+    },
+    callDismiss: () => okRpc.promise,
+    onRefetch: () => {
+      refetched += 1;
+    },
+    onError: (msg) => {
+      errorText = msg;
+    },
+  });
+
+  assert.equal(visibleWatchHint(hint, null, "", dismissedId), null, "hint must hide immediately on click");
+  assert.equal(refetched, 0);
+  okRpc.resolve();
+  assert.equal(await okPromise, true);
+  assert.equal(refetched, 1);
+  assert.equal(errorText, null);
+
+  // 2. Failure path: hides immediately, then restores hint and surfaces error when RPC fails
+  dismissedId = null;
+  const failRpc = createDeferred<void>();
+  const failPromise = runOptimisticDismiss({
+    hintId: hint.id,
+    onOptimisticHide: (id) => {
+      dismissedId = id;
+    },
+    onRestore: (id) => {
+      if (dismissedId === id) dismissedId = null;
+    },
+    callDismiss: () => failRpc.promise,
+    onRefetch: () => {
+      refetched += 1;
+    },
+    onError: (msg) => {
+      errorText = msg;
+    },
+  });
+
+  assert.equal(visibleWatchHint(hint, null, "", dismissedId), null, "hint hides optimistically while in flight");
+  failRpc.reject(new Error("KV write failed"));
+  assert.equal(await failPromise, false);
+  assert.deepEqual(visibleWatchHint(hint, null, "", dismissedId), hint, "hint must restore on RPC error");
+  assert.equal(errorText, "KV write failed");
+  assert.equal(refetched, 1, "must not trigger success refetch on failure");
+});
+
+test("review #1: failed pause-notice send applies backoff and does not spin on card refetches", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_bo", taskId: "task_bo_1", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return {
+          id: "task_bo_1",
+          threadId: "thr_hoff_bo",
+          status: "blocked_external",
+          block: { blockedReason: "Transient blocker" },
+        };
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  let failPauseSend = false;
+  let sendAttempts = 0;
+  const origSend = host.bb.sdk.threads.send;
+  host.bb.sdk.threads.send = (async (args: Parameters<typeof origSend>[0]) => {
+    if (failPauseSend && args.threadId === "thr_comp") {
+      sendAttempts += 1;
+      throw new Error("companion send failed");
+    }
+    return origSend(args);
+  }) as typeof origSend;
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    { route: "handoff", stage: "implement", reason: "Run plan.", planPath: ".ai-factory/plans/qa-smoke.md" },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+  failPauseSend = true;
+
+  const publishedBefore = host.realtimePublished.length;
+  // Simulate card refetching on every published event and several rapid polls
+  for (let i = 0; i < 6; i++) {
+    await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId });
+  }
+  assert.equal(sendAttempts, 1, "failed pause notice must back off instead of retrying on every refetch");
+  assert.equal(
+    host.realtimePublished.length - publishedBefore,
+    1,
+    "failed send must not emit extra COPILOT_CHANGED_EVENT updates",
+  );
+});
+
+test("review #2: stop tracking from awaiting_decision cancels without touching Handoff, frees chat, and races safely with completion", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let launchSeq = 0;
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_stop_track_1",
+    threadId: "thr_hoff_st1",
+    status: "stopped",
+  };
+  const aifMethodsCalled: string[] = [];
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat") aifMethodsCalled.push(method);
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        launchSeq += 1;
+        return { threadId: `thr_hoff_st${launchSeq}`, taskId: `task_stop_track_${launchSeq}`, status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+
+  const propose = async () => {
+    const toolRes = await proposeTool.execute(
+      { route: "handoff", stage: "implement", reason: "Run plan.", planPath: ".ai-factory/plans/qa-smoke.md" },
+      { threadId: "thr_comp" },
+    );
+    const cardId = extractCardIdFromToolResult(toolRes);
+    const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+    return card.proposal!.proposalId;
+  };
+
+  const prop1 = await propose();
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop1 });
+  const paused = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId: prop1,
+  })) as { proposal: CopilotProposal };
+  assert.equal(paused.proposal.status, "awaiting_decision");
+  const sendsAfterPause = host.sentCalls.filter((c) => c.threadId === "thr_comp").length;
+  assert.equal(sendsAfterPause, 1);
+
+  // While awaiting_decision, launching a second Handoff is blocked
+  const prop2 = await propose();
+  const blockedConfirm = (await host.getRpc().confirmCopilotProposal({
+    scopeKey: "thread:thr_main",
+    proposalId: prop2,
+  })) as { ok: boolean };
+  assert.equal(blockedConfirm.ok, false);
+
+  // Click "Stop tracking" (rejectCopilotProposal) on paused prop1 -> rejected, does NOT call stopHandoff
+  const stoppedTracking = (await host.getRpc().rejectCopilotProposal({
+    scopeKey: "thread:thr_main",
+    proposalId: prop1,
+  })) as { ok: boolean; proposal: CopilotProposal };
+  assert.equal(stoppedTracking.ok, true);
+  assert.equal(stoppedTracking.proposal.status, "rejected");
+  assert.equal(aifMethodsCalled.includes("stopHandoff"), false, "must never stop Handoff itself");
+
+  // Even if Handoff later finishes, no summary is delivered for prop1
+  handoffResponse = {
+    id: "task_stop_track_1",
+    threadId: "thr_hoff_st1",
+    status: "verified",
+    summary: "Finished after stop tracking",
+  };
+  await host.emitEvent("thread.idle", { thread: { id: "thr_hoff_st1" }, lastAssistantText: "Late" });
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, sendsAfterPause);
+
+  // Chat is now free to launch prop2
+  handoffResponse = { id: "task_stop_track_2", threadId: "thr_hoff_st2", status: "blocked_external" };
+  const okConfirm2 = (await host.getRpc().confirmCopilotProposal({
+    scopeKey: "thread:thr_main",
+    proposalId: prop2,
+  })) as { ok: boolean };
+  assert.equal(okConfirm2.ok, true);
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId: prop2 });
+
+  // Race: simultaneous completion (verified) vs stop tracking (rejectCopilotProposal) on prop2
+  const sendsBeforeRace = host.sentCalls.filter((c) => c.threadId === "thr_comp").length;
+  handoffResponse = {
+    id: "task_stop_track_2",
+    threadId: "thr_hoff_st2",
+    status: "verified",
+    summary: "Completed in race",
+  };
+  const [, rejectRace] = (await Promise.all([
+    host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId: prop2 }),
+    host.getRpc().rejectCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop2 }),
+  ])) as [unknown, { ok: boolean }];
+  const finalProp2 = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId: prop2,
+  })) as { proposal: CopilotProposal };
+  const newSends = host.sentCalls.filter((c) => c.threadId === "thr_comp").length - sendsBeforeRace;
+  if (rejectRace.ok) {
+    assert.equal(finalProp2.proposal.status, "rejected");
+    assert.equal(newSends, 0);
+  } else {
+    assert.equal(finalProp2.proposal.status, "completed");
+    assert.equal(newSends, 1);
+  }
+});
+
+test("review #3: status review with manualReview.required pauses, while ordinary review stays running", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_rev_1",
+    threadId: "thr_hoff_rev",
+    status: "review",
+    manualReview: null,
+  };
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_rev", taskId: "task_rev_1", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    { route: "handoff", stage: "implement", reason: "Run plan.", planPath: ".ai-factory/plans/qa-smoke.md" },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+
+  // Ordinary automated review stays running with 0 pause messages
+  const autoReview = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(autoReview.proposal.status, "running");
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 0);
+
+  // Manual review required -> pauses with blocking finding reason & 1 notice
+  handoffResponse = {
+    id: "task_rev_1",
+    threadId: "thr_hoff_rev",
+    status: "review",
+    manualReview: {
+      required: true,
+      handoffReason: "max_iterations",
+      iteration: 5,
+      maxIterations: 5,
+      blockingFindings: [{ id: "f1", source: "code_review", text: "Fix unguarded race condition" }],
+    },
+  };
+  const manualReview = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(manualReview.proposal.status, "awaiting_decision");
+  assert.match(manualReview.proposal.pauseReason!, /Fix unguarded race condition/);
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+  assert.match(JSON.stringify(host.sentCalls[0].input), /manual review|ручная проверка/i);
+});
+
+test("review #4: changing pauseReason within one continuous pause updates card without duplicate chat notices", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_cont_1",
+    threadId: "thr_hoff_cont",
+    status: "blocked_external",
+    block: null,
+  };
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_cont", taskId: "task_cont_1", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    { route: "handoff", stage: "implement", reason: "Run plan.", planPath: ".ai-factory/plans/qa-smoke.md" },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+
+  // 1. Empty reason -> 1 notification
+  const p1 = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(p1.proposal.status, "awaiting_decision");
+  assert.equal(p1.proposal.pauseReason, undefined);
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+
+  // 2. Reason populated -> card updates, STILL 1 notification
+  handoffResponse = {
+    id: "task_cont_1",
+    threadId: "thr_hoff_cont",
+    status: "blocked_external",
+    block: { blockedReason: "Rate limit hit" },
+  };
+  const p2 = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(p2.proposal.pauseReason, "Rate limit hit");
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+
+  // 3. Reason changed -> card updates again, STILL 1 notification
+  handoffResponse = {
+    id: "task_cont_1",
+    threadId: "thr_hoff_cont",
+    status: "blocked_external",
+    block: { blockedReason: "Quota window refreshes at 20:00" },
+  };
+  const p3 = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(p3.proposal.pauseReason, "Quota window refreshes at 20:00");
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp").length, 1);
+});
+
+test("review #5 & string question: Russian pause uses translated stage, retryAfter says auto-retry, and string question is extracted", async (t) => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_r5_1",
+    threadId: "thr_hoff_r5",
+    status: "blocked_external",
+    question: "Нужно ли менять базу данных?",
+    block: {
+      blockedReason: "Лимит провайдера",
+      retryAfter: "2026-12-27T20:15:00Z",
+    },
+  };
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_r5", taskId: "task_r5_1", status: "plan_ready" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "verify",
+      reason: "Проверить план в Handoff.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId });
+
+  const noticeText = JSON.stringify(host.sentCalls[0].input);
+  assert.match(noticeText, /Проверка/, "must localize stage name in Russian notice");
+  assert.doesNotMatch(noticeText, /«verify»/, "must not expose raw English stage id in Russian notice");
+  assert.match(noticeText, /повторит попытку сам/, "must say Handoff will retry automatically when retryAfter is set");
+  assert.doesNotMatch(noticeText, /ждёт вашего решения/, "must not say waiting for owner decision when retryAfter is set");
+
+  // Also check string question extraction when block is absent
+  handoffResponse = {
+    id: "task_r5_1",
+    threadId: "thr_hoff_r5",
+    status: "blocked_external",
+    question: "Уточните ветку для слияния?",
+    block: null,
+  };
+  const withQuestion = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(withQuestion.proposal.pauseReason, "Уточните ветку для слияния?");
 });

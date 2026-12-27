@@ -21,6 +21,7 @@ export type CopilotProposalStatus =
   | "pending"
   | "launching"
   | "running"
+  | "awaiting_decision"
   | "completed"
   | "failed"
   | "rejected";
@@ -44,6 +45,12 @@ export interface CopilotProposal {
   /** Bound the request search when BB queued the message or returned a null sequence. */
   leftTurn?: { afterSeq: number; messageSequence?: number };
   handoffTaskId?: string;
+  /** Plain-language pause reason shown while Handoff waits for an owner decision. */
+  pauseReason?: string;
+  /** Key of the currently active Handoff pause episode (cleared on resume). */
+  activePauseKey?: string;
+  /** Key of the pause episode already reported to the right chat (prevents duplicates across polls & reloads). */
+  lastPauseNoticeKey?: string;
   summary?: string;
   /** Persisted until the companion accepts the return summary. */
   summaryPending?: boolean;

@@ -2,6 +2,14 @@
 
 All notable changes to `bb-plugin-profi-engineer` are documented in this file.
 
+## [1.4.2] - 2026-12-27
+
+### Fixed
+- **Lead Handoff (`aif-chat`) contract & pause lifecycle:** read real `handoffStatus` task `id` (`rec.taskId ?? rec.id`), `block` (`blockedReason`, `gateBlockers`, `retryAfter`), `manualReview`, and string `question`; settle on `"verified"` and `"done"` (naming owner acceptance as the needed decision on `"done"`, with zero duplicate summary on subsequent `"verified"`); handle `"blocked_external"`, `"stopped"`, and `manualReview.required` as resumable pauses (`awaiting_decision` / «Ждёт решения» / `Needs decision`) with a single localized notice per continuous pause, exponential backoff on send failure, continuous polling across reloads, and a «Больше не следить» / `Stop tracking` exit action that frees the chat without stopping Handoff.
+- **Route proposal card:** removed duplicate `reason` text from `route-proposal` card headers.
+- **Watch mode «Скрыть» (`Dismiss`):** hide the hint bar optimistically on click, refetch immediately on success, and restore the bar if the RPC fails.
+- Added 11 regression tests in `src/copilot.test.ts` (191 total tests).
+
 ## [1.4.1] - 2026-12-27
 
 ### Changed

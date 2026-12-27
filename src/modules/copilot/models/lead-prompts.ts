@@ -72,6 +72,7 @@ export interface LeadSummaryPromptInput {
   stage: LeadStage;
   rawOutput: string;
   error?: string;
+  awaitingOwnerApproval?: boolean;
   locale: "en" | "ru";
 }
 
@@ -80,6 +81,7 @@ export function buildLeadSummaryPrompt({
   stage,
   rawOutput,
   error,
+  awaitingOwnerApproval,
   locale,
 }: LeadSummaryPromptInput): string {
   const safeOutput = escapeBoundaryTag(rawOutput ?? "", "run_output");
@@ -98,6 +100,14 @@ export function buildLeadSummaryPrompt({
   if (error && error.trim()) {
     const safeError = escapeBoundaryTag(error.trim(), "run_error");
     blocks.push(`<run_error>\n${safeError}\n</run_error>`);
+  }
+
+  if (awaitingOwnerApproval) {
+    blocks.push(
+      locale === "ru"
+        ? 'Note: Handoff reached "done" and waits for the owner to approve/accept the result (or request changes) in Handoff — state this clearly in "decisionNeeded".'
+        : 'Note: Handoff reached "done" and waits for the owner to approve/accept the result (or request changes) in Handoff — state this clearly in "decisionNeeded".',
+    );
   }
 
   blocks.push(

@@ -109,6 +109,7 @@ export function canConfirmProposal(
       return { ok: false, code: "already-rejected" };
     case "launching":
     case "running":
+    case "awaiting_decision":
     case "completed":
     case "failed":
       return { ok: false, code: "already-confirmed" };
@@ -175,6 +176,7 @@ export function mapHandoffStatusToLeadStage(handoffStatus: string | undefined): 
     case "testing":
       return "verify";
     case "done":
+    case "verified":
     case "completed":
     case "complete":
     case "finished":
@@ -247,11 +249,114 @@ function cleanStringField(value: unknown): string | undefined {
   return cleaned.length > 0 ? cleaned : undefined;
 }
 
+const STAGE_DISPLAY_LABELS: Record<"en" | "ru", Record<LeadStage, string>> = {
+  en: {
+    explore: "Explore",
+    plan: "Plan",
+    improve: "Improve",
+    implement: "Implement",
+    verify: "Verify",
+    commit: "Commit",
+  },
+  ru: {
+    explore: "Изучение",
+    plan: "План",
+    improve: "Улучшение",
+    implement: "Реализация",
+    verify: "Проверка",
+    commit: "Фиксация",
+  },
+};
+
+export interface LeadPauseNoticeInput {
+  handoffStatus: string;
+  stage: LeadStage;
+  pauseReason?: string;
+  retryAfter?: string;
+  manualReviewRequired?: boolean;
+  locale: "en" | "ru";
+}
+
+export function formatLeadPauseNotice(input: LeadPauseNoticeInput): string {
+  const isRu = input.locale === "ru";
+  const normalized = input.handoffStatus.trim().toLowerCase();
+  const stageLabel = STAGE_DISPLAY_LABELS[input.locale][input.stage];
+  const reason = cleanStringField(input.pauseReason);
+  const retryAfter = cleanStringField(input.retryAfter);
+
+  if (normalized === "stopped") {
+    if (isRu) {
+      return [
+        "Handoff на паузе: цикл остановлен.",
+        reason ? `Причина: ${reason}` : null,
+        "Какое решение нужно: откройте тред Handoff, чтобы возобновить ту же задачу, или нажмите «Больше не следить» на карточке.",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+    return [
+      "Handoff paused: the run was stopped.",
+      reason ? `Reason: ${reason}` : null,
+      'Decision needed: open the Handoff thread to resume the same task, or click "Stop tracking" on the card.',
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (retryAfter) {
+    if (isRu) {
+      return [
+        `Handoff на паузе на этапе «${stageLabel}» и повторит попытку сам (${retryAfter}).`,
+        reason ? `Причина: ${reason}` : null,
+        "Действие не обязательно — можно дождаться автоматического продолжения или открыть тред Handoff, чтобы вмешаться раньше.",
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+    return [
+      `Handoff is paused at "${stageLabel}" and will retry automatically (${retryAfter}).`,
+      reason ? `Reason: ${reason}` : null,
+      "No action required — wait for the automatic retry or open the Handoff thread to intervene earlier.",
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  if (input.manualReviewRequired) {
+    if (isRu) {
+      return [
+        `Handoff на паузе на этапе «${stageLabel}»: требуется ручная проверка.`,
+        `Причина: ${reason ?? "нужно посмотреть замечания ревью в треде Handoff."}`,
+        "Какое решение нужно: откройте тред Handoff, проверьте замечания и подтвердите результат или отправьте на доработку.",
+      ].join("\n");
+    }
+    return [
+      `Handoff is paused at "${stageLabel}": manual review is required.`,
+      `Reason: ${reason ?? "review the blocking findings in the Handoff thread."}`,
+      "Decision needed: open the Handoff thread, check the findings, and approve or request changes.",
+    ].join("\n");
+  }
+
+  if (isRu) {
+    return [
+      `Handoff на паузе на этапе «${stageLabel}» и ждёт вашего решения.`,
+      `Причина: ${reason ?? "нужно проверить замечание или ограничение в треде Handoff."}`,
+      "Какое решение нужно: откройте тред Handoff, посмотрите причину паузы и продолжите или скорректируйте шаг.",
+    ].join("\n");
+  }
+  return [
+    `Handoff is paused at "${stageLabel}" and waiting for your decision.`,
+    `Reason: ${reason ?? "review the blocker or pause note in the Handoff thread."}`,
+    "Decision needed: open the Handoff thread, review the pause reason, and resume or adjust the step.",
+  ].join("\n");
+}
+
 export interface LeadSummaryFallback {
   route: CopilotRoute;
   stage: LeadStage;
   locale: "en" | "ru";
   error?: string;
+  awaitingOwnerApproval?: boolean;
 }
 
 export interface ParsedLeadSummary {
@@ -283,13 +388,19 @@ export function parseLeadSummaryOutput(
       ? "Результат ещё не проверен вручную."
       : "Result has not been manually verified yet.";
 
+  const approvalDecision = isRu
+    ? "Примите результат в Handoff (подтвердите завершение) или запросите доработку."
+    : "Approve the finished work in Handoff or request changes.";
+
   const defaultDecision = errorText
     ? isRu
       ? "Решите, повторить ли шаг или скорректировать задачу."
       : "Decide whether to retry this step or adjust the task."
-    : isRu
-      ? "Подтвердите переход к следующему этапу или уточните правки."
-      : "Confirm moving to the next step or request adjustments.";
+    : fallback.awaitingOwnerApproval
+      ? approvalDecision
+      : isRu
+        ? "Подтвердите переход к следующему этапу или уточните правки."
+        : "Confirm moving to the next step or request adjustments.";
 
   if (typeof rawText === "string" && rawText.trim()) {
     const candidate = extractJsonCandidate(rawText);
@@ -299,13 +410,19 @@ export function parseLeadSummaryOutput(
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const done = cleanStringField(parsed.done);
           const unverified = cleanStringField(parsed.unverified);
-          const decisionNeeded =
+          const parsedDecision =
             cleanStringField(parsed.decisionNeeded) ?? cleanStringField(parsed.decision_needed);
-          if (done || unverified || decisionNeeded) {
+          if (done || unverified || parsedDecision) {
+            const decisionNeeded = fallback.awaitingOwnerApproval
+              ? parsedDecision &&
+                /(прим|приём|подтверд|одобр|handoff|approv|accept|review)/i.test(parsedDecision)
+                ? parsedDecision
+                : approvalDecision
+              : parsedDecision ?? defaultDecision;
             return {
               done: done ?? defaultDone,
               unverified: unverified ?? defaultUnverified,
-              decisionNeeded: decisionNeeded ?? defaultDecision,
+              decisionNeeded,
             };
           }
         }

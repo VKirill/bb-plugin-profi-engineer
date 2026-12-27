@@ -22,6 +22,7 @@ import {
   appendSuggestionToComposer,
   matchesCheckedDraft,
   resolveDraftBoundValue,
+  runOptimisticDismiss,
   visibleWatchHint,
   type DraftBoundValue,
 } from "../models/mode-state";
@@ -84,6 +85,7 @@ export function WatchComposerBanner() {
 
   const [checkingLocal, setCheckingLocal] = useState(false);
   const [dismissing, setDismissing] = useState(false);
+  const [optimisticDismissedId, setOptimisticDismissedId] = useState<string | null>(null);
   const [statusResult, setStatusResult] = useState<DraftBoundValue<string> | null>(null);
   const [draftErrorResult, setDraftErrorResult] = useState<DraftBoundValue<string> | null>(null);
   const [dismissErrorMsg, setDismissErrorMsg] = useState<string | null>(null);
@@ -100,6 +102,7 @@ export function WatchComposerBanner() {
 
   useEffect(() => {
     checkSeqRef.current += 1;
+    setOptimisticDismissedId(null);
     setStatusResult(null);
     setDraftErrorResult(null);
     setDismissErrorMsg(null);
@@ -127,16 +130,31 @@ export function WatchComposerBanner() {
 
   const state = stateQuery.data;
   const rawActiveHint = state?.activeHint ?? null;
-  const activeHint = visibleWatchHint(rawActiveHint, checkedHintBinding, currentDraftText);
+  useEffect(() => {
+    if (optimisticDismissedId && rawActiveHint?.id !== optimisticDismissedId) {
+      setOptimisticDismissedId(null);
+    }
+  }, [optimisticDismissedId, rawActiveHint?.id]);
+  const activeHint = visibleWatchHint(
+    rawActiveHint,
+    checkedHintBinding,
+    currentDraftText,
+    optimisticDismissedId,
+  );
   const statusMsg = resolveDraftBoundValue(statusResult, currentDraftText);
   const errorMsg = resolveDraftBoundValue(draftErrorResult, currentDraftText);
   const isChecking = checkingLocal || Boolean(state?.checking);
 
   const handleInsert = useCallback(() => {
-    const suggested = visibleWatchHint(activeHint, checkedHintBinding, composer.text)?.suggestedPrompt;
+    const suggested = visibleWatchHint(
+      activeHint,
+      checkedHintBinding,
+      composer.text,
+      optimisticDismissedId,
+    )?.suggestedPrompt;
     if (!suggested?.trim()) return;
     appendSuggestionToComposer(composer, suggested);
-  }, [activeHint, checkedHintBinding, composer]);
+  }, [activeHint, checkedHintBinding, composer, optimisticDismissedId]);
 
   const handleDiscuss = useCallback(() => {
     if (!activeHint || !scopeKey) return;
@@ -151,16 +169,24 @@ export function WatchComposerBanner() {
 
   const handleDismiss = useCallback(async () => {
     if (!activeHint || !scopeKey || dismissing) return;
+    const hintId = activeHint.id;
     setDismissing(true);
     setDismissErrorMsg(null);
     try {
-      await rpc.call("dismissCopilotHint", { scopeKey, hintId: activeHint.id });
-    } catch (err) {
-      setDismissErrorMsg(err instanceof Error ? err.message : String(err));
+      await runOptimisticDismiss({
+        hintId,
+        onOptimisticHide: (id) => setOptimisticDismissedId(id),
+        onRestore: (id) => setOptimisticDismissedId((prev) => (prev === id ? null : prev)),
+        callDismiss: () => rpc.call("dismissCopilotHint", { scopeKey, hintId }),
+        onRefetch: () => {
+          void stateQuery.refetch().catch(() => undefined);
+        },
+        onError: (msg) => setDismissErrorMsg(msg),
+      });
     } finally {
       setDismissing(false);
     }
-  }, [activeHint, dismissing, rpc, scopeKey]);
+  }, [activeHint, dismissing, rpc, scopeKey, stateQuery]);
 
   // Model check is triggered STRICTLY inside this click handler (never on keystrokes).
   const handleCheckDraft = useCallback(async () => {

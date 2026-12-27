@@ -29,6 +29,11 @@ export interface HandoffStatusResult {
   taskId?: string;
   status?: string;
   summary?: string;
+  pauseReason?: string;
+  retryAfter?: string;
+  manualReviewRequired?: boolean;
+  revision?: number;
+  paused?: boolean;
 }
 
 export interface AifChatGateway {
@@ -65,6 +70,93 @@ function isAifChatRunningEntry(entry: Record<string, unknown>): boolean {
     return entry.status === "running";
   }
   return entry.enabled === true;
+}
+
+function asTrimmedString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function extractHandoffPauseDetails(rec: Record<string, unknown>): {
+  pauseReason?: string;
+  retryAfter?: string;
+  manualReviewRequired?: boolean;
+} {
+  const parts: string[] = [];
+  let retryAfter: string | undefined;
+
+  const block = asRecord(rec.block);
+  if (block) {
+    retryAfter = asTrimmedString(block.retryAfter);
+    if (Array.isArray(block.gateBlockers)) {
+      for (const item of block.gateBlockers) {
+        const blocker = asRecord(item);
+        const blockerSummary = asTrimmedString(blocker?.summary);
+        if (blockerSummary) {
+          parts.push(blockerSummary);
+          break;
+        }
+      }
+    }
+    const blockedReason = asTrimmedString(block.blockedReason);
+    if (blockedReason && !parts.some((p) => p.includes(blockedReason))) {
+      parts.push(blockedReason);
+    }
+  }
+
+  const manualReview = asRecord(rec.manualReview);
+  const manualReviewRequired = manualReview?.required === true ? true : undefined;
+  if (manualReviewRequired && manualReview) {
+    if (!retryAfter) {
+      retryAfter = asTrimmedString(manualReview.autoReworkAt);
+    }
+    if (Array.isArray(manualReview.blockingFindings)) {
+      for (const item of manualReview.blockingFindings) {
+        const finding = asRecord(item);
+        const text = asTrimmedString(finding?.text);
+        if (text) {
+          parts.push(text);
+          break;
+        }
+      }
+    }
+    if (parts.length === 0) {
+      const handoffReason = asTrimmedString(manualReview.handoffReason);
+      if (handoffReason) {
+        parts.push(`manual review (${handoffReason})`);
+      }
+    }
+  }
+
+  if (parts.length === 0) {
+    const questionText =
+      asTrimmedString(rec.question) ??
+      asTrimmedString(asRecord(rec.question)?.prompt) ??
+      asTrimmedString(asRecord(rec.question)?.text);
+    if (questionText) {
+      parts.push(questionText);
+    }
+  }
+
+  if (parts.length === 0) {
+    const recentError = asTrimmedString(rec.recentError);
+    if (recentError) {
+      parts.push(recentError);
+    }
+  }
+
+  const pauseReason =
+    parts.length > 0
+      ? (() => {
+          const joined = parts.join(" — ").replace(/\s+/g, " ").trim();
+          return joined.length > 600 ? `${joined.slice(0, 597).trimEnd()}...` : joined;
+        })()
+      : undefined;
+
+  return {
+    ...(pauseReason ? { pauseReason } : {}),
+    ...(retryAfter ? { retryAfter } : {}),
+    ...(manualReviewRequired ? { manualReviewRequired: true } : {}),
+  };
 }
 
 export function createAifChatGateway(bb: BbPluginApi): AifChatGateway {
@@ -128,13 +220,22 @@ export function createAifChatGateway(bb: BbPluginApi): AifChatGateway {
       });
       const rec = asRecord(res);
       if (!rec) return null;
-      const status = typeof rec.status === "string" && rec.status.trim() ? rec.status.trim() : undefined;
-      const summary =
-        typeof rec.summary === "string" && rec.summary.trim() ? rec.summary.trim() : undefined;
+      const taskId = asTrimmedString(rec.taskId) ?? asTrimmedString(rec.id);
+      const status = asTrimmedString(rec.status);
+      const summary = asTrimmedString(rec.summary);
+      const { pauseReason, retryAfter, manualReviewRequired } = extractHandoffPauseDetails(rec);
+      const revision =
+        typeof rec.revision === "number" && Number.isFinite(rec.revision) ? rec.revision : undefined;
+      const paused = typeof rec.paused === "boolean" ? rec.paused : undefined;
       return {
-        ...(typeof rec.taskId === "string" && rec.taskId.trim() ? { taskId: rec.taskId.trim() } : {}),
+        ...(taskId ? { taskId } : {}),
         ...(status ? { status } : {}),
         ...(summary ? { summary } : {}),
+        ...(pauseReason ? { pauseReason } : {}),
+        ...(retryAfter ? { retryAfter } : {}),
+        ...(manualReviewRequired ? { manualReviewRequired: true } : {}),
+        ...(revision !== undefined ? { revision } : {}),
+        ...(paused !== undefined ? { paused } : {}),
       };
     } catch {
       return null;

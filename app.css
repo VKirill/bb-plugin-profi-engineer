@@ -3221,6 +3221,15 @@
   color: #fbbf24;
 }
 
+.pe-proposal-status.status-awaiting_decision {
+  background: rgba(249, 115, 22, 0.18);
+  color: #c2410c;
+}
+
+.dark .pe-proposal-status.status-awaiting_decision {
+  color: #fdba74;
+}
+
 .pe-proposal-status.status-completed {
   background: rgba(16, 185, 129, 0.16);
   color: #059669;

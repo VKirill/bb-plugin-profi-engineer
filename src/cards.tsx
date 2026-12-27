@@ -267,7 +267,9 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
       <div className="pe-card-head">
         <div>
           <div className="pe-card-title">{card.title}</div>
-          {card.subtitle && <div className="pe-card-sub">{card.subtitle}</div>}
+          {card.subtitle && !(card.kind === "route-proposal" && card.proposal) && (
+            <div className="pe-card-sub">{card.subtitle}</div>
+          )}
         </div>
         <div className="pe-card-head-badges">
           {card.role && <span className="pe-role-badge">🎭 {card.role}</span>}

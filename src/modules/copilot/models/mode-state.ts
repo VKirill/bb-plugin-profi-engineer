@@ -28,6 +28,7 @@ const VALID_PROPOSAL_STATUSES = new Set<CopilotProposalStatus>([
   "pending",
   "launching",
   "running",
+  "awaiting_decision",
   "completed",
   "failed",
   "rejected",
@@ -169,6 +170,10 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
       }
     : undefined;
   const handoffTaskId = asNonEmptyString(rec.handoffTaskId);
+  const pauseReason = status === "awaiting_decision" ? asNonEmptyString(rec.pauseReason) : undefined;
+  const activePauseKey = status === "awaiting_decision" ? asNonEmptyString(rec.activePauseKey) : undefined;
+  const lastPauseNoticeKey =
+    status === "awaiting_decision" ? asNonEmptyString(rec.lastPauseNoticeKey) : undefined;
   const summary = asNonEmptyString(rec.summary);
   const error = asNonEmptyString(rec.error);
 
@@ -189,6 +194,9 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
     ...(dispatchedMessageId ? { dispatchedMessageId } : {}),
     ...(leftTurn ? { leftTurn } : {}),
     ...(handoffTaskId ? { handoffTaskId } : {}),
+    ...(pauseReason ? { pauseReason } : {}),
+    ...(activePauseKey ? { activePauseKey } : {}),
+    ...(lastPauseNoticeKey ? { lastPauseNoticeKey } : {}),
     ...(summary ? { summary } : {}),
     ...(rec.summaryPending === true && summary && route !== "self" && (status === "completed" || status === "failed")
       ? { summaryPending: true }
@@ -457,7 +465,30 @@ export function visibleWatchHint(
   hint: CopilotHint | null,
   binding: DraftBoundValue<string> | null,
   text: string,
+  optimisticallyDismissedHintId?: string | null,
 ): CopilotHint | null {
-  if (hint?.source !== "draft-check") return hint;
+  if (!hint) return null;
+  if (optimisticallyDismissedHintId && hint.id === optimisticallyDismissedHintId) return null;
+  if (hint.source !== "draft-check") return hint;
   return resolveDraftBoundValue(binding, text) === hint.id ? hint : null;
+}
+
+export async function runOptimisticDismiss(opts: {
+  hintId: string;
+  onOptimisticHide: (hintId: string) => void;
+  onRestore: (hintId: string) => void;
+  callDismiss: () => Promise<unknown>;
+  onRefetch?: () => void;
+  onError?: (message: string) => void;
+}): Promise<boolean> {
+  opts.onOptimisticHide(opts.hintId);
+  try {
+    await opts.callDismiss();
+    opts.onRefetch?.();
+    return true;
+  } catch (err) {
+    opts.onRestore(opts.hintId);
+    opts.onError?.(err instanceof Error ? err.message : String(err));
+    return false;
+  }
 }

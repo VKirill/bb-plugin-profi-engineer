@@ -24,7 +24,12 @@ function trimProposalHistory(proposals: CopilotProposal[]): CopilotProposal[] {
   // Allow temporary overflow when every older entry is still in use.
   return proposals.filter((proposal, index) => {
     if (excess <= 0 || index === proposals.length - 1) return true;
-    if (proposal.status === "launching" || proposal.status === "running" || proposal.summaryPending) {
+    if (
+      proposal.status === "launching" ||
+      proposal.status === "running" ||
+      proposal.status === "awaiting_decision" ||
+      proposal.summaryPending
+    ) {
       return true;
     }
     excess--;
@@ -260,7 +265,11 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
               (proposal.status === "completed" || proposal.status === "failed")) {
             retiredHandoffTargets.add(proposal.targetThreadId);
           }
-          if (proposal.summaryPending || (proposal.status === "running" && proposal.targetThreadId)) {
+          if (
+            proposal.summaryPending ||
+            ((proposal.status === "running" || proposal.status === "awaiting_decision") &&
+              proposal.targetThreadId)
+          ) {
             outstanding.push(proposal);
           }
         }

@@ -18,6 +18,7 @@ import {
   canConfirmProposal,
   completeLeadStage,
   createDefaultLeadCycleState,
+  formatLeadPauseNotice,
   formatLeadReturnSummary,
   mapHandoffStatusToLeadStage,
   parseLeadSummaryOutput,
@@ -31,7 +32,7 @@ import type {
   CopilotState,
   LeadStage,
 } from "../../models/types.ts";
-import type { AifChatGateway } from "../repositories/aif-chat-gateway.ts";
+import type { AifChatGateway, HandoffStatusResult } from "../repositories/aif-chat-gateway.ts";
 import type { CopilotRepository } from "../repositories/copilot-repository.ts";
 
 const VALID_ROUTES = new Set<CopilotRoute>(["self", "left-thread", "new-thread", "handoff"]);
@@ -39,6 +40,8 @@ const VALID_STAGES = new Set<LeadStage>(LEAD_STAGES);
 const LEAD_SUMMARY_TIMEOUT_MS = 25_000;
 const HANDOFF_POLL_MS = 2_000;
 const HANDOFF_MAX_POLL_MS = 15_000;
+const PAUSE_NOTICE_INITIAL_RETRY_MS = 2_000;
+const PAUSE_NOTICE_MAX_RETRY_MS = 60_000;
 const COMPLETION_LOG = "[FIX:verify-lead-completion-state-read-failure] [copilot.lead]";
 const COMPLETION_MAX_RETRY_MS = 15_000;
 const RESTORE_LOG = "[FIX:verify-lead-restore-transient-read-loss] [copilot.lead]";
@@ -205,12 +208,14 @@ function buildFallbackReturnSummary(opts: {
   locale: "en" | "ru";
   lastAssistantText?: string | null;
   error?: string | null;
+  awaitingOwnerApproval?: boolean;
 }): string {
   const parsed = parseLeadSummaryOutput("", {
     route: opts.route,
     stage: opts.stage,
     locale: opts.locale,
     error: opts.error ?? undefined,
+    awaitingOwnerApproval: opts.awaitingOwnerApproval,
   });
 
   if (!opts.error && typeof opts.lastAssistantText === "string") {
@@ -234,6 +239,7 @@ function isTerminalDoneStatus(status: string): boolean {
   const normalized = status.trim().toLowerCase();
   return (
     normalized === "done" ||
+    normalized === "verified" ||
     normalized === "completed" ||
     normalized === "complete" ||
     normalized === "finished"
@@ -248,6 +254,18 @@ function isTerminalFailedStatus(status: string): boolean {
     normalized === "cancelled" ||
     normalized === "canceled"
   );
+}
+
+function isHandoffPausedStatus(statusRes: HandoffStatusResult): boolean {
+  const normalized = (statusRes.status ?? "").trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized === "blocked_external" || normalized === "stopped") return true;
+  if (normalized === "review" && statusRes.manualReviewRequired === true) return true;
+  return Boolean(statusRes.paused) && !isTerminalDoneStatus(normalized) && !isTerminalFailedStatus(normalized);
+}
+
+function isActiveHandoffProposalStatus(status: CopilotProposal["status"] | undefined): boolean {
+  return status === "running" || status === "awaiting_decision";
 }
 
 export function createLeadOrchestratorService(
@@ -266,6 +284,8 @@ export function createLeadOrchestratorService(
 
   const confirmations = new Map<string, Promise<ConfirmProposalResult>>();
   const outcomeTimers = new Set<ReturnType<typeof setTimeout>>();
+  const pauseNoticeBackoffs = new Map<string, { attempts: number; nextRetryAt: number }>();
+  const pauseNoticeInFlight = new Set<string>();
   // Once a target has carried multiple tasks, a legacy untagged status is ambiguous
   // even after one proposal has finished or dropped out of the history window.
   const sharedHandoffs = new Set<string>();
@@ -388,6 +408,8 @@ export function createLeadOrchestratorService(
   };
 
   const stopTracking = (threadId: string, proposalId: string) => {
+    pauseNoticeBackoffs.delete(proposalId);
+    pauseNoticeInFlight.delete(proposalId);
     const runs = trackedRuns.get(threadId);
     const tracked = runs?.get(proposalId);
     if (!runs || !tracked) return;
@@ -411,6 +433,8 @@ export function createLeadOrchestratorService(
     }
     for (const events of pendingSpawns) events.clear();
     pendingSpawns.clear();
+    pauseNoticeBackoffs.clear();
+    pauseNoticeInFlight.clear();
   });
 
   // Handoff may publish its final status after the last idle, with no further thread event.
@@ -427,7 +451,7 @@ export function createLeadOrchestratorService(
         // never dispose its independent persistence retry.
         if (proposal?.status === "launching") {
           bb.log.debug(`${log} awaiting-receipt`);
-        } else if (proposal?.status !== "running" || proposal.targetThreadId !== threadId) {
+        } else if (!isActiveHandoffProposalStatus(proposal?.status) || proposal?.targetThreadId !== threadId) {
           stopTracking(threadId, tracked.proposalId);
           bb.log.debug(`${log} stopped status=${proposal?.status ?? "missing"}`);
           return;
@@ -634,7 +658,6 @@ export function createLeadOrchestratorService(
       id: cardId,
       kind: "route-proposal",
       title,
-      subtitle: reason,
       mainThreadId: mainThreadId ?? null,
       ...(prompt ? { prompt } : {}),
       proposal: {
@@ -704,7 +727,12 @@ export function createLeadOrchestratorService(
         const proposals = [...(current.proposals ?? [])];
         const index = proposals.findIndex((item) => item.id === proposalId);
         proposal = proposals[index];
-        if (!proposal || !canConfirmProposal(proposal).ok) return null;
+        if (!proposal) return null;
+        const canTransition =
+          status === "rejected"
+            ? proposal.status === "pending" || proposal.status === "awaiting_decision"
+            : canConfirmProposal(proposal).ok;
+        if (!canTransition) return null;
         if (status === "launching" && current.mode !== "lead") {
           blockedByMode = current.mode;
           return null;
@@ -720,7 +748,8 @@ export function createLeadOrchestratorService(
         if (status === "launching" && proposal.route === "handoff") {
           const origin = resolveMainThreadId(scopeKey, proposal.mainThreadId);
           const busy = proposals.some((other) =>
-            other.route === "handoff" && (other.status === "launching" || other.status === "running") &&
+            other.route === "handoff" &&
+            (other.status === "launching" || isActiveHandoffProposalStatus(other.status)) &&
             resolveMainThreadId(scopeKey, other.mainThreadId) === origin,
           );
           bb.log.debug(`${HANDOFF_TARGET_LOG} check-origin scope=${scopeKey} proposalId=${proposalId} busy=${busy}`);
@@ -729,7 +758,18 @@ export function createLeadOrchestratorService(
         if (reserveTarget && !reserveTarget(proposal)) return null;
 
         launchEpoch = getScopeModeEpoch(scopeKey);
-        decided = { ...proposal, status, updatedAt: Date.now() };
+        decided =
+          status === "rejected"
+            ? {
+                ...proposal,
+                status,
+                pauseReason: undefined,
+                activePauseKey: undefined,
+                lastPauseNoticeKey: undefined,
+                summaryPending: undefined,
+                updatedAt: Date.now(),
+              }
+            : { ...proposal, status, updatedAt: Date.now() };
         proposals[index] = decided;
         return { ...current, proposals };
       });
@@ -815,7 +855,9 @@ export function createLeadOrchestratorService(
         }
         if (
           proposal &&
-          (proposal.status === "running" || proposal.status === "completed")
+          (proposal.status === "running" ||
+            proposal.status === "awaiting_decision" ||
+            proposal.status === "completed")
         ) {
           bb.log.info(
             `[copilot.lead] confirm-dedup-ignored scope=${scopeKey} proposalId=${proposalId} status=${proposal.status}`,
@@ -1484,6 +1526,15 @@ export function createLeadOrchestratorService(
     proposalId: string;
   }): Promise<RejectProposalResult> => {
     const { state, proposal, decided } = await decideProposal(scopeKey, proposalId, "rejected");
+    if (decided && decided.targetThreadId) {
+      stopTracking(decided.targetThreadId, proposalId);
+      if (decided.route === "handoff") {
+        await retireHandoffTarget(decided.targetThreadId);
+      }
+      bb.log.info(
+        `${HANDOFF_LOG} stop-tracking scope=${scopeKey} proposalId=${proposalId} thread=${decided.targetThreadId}`,
+      );
+    }
     return {
       ok: Boolean(decided),
       proposal: decided ?? proposal,
@@ -1523,19 +1574,241 @@ export function createLeadOrchestratorService(
     return null;
   };
 
-  // Both polling and thread events can return after another observer advanced the cycle.
-  const applyHandoffProgress = async (run: TrackedLeadRun, threadId: string, stage: LeadStage) => {
+  // Both polling and thread events can return after another observer advanced or paused the cycle.
+  const applyHandoffActiveState = async (
+    run: TrackedLeadRun,
+    threadId: string,
+    stage: LeadStage | null,
+  ) => {
     const { state, updated } = await copilotRepo.updateState(run.scopeKey, (latest) => {
       const current = latest.proposals?.find((p) => p.id === run.proposalId);
-      if (disposed || latest.mode !== "lead" || current?.status !== "running" ||
-          current.route !== "handoff" || current.targetThreadId !== threadId ||
-          current.handoffTaskId !== run.handoffTaskId) return null;
+      if (
+        disposed ||
+        latest.mode !== "lead" ||
+        !isActiveHandoffProposalStatus(current?.status) ||
+        current?.route !== "handoff" ||
+        current.targetThreadId !== threadId ||
+        current.handoffTaskId !== run.handoffTaskId
+      ) {
+        return null;
+      }
+      const resumed = current.status === "awaiting_decision";
       const cycle = latest.leadCycle;
-      if (cycle && LEAD_STAGES.indexOf(stage) <= LEAD_STAGES.indexOf(cycle.currentStage)) return null;
-      return { ...latest, leadCycle: progressLeadStage(cycle, stage) };
+      const shouldAdvance =
+        stage !== null &&
+        (!cycle || LEAD_STAGES.indexOf(stage) > LEAD_STAGES.indexOf(cycle.currentStage));
+      if (!resumed && !shouldAdvance) return null;
+      return {
+        ...latest,
+        ...(resumed
+          ? {
+              proposals: latest.proposals?.map((p) =>
+                p === current
+                  ? {
+                      ...p,
+                      status: "running" as const,
+                      pauseReason: undefined,
+                      activePauseKey: undefined,
+                      lastPauseNoticeKey: undefined,
+                      updatedAt: Date.now(),
+                    }
+                  : p,
+              ),
+            }
+          : {}),
+        ...(shouldAdvance && stage ? { leadCycle: progressLeadStage(cycle, stage) } : {}),
+      };
     });
-    if (updated) bb.log.debug(`${HANDOFF_LOG} advanced proposalId=${run.proposalId} stage=${stage}`);
+    if (updated) {
+      pauseNoticeBackoffs.delete(run.proposalId);
+      pauseNoticeInFlight.delete(run.proposalId);
+      bb.log.debug(`${HANDOFF_LOG} active proposalId=${run.proposalId} stage=${stage ?? "unchanged"}`);
+    }
     return state;
+  };
+
+  const applyHandoffPausedState = async (
+    run: TrackedLeadRun,
+    threadId: string,
+    statusRes: HandoffStatusResult,
+  ): Promise<CopilotState> => {
+    const handoffStatus = statusRes.status ?? "blocked_external";
+    const pauseReason = statusRes.pauseReason;
+    let episodeKey = "";
+    let needsNotice = false;
+    let companionThreadId: string | undefined = run.companionThreadId;
+    let noticeStage: LeadStage = run.stage;
+    let proposalReason = "";
+
+    const { state, updated } = await copilotRepo.updateState(run.scopeKey, (latest) => {
+      const current = latest.proposals?.find((p) => p.id === run.proposalId);
+      if (
+        disposed ||
+        latest.mode !== "lead" ||
+        !isActiveHandoffProposalStatus(current?.status) ||
+        current?.route !== "handoff" ||
+        current.targetThreadId !== threadId ||
+        current.handoffTaskId !== run.handoffTaskId
+      ) {
+        return null;
+      }
+      companionThreadId = companionThreadId ?? current.companionThreadId;
+      noticeStage = latest.leadCycle?.currentStage ?? current.stage;
+      proposalReason = current.reason;
+      // Keep one continuous pause episode key even if pauseReason appears or changes between polls.
+      episodeKey =
+        current.status === "awaiting_decision" && current.activePauseKey
+          ? current.activePauseKey
+          : `pause_${Date.now()}_${randomUUID().slice(0, 6)}`;
+      needsNotice = current.lastPauseNoticeKey !== episodeKey;
+      const needsStateChange =
+        current.status !== "awaiting_decision" ||
+        current.pauseReason !== pauseReason ||
+        current.activePauseKey !== episodeKey;
+      if (!needsStateChange) return null;
+      return {
+        ...latest,
+        proposals: latest.proposals?.map((p) =>
+          p === current
+            ? {
+                ...p,
+                status: "awaiting_decision" as const,
+                pauseReason,
+                activePauseKey: episodeKey,
+                updatedAt: Date.now(),
+              }
+            : p,
+        ),
+      };
+    });
+
+    if (updated) {
+      bb.log.info(
+        `${HANDOFF_LOG} paused proposalId=${run.proposalId} thread=${threadId} status=${handoffStatus} needsNotice=${needsNotice}`,
+      );
+    }
+
+    if (needsNotice && episodeKey && !disposed) {
+      const now = Date.now();
+      const existingBackoff = pauseNoticeBackoffs.get(run.proposalId);
+      if (
+        pauseNoticeInFlight.has(run.proposalId) ||
+        (existingBackoff && now < existingBackoff.nextRetryAt)
+      ) {
+        return state;
+      }
+
+      pauseNoticeInFlight.add(run.proposalId);
+      try {
+        const prefs = await getPrefs();
+        const locale = resolveLocale(prefs, `${proposalReason}\n${pauseReason ?? ""}`);
+        const noticeText = formatLeadPauseNotice({
+          handoffStatus,
+          stage: noticeStage,
+          pauseReason,
+          retryAfter: statusRes.retryAfter,
+          manualReviewRequired: statusRes.manualReviewRequired,
+          locale,
+        });
+        const targetCompanion =
+          companionThreadId || (await companionRepo.getCompanionId(run.scopeKey));
+        if (!targetCompanion || disposed) {
+          throw new Error("missing-companion");
+        }
+        const sent = await bb.sdk.threads.send({
+          threadId: targetCompanion,
+          input: [{ type: "text", text: noticeText, mentions: [] }],
+          mode: "auto",
+        });
+        if (!sent.ok) {
+          throw new Error("send-rejected");
+        }
+        pauseNoticeBackoffs.delete(run.proposalId);
+        // Record delivery only if still in the same continuous pause episode.
+        await copilotRepo
+          .updateState(run.scopeKey, (latest) => {
+            const current = latest.proposals?.find((p) => p.id === run.proposalId);
+            if (
+              !current ||
+              current.status !== "awaiting_decision" ||
+              current.activePauseKey !== episodeKey ||
+              current.lastPauseNoticeKey === episodeKey
+            ) {
+              return null;
+            }
+            return {
+              ...latest,
+              proposals: latest.proposals?.map((p) =>
+                p === current ? { ...p, lastPauseNoticeKey: episodeKey, updatedAt: Date.now() } : p,
+              ),
+            };
+          })
+          .catch(() => undefined);
+      } catch {
+        const attempts = (pauseNoticeBackoffs.get(run.proposalId)?.attempts ?? 0) + 1;
+        const retryMs = Math.min(
+          PAUSE_NOTICE_INITIAL_RETRY_MS * 2 ** (attempts - 1),
+          PAUSE_NOTICE_MAX_RETRY_MS,
+        );
+        pauseNoticeBackoffs.set(run.proposalId, {
+          attempts,
+          nextRetryAt: Date.now() + retryMs,
+        });
+        bb.log.warn(
+          `${HANDOFF_LOG} pause-notice-failed proposalId=${run.proposalId} attempts=${attempts} retryMs=${retryMs}`,
+        );
+      } finally {
+        pauseNoticeInFlight.delete(run.proposalId);
+      }
+    }
+
+    return state;
+  };
+
+  const applyHandoffStatus = async (
+    tracked: TrackedLeadRun,
+    threadId: string,
+    statusRes: HandoffStatusResult | null,
+    opts: {
+      source: string;
+      fallbackAssistantText?: string | null;
+    },
+  ): Promise<{ state: CopilotState | null; settled: boolean }> => {
+    if (!statusRes?.status || !matchesHandoff(tracked, statusRes.taskId)) {
+      bb.log.debug(`${HANDOFF_LOG} status-unavailable thread=${threadId} proposalId=${tracked.proposalId}`);
+      return { state: null, settled: false };
+    }
+
+    const rawStatus = statusRes.status;
+    if (isTerminalDoneStatus(rawStatus) || isTerminalFailedStatus(rawStatus)) {
+      const failed = isTerminalFailedStatus(rawStatus);
+      const awaitingOwnerApproval = !failed && rawStatus.trim().toLowerCase() === "done";
+      const rawSummary =
+        statusRes.summary ||
+        (tracked.requiresTaskId
+          ? null
+          : opts.fallbackAssistantText ?? (await readLatestAssistantTextBestEffort(threadId)));
+      bb.log.info(
+        `[FIX:verify-handoff-completion] [copilot.lead] handoff-terminal source=${opts.source} scope=${tracked.scopeKey} proposalId=${tracked.proposalId} thread=${threadId} status=${rawStatus}`,
+      );
+      await settleAndDeliverSummary(tracked, {
+        threadId,
+        failed,
+        lastAssistantText: rawSummary,
+        errorMessage: failed ? statusRes.summary || statusRes.pauseReason || rawStatus : null,
+        awaitingOwnerApproval,
+      });
+      return { state: null, settled: true };
+    }
+
+    if (isHandoffPausedStatus(statusRes)) {
+      const nextState = await applyHandoffPausedState(tracked, threadId, statusRes);
+      return { state: nextState, settled: false };
+    }
+
+    const mappedStage = mapHandoffStatusToLeadStage(rawStatus);
+    const nextState = await applyHandoffActiveState(tracked, threadId, mappedStage);
+    return { state: nextState, settled: false };
   };
 
   const getProposalStatus = async ({
@@ -1552,7 +1825,7 @@ export function createLeadOrchestratorService(
     if (
       proposal &&
       proposal.route === "handoff" &&
-      proposal.status === "running" &&
+      isActiveHandoffProposalStatus(proposal.status) &&
       proposal.targetThreadId
     ) {
       const targetThreadId = proposal.targetThreadId;
@@ -1572,35 +1845,13 @@ export function createLeadOrchestratorService(
         handoffTaskId: proposal.handoffTaskId,
         requiresTaskId: !sharedTargetsKnown || sharedHandoffs.has(targetThreadId) || trackedRuns.has(targetThreadId),
       };
-      if (!statusRes?.status || !matchesHandoff(tracked, statusRes.taskId)) {
-        bb.log.debug(`${HANDOFF_LOG} status-unavailable thread=${targetThreadId} proposalId=${proposalId}`);
-      } else {
-        if (isTerminalDoneStatus(statusRes.status) || isTerminalFailedStatus(statusRes.status)) {
-          const failed = isTerminalFailedStatus(statusRes.status);
-          const rawSummary =
-            statusRes.summary || (tracked.requiresTaskId ? null : await readLatestAssistantTextBestEffort(targetThreadId));
-          bb.log.info(
-            `[FIX:verify-handoff-completion] [copilot.lead] handoff-terminal-status scope=${scopeKey} proposalId=${proposal.id} thread=${targetThreadId} status=${statusRes.status}`,
-          );
-          await settleAndDeliverSummary(
-            tracked,
-            {
-              threadId: targetThreadId,
-              failed,
-              lastAssistantText: rawSummary,
-              errorMessage: failed ? statusRes.summary || statusRes.status : null,
-            },
-          );
-          const refreshed = await copilotRepo.getProposal(scopeKey, proposalId);
-          state = refreshed.state;
-          proposal = refreshed.proposal;
-        } else {
-          const mappedStage = mapHandoffStatusToLeadStage(statusRes.status);
-          if (mappedStage) {
-            state = await applyHandoffProgress(tracked, targetThreadId, mappedStage);
-            proposal = state.proposals?.find((p) => p.id === proposalId) ?? null;
-          }
-        }
+      const applied = await applyHandoffStatus(tracked, targetThreadId, statusRes, {
+        source: "poll",
+      });
+      if (applied.settled || applied.state) {
+        const refreshed = await copilotRepo.getProposal(scopeKey, proposalId);
+        state = refreshed.state;
+        proposal = refreshed.proposal;
       }
     }
 
@@ -1694,6 +1945,7 @@ export function createLeadOrchestratorService(
       failed: boolean;
       lastAssistantText?: string | null;
       errorMessage?: string | null;
+      awaitingOwnerApproval?: boolean;
     },
     retryMs = 100,
   ): Promise<void> => {
@@ -1715,13 +1967,21 @@ export function createLeadOrchestratorService(
       const { updated, state: settledState } = await copilotRepo.updateState(scopeKey, (state) => {
         if (disposed) return null;
         const match = state.proposals?.find((p) => p.id === proposalId);
-        if (!match || (match.status !== "running" && match.status !== "launching")) return null;
+        if (
+          !match ||
+          (match.status !== "running" &&
+            match.status !== "awaiting_decision" &&
+            match.status !== "launching")
+        ) {
+          return null;
+        }
         proposalCompanionId = proposalCompanionId ?? match.companionThreadId;
         locale = resolveLocale(prefs, `${match.reason}\n${opts.lastAssistantText ?? ""}\n${opts.errorMessage ?? ""}`);
         fallbackSummary = buildFallbackReturnSummary({
           route, stage, locale,
           lastAssistantText: opts.lastAssistantText,
           error: opts.errorMessage,
+          awaitingOwnerApproval: opts.awaitingOwnerApproval,
         });
         const shouldDeliver = state.mode === "lead";
         const terminal: CopilotProposal = {
@@ -1730,6 +1990,9 @@ export function createLeadOrchestratorService(
           targetThreadId: opts.threadId,
           ...(tracked.handoffTaskId ? { handoffTaskId: tracked.handoffTaskId } : {}),
           queuedMessageId: undefined,
+          pauseReason: undefined,
+          activePauseKey: undefined,
+          lastPauseNoticeKey: undefined,
           summary: fallbackSummary,
           ...(shouldDeliver ? { summaryPending: true } : { summaryPending: undefined }),
           ...(opts.failed && opts.errorMessage ? { error: opts.errorMessage } : {}),
@@ -1786,6 +2049,7 @@ export function createLeadOrchestratorService(
         stage: tracked.stage,
         rawOutput: opts.lastAssistantText ?? "",
         error: opts.errorMessage ?? undefined,
+        awaitingOwnerApproval: opts.awaitingOwnerApproval,
         locale,
       });
 
@@ -1813,6 +2077,7 @@ export function createLeadOrchestratorService(
             stage: tracked.stage,
             locale,
             error: opts.errorMessage ?? undefined,
+            awaitingOwnerApproval: opts.awaitingOwnerApproval,
           });
           const formatted = formatLeadReturnSummary({
             route: tracked.route,
@@ -2148,27 +2413,10 @@ export function createLeadOrchestratorService(
     if (tracked.route === "handoff") {
       const event = opts.failed ? "failed" : "idle";
       const statusRes = await (sharedStatus ?? aifChatGateway.getHandoffStatus(threadId));
-      if (!isTracked(threadId, tracked) || !matchesHandoff(tracked, statusRes?.taskId)) return true;
-      const status = statusRes?.status;
-
-      if (!status || (!isTerminalDoneStatus(status) && !isTerminalFailedStatus(status))) {
-        bb.log.debug(
-          `[FIX:verify-handoff-completion] [copilot.lead] handoff-intermediate event=thread.${event} scope=${tracked.scopeKey} proposalId=${tracked.proposalId} thread=${threadId} status=${status ?? "unknown"}`,
-        );
-        const mappedStage = mapHandoffStatusToLeadStage(status);
-        if (mappedStage) await applyHandoffProgress(tracked, threadId, mappedStage);
-        return true;
-      }
-
-      const terminalFailed = isTerminalFailedStatus(status);
-      bb.log.info(
-        `[FIX:verify-handoff-completion] [copilot.lead] handoff-terminal event=thread.${event} scope=${tracked.scopeKey} proposalId=${tracked.proposalId} thread=${threadId} status=${status}`,
-      );
-      await settleAndDeliverSummary(tracked, {
-        threadId,
-        failed: terminalFailed,
-        lastAssistantText: statusRes?.summary || (tracked.requiresTaskId ? null : opts.lastAssistantText),
-        errorMessage: terminalFailed ? statusRes?.summary || status : null,
+      if (!isTracked(threadId, tracked)) return true;
+      await applyHandoffStatus(tracked, threadId, statusRes, {
+        source: `thread.${event}`,
+        fallbackAssistantText: opts.lastAssistantText,
       });
       return true;
     }
