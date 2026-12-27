@@ -22,7 +22,7 @@ The codebase follows **Structured Modules — Technical Layers** under gradual m
   - `src/modules/background-workers/` — shared hidden worker runner with timeout, cancellation, token invalidation, and guaranteed thread cleanup.
   - `src/modules/companion/` — main-thread reader, companion repository & lifecycle, `bb.agents.configure` routing, and `SidebarHeaderBar` UI.
   - `src/modules/composer-bridge/` — scope resolution, TTL-bounded handoff queue (`HANDOFF_TTL_MS`), native sidebar opening, and Compose redirect recovery.
-  - `src/modules/copilot/` — Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*` & `copilot:shared-handoff:*` KV persistence, Watch observer & left-composer hint bar, Lead 6-step cycle (`explore → plan → improve → implement → verify → commit`), `route-proposal` card, and `aif-chat` `handoffLaunchPlan` integration.
+  - `src/modules/copilot/` — Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*` & `copilot:shared-handoff:*` KV persistence, Watch right-chat turn relay + on-click draft-check bar, Lead 6-step cycle (`explore → plan → improve → implement → verify → commit`), `route-proposal` card, and `aif-chat` `handoffLaunchPlan` integration.
   - `src/modules/i18n/` — typed EN/RU dictionary (`t()`, `formatLineUnit`), BB DOM & browser locale detection, and `useLocale()` hook.
   - `src/modules/prompts/` — Saved Prompts Library models, normalization, `prompts:v1` KV repository, and `PromptsLibraryTab`.
   - `src/modules/session-brief/` — Two-Stage Role Scout prompt/parser services, domain mastery calculator, stem/token role similarity & cross-breeding, `PersonaPassportPopover`, and `RolesCatalogTab`.
@@ -63,7 +63,7 @@ All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `serv
 | `rubric:<roleKey>` | `session-brief` | Cached Stage 2 chat-blind rubrics keyed by normalized `{ role, domain }` |
 | `prompts:v1` | `prompts` | Bounded (`<= 200`) saved prompts (`user` and `agent` sources) |
 | `copilot:mode:<scopeKey>` | `copilot` | Compatibility mirror. Read only for legacy snapshots without `modeCommitted`. |
-| `copilot:state:<scopeKey>` | `copilot` | Atomic mode and state snapshot, including Watch hint, Lead cycle, launch proposals and left-thread event cursors. |
+| `copilot:state:<scopeKey>` | `copilot` | Atomic mode and state snapshot, including draft-check hint, Watch pending relay queue & relayed turn keys, Lead cycle, launch proposals and left-thread event cursors. |
 | `copilot:activation:<threadId>:<queuedMessageId>` | `copilot` | Queued Lead instruction and its original scope. Remove only after confirmed deletion, dispatch or cancellation. |
 | `copilot:shared-handoff:<threadId>` | `copilot` | Require an exact task ID for shared Handoff targets, even after restart or history trimming. |
 

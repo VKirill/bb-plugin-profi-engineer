@@ -16,7 +16,7 @@ import {
   openNativeProfiSidebar,
   resolveComposerTarget,
 } from "../../composer-bridge/index";
-import type { I18nKey, Locale } from "../../i18n/index";
+import type { Locale } from "../../i18n/index";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
 import {
   appendSuggestionToComposer,
@@ -26,13 +26,7 @@ import {
   visibleWatchHint,
   type DraftBoundValue,
 } from "../models/mode-state";
-import type { CopilotHint, CopilotHintKind } from "../models/types";
-
-const HINT_KIND_KEY: Record<CopilotHintKind, I18nKey> = {
-  risk: "copilot.hint.kind.risk",
-  correction: "copilot.hint.kind.correction",
-  tip: "copilot.hint.kind.tip",
-};
+import type { CopilotHint } from "../models/types";
 
 function buildDiscussHintPrompt(
   hint: CopilotHint,
@@ -158,7 +152,7 @@ export function WatchComposerBanner() {
 
   const handleDiscuss = useCallback(() => {
     if (!activeHint || !scopeKey) return;
-    const kindLabel = tr(HINT_KIND_KEY[activeHint.kind]);
+    const kindLabel = tr("copilot.watch.hintBadge");
     const target = resolveComposerTarget(composer, PROFI_DRAFT_KEY_PREFIX);
     composerBridge.queuePromptHandoff({
       scopeKey,
@@ -276,15 +270,15 @@ export function WatchComposerBanner() {
   }
 
   if (activeHint) {
-    const kindLabel = tr(HINT_KIND_KEY[activeHint.kind]);
+    const kindLabel = tr("copilot.watch.hintBadge");
     const hasSuggestedPrompt = Boolean(activeHint.suggestedPrompt?.trim());
     return (
       <div
-        className={`pe-watch-banner pe-watch-banner-hint kind-${activeHint.kind}`}
+        className="pe-watch-banner pe-watch-banner-hint kind-neutral"
         role="status"
       >
         <div className="pe-watch-hint-body">
-          <span className={`pe-watch-kind-pill kind-${activeHint.kind}`}>{kindLabel}</span>
+          <span className="pe-watch-kind-pill kind-neutral">{kindLabel}</span>
           <span className="pe-watch-msg">{activeHint.message}</span>
         </div>
         <div className="pe-watch-actions">

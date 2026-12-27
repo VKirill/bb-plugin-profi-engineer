@@ -1,14 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { ExtractedMessage } from "../../../../event-parser.ts";
+import { extractMessagesFromEvents, type ExtractedMessage } from "../../../../event-parser.ts";
 import type { ProfiPrefs } from "../../../../types.ts";
 import type { BackgroundWorkerRunner } from "../../../background-workers/index.ts";
 import {
   BRIEF_SCOUT_TITLE_PREFIX,
   GLOSSARY_WORKER_TITLE_PREFIX,
+  LEAD_SUMMARY_WORKER_TITLE_PREFIX,
+  PROMPT_AUTOFILL_WORKER_TITLE_PREFIX,
   RUBRIC_SCOUT_TITLE_PREFIX,
   WATCH_WORKER_TITLE_PREFIX,
   isProfiThreadRow,
+  isProfiWorkerRow,
+  type CompanionRepository,
   type MainThreadReader,
 } from "../../../companion/index.ts";
 import {
@@ -19,13 +23,26 @@ import {
   parseWatchWorkerOutput,
   resolveObserverModelTriple,
 } from "../../models/mode-state.ts";
-import type { CopilotHint, CopilotState, WatchDraftCheckOutcome } from "../../models/types.ts";
-import { buildWatchDraftCheckPrompt, buildWatchIdlePrompt } from "../../models/watch-prompts.ts";
+import {
+  MAX_WATCH_PENDING_TURNS,
+  MAX_WATCH_RELAYED_TURN_KEYS,
+  type CopilotHint,
+  type CopilotState,
+  type WatchDraftCheckOutcome,
+  type WatchPendingTurn,
+} from "../../models/types.ts";
+import {
+  buildWatchDraftCheckPrompt,
+  buildWatchRelayMessage,
+  truncateWatchReply,
+} from "../../models/watch-prompts.ts";
 import type { CopilotRepository } from "../repositories/copilot-repository.ts";
 
 export const WATCH_JOB_KEY_PREFIX = "copilot-watch:";
 export { WATCH_WORKER_TITLE_PREFIX };
 const WATCH_WORKER_TIMEOUT_MS = 30_000;
+const DEFAULT_RELAY_RETRY_BASE_MS = 2_000;
+const DEFAULT_RELAY_RETRY_MAX_MS = 60_000;
 
 export interface WatchDraftCheckInput {
   scopeKey: string;
@@ -44,20 +61,38 @@ export interface WatchDraftCheckResult {
 export interface WatchObserverServiceDeps {
   bb: BbPluginApi;
   copilotRepo: CopilotRepository;
+  companionRepo?: Pick<CompanionRepository, "getCompanionId">;
   workerRunner: BackgroundWorkerRunner;
   mainThreadReader: MainThreadReader;
   getPrefs: () => Promise<ProfiPrefs>;
+  retryBaseMs?: number;
+  retryMaxMs?: number;
 }
 
 export interface WatchObserverService {
   captureScopeEpoch(threadId: string): number;
+  prepareWatchBaseline(
+    scopeKey: string,
+    mainThreadId?: string | null,
+  ): Promise<{ baselineTurnKey?: string; enabledAt: number }>;
   onLeftThreadIdle(
     payload: { thread?: unknown; lastAssistantText?: string | null },
     expectedEpoch?: number,
   ): Promise<void>;
+  onCompanionThreadSettled(companionThreadId: string): Promise<void>;
+  onCompanionThreadClosed(companionThreadId: string): Promise<void>;
+  onDirectTellObserved(entry: {
+    id?: string;
+    threadId?: string;
+    senderThreadId?: string | null;
+    originPluginId?: string | null;
+    createdAt?: number;
+  }): void;
+  restorePendingRelays(): Promise<void>;
   onLeftThreadActivity(threadId: string): Promise<void>;
   cancelForScope(scopeKey: string, reason?: string): Promise<void>;
   checkDraft(input: WatchDraftCheckInput): Promise<WatchDraftCheckResult>;
+  dispose(): void;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -81,6 +116,7 @@ function extractThreadPluginMeta(thread: Record<string, unknown>): Record<string
 function isProfiServiceThread(thread: Record<string, unknown>, pluginId: string): string | null {
   if (thread.visibility === "hidden") return "hidden";
   if (thread.originPluginId === pluginId) return "origin-plugin";
+  if (isProfiWorkerRow(thread)) return "profi-worker-row";
   if (isProfiThreadRow(thread)) return "profi-thread-row";
 
   const title = typeof thread.title === "string" ? thread.title : "";
@@ -88,7 +124,10 @@ function isProfiServiceThread(thread: Record<string, unknown>, pluginId: string)
     title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX) ||
     title.startsWith(BRIEF_SCOUT_TITLE_PREFIX) ||
     title.startsWith(RUBRIC_SCOUT_TITLE_PREFIX) ||
-    title.startsWith(WATCH_WORKER_TITLE_PREFIX)
+    title.startsWith(WATCH_WORKER_TITLE_PREFIX) ||
+    title.startsWith(LEAD_SUMMARY_WORKER_TITLE_PREFIX) ||
+    title.startsWith(PROMPT_AUTOFILL_WORKER_TITLE_PREFIX) ||
+    title.startsWith("Lead · ")
   ) {
     return "worker-title";
   }
@@ -108,9 +147,12 @@ interface WatchTurn {
   ownerMessage: string;
   agentReply: string;
   replyEventId?: string;
+  turnStartedAt: number;
+  replyCreatedAt: number;
+  senderThreadId?: string | null;
 }
 
-function findLatestTurn(messages: readonly ExtractedMessage[]): WatchTurn | null {
+function findLatestTurn(messages: readonly ExtractedMessage[]): Omit<WatchTurn, "turnStartedAt" | "replyCreatedAt"> | null {
   let assistantIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === "assistant" && messages[i]?.text.trim()) {
@@ -133,9 +175,49 @@ function findLatestTurn(messages: readonly ExtractedMessage[]): WatchTurn | null
   return { ownerMessage, agentReply: reply.text.trim(), replyEventId: reply.replyEventId };
 }
 
-function computeTurnKey(turn: WatchTurn): string {
-  // Anchor to the completed reply, not the size or position of the rolling context window.
-  // Older events without identifiers can only be distinguished by the full request/reply pair.
+function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
+  turnStartedAt: number;
+  replyCreatedAt: number;
+  senderThreadId: string | null;
+} {
+  let replyCreatedAt = 0;
+  let seenReply = false;
+  for (const raw of eventsDesc) {
+    const ev = asRecord(raw);
+    if (!ev) continue;
+    const type = String(ev.type ?? ev.kind ?? "");
+    const data = asRecord(ev.data) ?? asRecord(ev.payload) ?? ev;
+    const createdAt =
+      typeof ev.createdAt === "number" && Number.isFinite(ev.createdAt) ? ev.createdAt : 0;
+
+    if (!seenReply) {
+      const item = asRecord(data.item);
+      const isAssistant =
+        (type === "item/completed" && item?.type === "agentMessage") ||
+        type.toLowerCase().includes("assistant") ||
+        data.role === "assistant";
+      if (isAssistant) {
+        seenReply = true;
+        replyCreatedAt = createdAt;
+        continue;
+      }
+    }
+
+    if (type === "client/turn/requested" || type.toLowerCase().includes("user") || data.role === "user") {
+      const sender = typeof data.senderThreadId === "string" && data.senderThreadId.trim()
+        ? data.senderThreadId.trim()
+        : null;
+      return {
+        turnStartedAt: createdAt,
+        replyCreatedAt,
+        senderThreadId: sender,
+      };
+    }
+  }
+  return { turnStartedAt: 0, replyCreatedAt, senderThreadId: null };
+}
+
+function computeTurnKey(turn: Pick<WatchTurn, "ownerMessage" | "agentReply" | "replyEventId">): string {
   const identity = turn.replyEventId ?? JSON.stringify([turn.ownerMessage, turn.agentReply]);
   return `turn_${createHash("sha256").update(identity).digest("hex").slice(0, 32)}`;
 }
@@ -148,6 +230,30 @@ function resolveWatchLocale(
   if (explicitLocale === "en" || explicitLocale === "ru") return explicitLocale;
   if (prefs.uiLocale === "en" || prefs.uiLocale === "ru") return prefs.uiLocale;
   return /[а-яёА-ЯЁ]/.test(sampleText) ? "ru" : "en";
+}
+
+function isThreadClosedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /not\s*found|does not exist|deleted|archived|404/i.test(msg);
+}
+
+function inspectCompanionThreadState(
+  thread: Record<string, unknown>,
+): "idle" | "busy" | "closed" {
+  if (thread.deletedAt != null || thread.archivedAt != null) return "closed";
+  const status = typeof thread.status === "string" ? thread.status.trim().toLowerCase() : "";
+  if (status === "archived" || status === "deleted") return "closed";
+  if (
+    status === "active" ||
+    status === "pending" ||
+    status === "running" ||
+    status === "stopping" ||
+    status === "starting" ||
+    status === "provisioning"
+  ) {
+    return "busy";
+  }
+  return "idle";
 }
 
 const SAFE_WATCH_ERROR_CODES = new Set([
@@ -200,16 +306,75 @@ function toSafeWatchErrorCode(raw: unknown, fallback = "provider_error"): string
   return fallback;
 }
 
+function appendCappedKeys(existing: readonly string[] | undefined, keys: readonly string[]): string[] {
+  const next = [...(existing ?? [])];
+  for (const key of keys) {
+    if (!key) continue;
+    const idx = next.indexOf(key);
+    if (idx >= 0) next.splice(idx, 1);
+    next.push(key);
+  }
+  return next.length > MAX_WATCH_RELAYED_TURN_KEYS
+    ? next.slice(-MAX_WATCH_RELAYED_TURN_KEYS)
+    : next;
+}
+
 export function createWatchObserverService(deps: WatchObserverServiceDeps): WatchObserverService {
   const { bb, copilotRepo, workerRunner, mainThreadReader, getPrefs } = deps;
+  const companionRepo = deps.companionRepo ?? { getCompanionId: async () => null };
+  const retryBaseMs = deps.retryBaseMs ?? DEFAULT_RELAY_RETRY_BASE_MS;
+  const retryMaxMs = deps.retryMaxMs ?? DEFAULT_RELAY_RETRY_MAX_MS;
+
   const pendingDraftResolvers = new Map<string, (error: string, state?: CopilotState) => void>();
   const scopeEpochs = new Map<string, number>();
+  const modeEpochs = new Map<string, number>();
   const draftEpochs = new Map<string, number>();
   const idleQueues = new Map<string, Promise<void>>();
+  const flushInFlight = new Map<string, Promise<void>>();
+  const relayBackoffs = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>();
+  const companionToScopes = new Map<string, Set<string>>();
+  // Live tracking of direct `bb thread tell` messages (`${senderThreadId}:${targetThreadId}` -> recent entries).
+  const directTellEntries = new Map<string, Array<{ createdAt: number; key: string }>>();
+  const consumedTellKeys = new Set<string>();
+  let restorePromise: Promise<void> | null = null;
+  let disposed = false;
 
   const getScopeEpoch = (scopeKey: string): number => scopeEpochs.get(scopeKey) ?? 0;
-
+  const getModeEpoch = (scopeKey: string): number => modeEpochs.get(scopeKey) ?? 0;
   const getDraftEpoch = (scopeKey: string): number => draftEpochs.get(scopeKey) ?? 0;
+
+  const bumpModeEpoch = (scopeKey: string): number => {
+    const next = getModeEpoch(scopeKey) + 1;
+    if (modeEpochs.has(scopeKey)) modeEpochs.delete(scopeKey);
+    modeEpochs.set(scopeKey, next);
+    if (modeEpochs.size > 500) {
+      const oldest = modeEpochs.keys().next().value;
+      if (oldest !== undefined) modeEpochs.delete(oldest);
+    }
+    return next;
+  };
+
+  const linkCompanionScope = (companionThreadId: string, scopeKey: string) => {
+    let set = companionToScopes.get(companionThreadId);
+    if (!set) {
+      set = new Set();
+      companionToScopes.set(companionThreadId, set);
+    }
+    set.add(scopeKey);
+  };
+
+  const clearRelayRetry = (scopeKey: string) => {
+    const entry = relayBackoffs.get(scopeKey);
+    if (entry?.timer) clearTimeout(entry.timer);
+    relayBackoffs.delete(scopeKey);
+  };
+
+  const unlinkScopeFromCompanions = (scopeKey: string) => {
+    for (const [compId, scopes] of companionToScopes) {
+      scopes.delete(scopeKey);
+      if (scopes.size === 0) companionToScopes.delete(compId);
+    }
+  };
 
   const bumpDraftEpoch = (scopeKey: string, reason: string): number => {
     const next = getDraftEpoch(scopeKey) + 1;
@@ -223,21 +388,6 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       `[FIX:verify-watch-draft-idle-overlap] [copilot.watch] bump-draft-epoch scope=${scopeKey} draftEpoch=${next} reason=${reason}`,
     );
     return next;
-  };
-
-  const supersedePendingDraftForIdle = (
-    scopeKey: string,
-    state: CopilotState,
-    turnKey: string,
-  ): void => {
-    bumpDraftEpoch(scopeKey, "idle-supersede");
-    const resolver = pendingDraftResolvers.get(scopeKey);
-    if (!resolver) return;
-    pendingDraftResolvers.delete(scopeKey);
-    bb.log.debug(
-      `[FIX:verify-watch-draft-idle-overlap] [copilot.watch] supersede-draft-for-idle scope=${scopeKey} turnKey=${turnKey}`,
-    );
-    resolver("superseded", state);
   };
 
   const bumpScopeEpoch = (scopeKey: string, reason: string): number => {
@@ -296,8 +446,376 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
   };
 
+  const readLatestLeftTurn = async (
+    threadId: string,
+    fallbackAssistantText?: string | null,
+  ): Promise<WatchTurn | null> => {
+    let rawEvents: unknown[] = [];
+    let listedDirectly = false;
+    try {
+      const listFn = bb.sdk?.threads?.events?.list;
+      if (typeof listFn === "function") {
+        const res = await listFn({ threadId, limit: 30, order: "desc" });
+        if (Array.isArray(res)) {
+          rawEvents = res;
+          listedDirectly = true;
+        }
+      }
+    } catch {
+      rawEvents = [];
+    }
+
+    const timing = extractTurnTimingFromRawEvents(rawEvents);
+    const extracted = rawEvents.length > 0 ? extractMessagesFromEvents(rawEvents, 6) : [];
+    let baseTurn = findLatestTurn(extracted);
+
+    if (!baseTurn && fallbackAssistantText?.trim()) {
+      let ownerMessage = "";
+      for (let i = extracted.length - 1; i >= 0; i -= 1) {
+        const m = extracted[i];
+        if (m && (m.role === "user" || m.role === "agent_initiator") && m.text.trim()) {
+          ownerMessage = m.text.trim();
+          break;
+        }
+      }
+      baseTurn = { ownerMessage, agentReply: fallbackAssistantText.trim() };
+    }
+
+    if (!baseTurn && !listedDirectly) {
+      const mainCtx = await mainThreadReader.readMainThreadContext(threadId, 6).catch(() => null);
+      if (mainCtx) {
+        baseTurn = findLatestTurn(mainCtx.messages);
+        if (!baseTurn && fallbackAssistantText?.trim()) {
+          let ownerMessage = "";
+          for (let i = mainCtx.messages.length - 1; i >= 0; i -= 1) {
+            const m = mainCtx.messages[i];
+            if (m && (m.role === "user" || m.role === "agent_initiator") && m.text.trim()) {
+              ownerMessage = m.text.trim();
+              break;
+            }
+          }
+          baseTurn = { ownerMessage, agentReply: fallbackAssistantText.trim() };
+        }
+      }
+    }
+
+    if (!baseTurn || !baseTurn.agentReply) return null;
+    return {
+      ...baseTurn,
+      turnStartedAt: timing.turnStartedAt,
+      replyCreatedAt: timing.replyCreatedAt,
+      senderThreadId: timing.senderThreadId,
+    };
+  };
+
+  const rememberConsumedTell = (key: string) => {
+    consumedTellKeys.add(key);
+    if (consumedTellKeys.size > 500) {
+      const oldest = consumedTellKeys.values().next().value;
+      if (oldest !== undefined) consumedTellKeys.delete(oldest);
+    }
+  };
+
+  const matchesTurnWindow = (
+    tellTs: number,
+    tellKey: string,
+    turnStartedAt: number,
+    replyCreatedAt: number,
+  ): boolean => {
+    if (turnStartedAt > 0 && tellTs > 0) {
+      if (tellTs < turnStartedAt) return false;
+      if (replyCreatedAt > 0 && tellTs > replyCreatedAt) return false;
+      return true;
+    }
+    if (consumedTellKeys.has(tellKey)) return false;
+    rememberConsumedTell(tellKey);
+    return true;
+  };
+
+  /**
+   * Detects whether the left thread already directly messaged this same right companion via
+   * `bb thread tell` during the given left turn (using SDK `senderThreadId` + `originPluginId`
+   * + `createdAt` across live queue events, companion events.list, and queuedMessages.list).
+   */
+  const hasDirectTellFromLeftToCompanion = async (
+    mainThreadId: string,
+    companionThreadId: string,
+    turnStartedAt: number,
+    replyCreatedAt = 0,
+  ): Promise<boolean> => {
+    const pairKey = `${mainThreadId}:${companionThreadId}`;
+    const liveEntries = directTellEntries.get(pairKey);
+    if (liveEntries) {
+      for (const entry of liveEntries) {
+        if (matchesTurnWindow(entry.createdAt, entry.key, turnStartedAt, replyCreatedAt)) {
+          return true;
+        }
+      }
+    }
+
+    try {
+      const listFn = bb.sdk?.threads?.events?.list;
+      if (typeof listFn === "function") {
+        const events = await listFn({ threadId: companionThreadId, limit: 25, order: "desc" });
+        if (Array.isArray(events)) {
+          for (const raw of events) {
+            const ev = asRecord(raw);
+            if (!ev) continue;
+            const type = String(ev.type ?? ev.kind ?? "");
+            if (type !== "client/turn/requested") continue;
+            const data = asRecord(ev.data) ?? asRecord(ev.payload) ?? ev;
+            const sender = typeof data.senderThreadId === "string" ? data.senderThreadId.trim() : "";
+            const originPlugin = typeof data.originPluginId === "string" ? data.originPluginId.trim() : "";
+            const createdAt =
+              typeof ev.createdAt === "number" && Number.isFinite(ev.createdAt) ? ev.createdAt : 0;
+            if (sender === mainThreadId && originPlugin !== bb.pluginId) {
+              const evKey = `ev:${pairKey}:${ev.seq ?? ev.id ?? createdAt}`;
+              if (matchesTurnWindow(createdAt, evKey, turnStartedAt, replyCreatedAt)) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // best-effort check
+    }
+
+    try {
+      const listQueued = bb.sdk?.threads?.queuedMessages?.list;
+      if (typeof listQueued === "function") {
+        const rows = await listQueued({ threadId: companionThreadId });
+        if (Array.isArray(rows)) {
+          for (const raw of rows) {
+            const row = asRecord(raw);
+            if (!row) continue;
+            const sender = typeof row.senderThreadId === "string" ? row.senderThreadId.trim() : "";
+            const originPlugin = typeof row.originPluginId === "string" ? row.originPluginId.trim() : "";
+            const createdAt =
+              typeof row.createdAt === "number" && Number.isFinite(row.createdAt) ? row.createdAt : 0;
+            if (sender === mainThreadId && originPlugin !== bb.pluginId) {
+              const qKey = `q:${pairKey}:${row.id ?? createdAt}`;
+              if (matchesTurnWindow(createdAt, qKey, turnStartedAt, replyCreatedAt)) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // best-effort check
+    }
+
+    return false;
+  };
+
+  const dropPendingQueue = async (scopeKey: string, reason: string): Promise<void> => {
+    clearRelayRetry(scopeKey);
+    unlinkScopeFromCompanions(scopeKey);
+    await copilotRepo
+      .updateState(scopeKey, (latest) => {
+        if (!latest.watchPendingTurns?.length) return null;
+        const { watchPendingTurns: _drop, ...rest } = latest;
+        return rest;
+      })
+      .catch(() => undefined);
+    bb.log.debug(`[copilot.watch] drop-queue scope=${scopeKey} reason=${reason}`);
+  };
+
+  const scheduleRelayRetry = (scopeKey: string, companionThreadId: string): void => {
+    if (disposed) return;
+    const prev = relayBackoffs.get(scopeKey);
+    if (prev?.timer) clearTimeout(prev.timer);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const delayMs = Math.min(retryBaseMs * 2 ** (attempts - 1), retryMaxMs);
+    const timer = setTimeout(() => {
+      const current = relayBackoffs.get(scopeKey);
+      if (current) delete current.timer;
+      if (disposed) return;
+      void flushPendingTurns(scopeKey, companionThreadId);
+    }, delayMs);
+    timer.unref?.();
+    relayBackoffs.set(scopeKey, { attempts, timer });
+    bb.log.warn(
+      `[copilot.watch] relay-retry-scheduled scope=${scopeKey} companion=${companionThreadId} attempts=${attempts} delayMs=${delayMs}`,
+    );
+  };
+
+  const flushPendingTurns = async (
+    scopeKey: string,
+    explicitCompanionId?: string | null,
+  ): Promise<void> => {
+    if (disposed) return;
+    const existing = flushInFlight.get(scopeKey);
+    if (existing) {
+      await existing;
+      return;
+    }
+
+    const run = (async () => {
+      if (disposed) return;
+      const state = await copilotRepo.getState(scopeKey).catch(() => null);
+      if (!state || state.mode !== "watch" || !state.watchPendingTurns?.length) {
+        clearRelayRetry(scopeKey);
+        return;
+      }
+
+      const companionThreadId =
+        explicitCompanionId || (await companionRepo.getCompanionId(scopeKey).catch(() => null));
+      if (!companionThreadId) {
+        await dropPendingQueue(scopeKey, "no-companion");
+        return;
+      }
+      linkCompanionScope(companionThreadId, scopeKey);
+
+      let companionState: "idle" | "busy" | "closed";
+      try {
+        const threadRow = (await bb.sdk.threads.get({
+          threadId: companionThreadId,
+        })) as unknown as Record<string, unknown>;
+        companionState = inspectCompanionThreadState(threadRow);
+      } catch (err) {
+        if (isThreadClosedError(err)) {
+          await dropPendingQueue(scopeKey, "companion-missing");
+          return;
+        }
+        scheduleRelayRetry(scopeKey, companionThreadId);
+        return;
+      }
+
+      if (companionState === "closed") {
+        await dropPendingQueue(scopeKey, "companion-closed");
+        return;
+      }
+
+      if (companionState === "busy") {
+        // Right chat is busy — keep turns accumulated until companion finishes its turn.
+        bb.log.debug(
+          `[copilot.watch] defer-companion-busy scope=${scopeKey} companion=${companionThreadId} pending=${state.watchPendingTurns.length}`,
+        );
+        return;
+      }
+
+      const batch = [...state.watchPendingTurns];
+      const batchKeys = batch.map((t) => t.turnKey);
+      const mainThreadId = scopeKey.startsWith("thread:") ? scopeKey.slice("thread:".length) : "";
+      const toSend: WatchPendingTurn[] = [];
+      for (const item of batch) {
+        if (
+          mainThreadId &&
+          (await hasDirectTellFromLeftToCompanion(
+            mainThreadId,
+            companionThreadId,
+            item.turnStartedAt ?? 0,
+            item.replyCreatedAt ?? 0,
+          ))
+        ) {
+          bb.log.info(
+            `[copilot.watch] skip-direct-tell-on-flush scope=${scopeKey} companion=${companionThreadId} turnKey=${item.turnKey}`,
+          );
+          continue;
+        }
+        toSend.push(item);
+      }
+
+      if (toSend.length > 0) {
+        const prefs = await getPrefs().catch(() => null);
+        const sampleText = toSend.map((t) => `${t.ownerMessage}\n${t.agentReply}`).join("\n");
+        const locale = resolveWatchLocale(prefs ?? ({ uiLocale: "auto" } as ProfiPrefs), sampleText);
+        const built = buildWatchRelayMessage({ turns: toSend, locale });
+
+        try {
+          const sendRes = await bb.sdk.threads.send({
+            threadId: companionThreadId,
+            input: built.input,
+            originPluginId: bb.pluginId,
+            mode: "queue-if-active",
+          });
+          if (!sendRes || !(sendRes as { ok?: boolean }).ok) {
+            throw new Error("send-rejected");
+          }
+        } catch (err) {
+          if (isThreadClosedError(err)) {
+            await dropPendingQueue(scopeKey, "companion-closed-on-send");
+            return;
+          }
+          scheduleRelayRetry(scopeKey, companionThreadId);
+          return;
+        }
+      }
+
+      clearRelayRetry(scopeKey);
+      const deliveredSet = new Set(batchKeys);
+      const updatedRes = await copilotRepo
+        .updateState(scopeKey, (latest) => {
+          const remaining = (latest.watchPendingTurns ?? []).filter(
+            (t) => !deliveredSet.has(t.turnKey),
+          );
+          const nextRelayed = appendCappedKeys(latest.watchRelayedTurnKeys, batchKeys);
+          const { watchPendingTurns: _drop, ...rest } = latest;
+          return {
+            ...rest,
+            ...(remaining.length > 0 ? { watchPendingTurns: remaining } : {}),
+            watchRelayedTurnKeys: nextRelayed,
+          };
+        })
+        .catch(() => null);
+
+      if (toSend.length > 0) {
+        bb.log.info(
+          `[copilot.watch] relayed scope=${scopeKey} companion=${companionThreadId} turns=${toSend.length}`,
+        );
+      }
+
+      // If more turns arrived while send was in flight, keep listening for companion idle.
+      if (updatedRes?.state.watchPendingTurns?.length && updatedRes.state.mode === "watch") {
+        linkCompanionScope(companionThreadId, scopeKey);
+      }
+    })();
+
+    flushInFlight.set(scopeKey, run);
+    try {
+      await run;
+    } finally {
+      if (flushInFlight.get(scopeKey) === run) {
+        flushInFlight.delete(scopeKey);
+      }
+    }
+  };
+
+  const prepareWatchBaseline = async (
+    scopeKey: string,
+    mainThreadId?: string | null,
+  ): Promise<{ baselineTurnKey?: string; enabledAt: number }> => {
+    bumpModeEpoch(scopeKey);
+    clearRelayRetry(scopeKey);
+    const resolvedThreadId =
+      mainThreadId?.trim() ||
+      (scopeKey.startsWith("thread:") ? scopeKey.slice("thread:".length) : "");
+
+    let baselineTurnKey: string | undefined;
+    if (resolvedThreadId) {
+      const latestTurn = await readLatestLeftTurn(resolvedThreadId).catch(() => null);
+      if (latestTurn) {
+        baselineTurnKey = computeTurnKey(latestTurn);
+      }
+    }
+
+    const enabledAt = Date.now();
+    bb.log.debug(
+      `[copilot.watch] watch-enabled scope=${scopeKey} baseline=${baselineTurnKey ? "captured" : "none"}`,
+    );
+    return {
+      ...(baselineTurnKey ? { baselineTurnKey } : {}),
+      enabledAt,
+    };
+  };
+
   const cancelForScope = async (scopeKey: string, reason = "mode-changed"): Promise<void> => {
     bumpScopeEpoch(scopeKey, reason);
+    bumpModeEpoch(scopeKey);
+    clearRelayRetry(scopeKey);
+    unlinkScopeFromCompanions(scopeKey);
     const jobKey = `${WATCH_JOB_KEY_PREFIX}${scopeKey}`;
     const cancelled = workerRunner.cancelByKey(jobKey, reason);
     if (cancelled) {
@@ -308,6 +826,13 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     } else if (cancelled) {
       await copilotRepo.setChecking(scopeKey, false).catch(() => undefined);
     }
+    await copilotRepo
+      .updateState(scopeKey, (latest) => {
+        if (!latest.watchPendingTurns?.length) return null;
+        const { watchPendingTurns: _drop, ...rest } = latest;
+        return rest;
+      })
+      .catch(() => undefined);
   };
 
   const onLeftThreadActivity = async (threadId: string): Promise<void> => {
@@ -338,8 +863,9 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       thread?: unknown;
       lastAssistantText?: string | null;
     },
-    expectedEpoch?: number,
+    _expectedEpoch?: number,
   ): Promise<void> => {
+    if (disposed) return;
     const thread = asRecord(payload?.thread);
     if (!thread) return;
     const threadId = typeof thread.id === "string" ? thread.id.trim() : "";
@@ -354,273 +880,199 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     const scopeKey = `thread:${threadId}`;
-    const startEpoch = expectedEpoch !== undefined ? expectedEpoch : getScopeEpoch(scopeKey);
-    const isStale = (): boolean => getScopeEpoch(scopeKey) !== startEpoch;
-
+    const startModeEpoch = getModeEpoch(scopeKey);
     await enqueueIdleForScope(scopeKey, async () => {
-      if (isStale()) {
-        bb.log.debug(
-          `[FIX:verify-watch-invalidation] [copilot.watch] skip-stale-idle scope=${scopeKey} stage=pre-read startEpoch=${startEpoch} currentEpoch=${getScopeEpoch(scopeKey)}`,
-        );
-        return;
-      }
-
+      if (disposed || getModeEpoch(scopeKey) !== startModeEpoch) return;
       const state = await copilotRepo.getState(scopeKey);
-      if (isStale()) {
-        bb.log.debug(
-          `[FIX:verify-watch-invalidation] [copilot.watch] skip-stale-idle scope=${scopeKey} stage=after-get-state`,
-        );
-        return;
-      }
-      if (state.mode !== "watch") {
-        bb.log.debug(`[copilot.watch] skip-off scope=${scopeKey} mode=${state.mode}`);
+      if (state.mode !== "watch" || getModeEpoch(scopeKey) !== startModeEpoch) {
+        bb.log.debug(`[copilot.watch] skip-mode scope=${scopeKey} mode=${state.mode}`);
         return;
       }
 
-      const mainCtx = await mainThreadReader.readMainThreadContext(threadId, 6);
-      if (isStale()) {
-        bb.log.debug(
-          `[FIX:verify-watch-invalidation] [copilot.watch] skip-stale-idle scope=${scopeKey} stage=after-read-context`,
-        );
+      const companionThreadId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
+      if (!companionThreadId) {
+        bb.log.debug(`[copilot.watch] skip-no-companion scope=${scopeKey}`);
+        return;
+      }
+      if (companionThreadId === threadId) {
+        bb.log.debug(`[copilot.watch] skip-self-companion scope=${scopeKey}`);
         return;
       }
 
-      const latestTurn = findLatestTurn(mainCtx.messages);
-      if (!latestTurn) {
+      // Check companion existence before queueing; never spawn a new companion in Watch mode.
+      try {
+        const compRow = (await bb.sdk.threads.get({
+          threadId: companionThreadId,
+        })) as unknown as Record<string, unknown>;
+        if (inspectCompanionThreadState(compRow) === "closed") {
+          await dropPendingQueue(scopeKey, "companion-closed");
+          return;
+        }
+      } catch (err) {
+        if (isThreadClosedError(err)) {
+          await dropPendingQueue(scopeKey, "companion-missing");
+          return;
+        }
+        // Transient lookup error — continue queueing so retry can flush when BB recovers.
+      }
+
+      const turn = await readLatestLeftTurn(threadId, payload.lastAssistantText);
+      if (!turn || getModeEpoch(scopeKey) !== startModeEpoch) {
+        if (!turn) bb.log.debug(`[copilot.watch] skip-empty-turn scope=${scopeKey}`);
         return;
       }
 
-      const turnKey = computeTurnKey(latestTurn);
-      bb.log.debug(
-        `[FIX:verify-watch-turn-cursor] [copilot.watch] cursor scope=${scopeKey} source=${latestTurn.replyEventId ? "event" : "text"} turnKey=${turnKey}`,
+      // Anti-loop: never relay a left turn that was itself initiated by the same right companion.
+      if (turn.senderThreadId && turn.senderThreadId === companionThreadId) {
+        bb.log.debug(`[copilot.watch] skip-companion-originated scope=${scopeKey}`);
+        return;
+      }
+
+      const turnKey = computeTurnKey(turn);
+      if (
+        state.watchRelayedTurnKeys?.includes(turnKey) ||
+        state.watchPendingTurns?.some((t) => t.turnKey === turnKey)
+      ) {
+        bb.log.debug(`[copilot.watch] skip-duplicate-turn scope=${scopeKey} turnKey=${turnKey}`);
+        return;
+      }
+
+      if (turn.replyCreatedAt > 0 && state.watchEnabledAt && turn.replyCreatedAt < state.watchEnabledAt) {
+        bb.log.debug(`[copilot.watch] skip-pre-watch-turn scope=${scopeKey} turnKey=${turnKey}`);
+        return;
+      }
+
+      // Item 6: if left agent already sent a direct `bb thread tell` to this companion during this turn, skip relay.
+      const alreadyTold = await hasDirectTellFromLeftToCompanion(
+        threadId,
+        companionThreadId,
+        turn.turnStartedAt,
+        turn.replyCreatedAt,
       );
-      if (state.lastCheckedTurnKey === turnKey) {
-        bb.log.debug(
-          `[FIX:verify-watch-idempotency] [copilot.watch] skip-duplicate-turn scope=${scopeKey} turnKey=${turnKey}`,
-        );
-        return;
-      }
-
-      const prefs = await getPrefs();
-      if (isStale()) {
-        bb.log.debug(
-          `[FIX:verify-watch-invalidation] [copilot.watch] skip-stale-idle scope=${scopeKey} stage=after-get-prefs`,
-        );
-        return;
-      }
-
-      const triple = resolveObserverModelTriple(prefs);
-      if (!triple) {
-        bb.log.debug(`[copilot.watch] no-fast-model scope=${scopeKey}`);
-        return;
-      }
-
-      const threadProjectId =
-        typeof thread.projectId === "string" && thread.projectId.trim() ? thread.projectId : null;
-      const threadEnvId =
-        typeof thread.environmentId === "string" && thread.environmentId.trim()
-          ? thread.environmentId
-          : null;
-      const resolvedCtx =
-        threadProjectId
-          ? { projectId: threadProjectId, environmentId: threadEnvId }
-          : await mainThreadReader.resolveMainThreadContext(threadId);
-      if (!resolvedCtx.projectId) {
-        bb.log.warn(
-          `[copilot.watch] skip-unresolved-project scope=${scopeKey} thread=${threadId}`,
-        );
-        return;
-      }
-      const projectId = resolvedCtx.projectId;
-      const environmentId = resolvedCtx.environmentId ?? threadEnvId;
-
-      if (isStale()) {
-        bb.log.debug(
-          `[FIX:verify-watch-invalidation] [copilot.watch] skip-stale-idle scope=${scopeKey} stage=after-resolve-context`,
-        );
-        return;
-      }
-
-      let skipReason: string | null = null;
-      const claimed = await copilotRepo.updateState(scopeKey, (latest) => {
-        if (isStale()) {
-          skipReason = "stale-epoch";
-          return null;
-        }
-        if (latest.mode !== "watch") {
-          skipReason = `mode-${latest.mode}`;
-          return null;
-        }
-        if (latest.lastCheckedTurnKey === turnKey) {
-          skipReason = "duplicate-turn";
-          return null;
-        }
-        return {
-          ...latest,
-          lastCheckedTurnKey: turnKey,
-          checking: true,
-          checkingSource: "idle",
-        };
-      });
-
-      if (!claimed.updated) {
-        bb.log.debug(
-          `[FIX:verify-watch-invalidation] [copilot.watch] skip-claim scope=${scopeKey} turnKey=${turnKey} reason=${skipReason ?? "unchanged"}`,
-        );
-        return;
-      }
-
-      if (isStale()) {
-        bb.log.debug(
-          `[FIX:verify-watch-invalidation] [copilot.watch] skip-stale-idle scope=${scopeKey} stage=after-claim`,
+      if (alreadyTold) {
+        bb.log.info(
+          `[copilot.watch] skip-direct-tell scope=${scopeKey} companion=${companionThreadId} turnKey=${turnKey}`,
         );
         await copilotRepo
-          .updateState(scopeKey, (cur) => (cur.checking ? { ...cur, checking: false } : null))
+          .updateState(scopeKey, (latest) => ({
+            ...latest,
+            watchRelayedTurnKeys: appendCappedKeys(latest.watchRelayedTurnKeys, [turnKey]),
+          }))
           .catch(() => undefined);
         return;
       }
 
+      if (getModeEpoch(scopeKey) !== startModeEpoch) return;
+
+      const prefs = await getPrefs().catch(() => null);
       const locale = resolveWatchLocale(
-        prefs,
-        `${latestTurn.ownerMessage}\n${latestTurn.agentReply}`,
+        prefs ?? ({ uiLocale: "auto" } as ProfiPrefs),
+        `${turn.ownerMessage}\n${turn.agentReply}`,
       );
-      const prompt = buildWatchIdlePrompt({
-        ownerMessage: latestTurn.ownerMessage,
-        agentReply: latestTurn.agentReply,
-        recentHints: claimed.state.seenFingerprints,
-        locale,
+      const clippedReply = truncateWatchReply(turn.agentReply, locale);
+      const pendingTurn: WatchPendingTurn = {
+        turnKey,
+        ownerMessage: turn.ownerMessage,
+        agentReply: clippedReply.text,
+        ...(clippedReply.truncated ? { replyTruncated: true } : {}),
+        ...(turn.turnStartedAt > 0 ? { turnStartedAt: turn.turnStartedAt } : {}),
+        ...(turn.replyCreatedAt > 0 ? { replyCreatedAt: turn.replyCreatedAt } : {}),
+        capturedAt: Date.now(),
+      };
+
+      const queuedRes = await copilotRepo.updateState(scopeKey, (latest) => {
+        if (latest.mode !== "watch" || getModeEpoch(scopeKey) !== startModeEpoch) return null;
+        if (
+          latest.watchRelayedTurnKeys?.includes(turnKey) ||
+          latest.watchPendingTurns?.some((t) => t.turnKey === turnKey)
+        ) {
+          return null;
+        }
+        const combined = [...(latest.watchPendingTurns ?? []), pendingTurn];
+        const capped =
+          combined.length > MAX_WATCH_PENDING_TURNS
+            ? combined.slice(-MAX_WATCH_PENDING_TURNS)
+            : combined;
+        return {
+          ...latest,
+          watchPendingTurns: capped,
+        };
       });
 
-      const jobKey = `${WATCH_JOB_KEY_PREFIX}${scopeKey}`;
-      bb.log.debug(
-        `[FIX:verify-watch-turn-cursor] [copilot.watch] spawn-idle scope=${scopeKey} model=${triple.providerId}/${triple.model} turnKey=${turnKey}`,
-      );
-
-      supersedePendingDraftForIdle(scopeKey, claimed.state, turnKey);
-
-      try {
-        await workerRunner.spawn({
-          jobKey,
-          replaceExisting: true,
-          projectId,
-          environmentId,
-          lifecycleOwnerThreadId: threadId,
-          providerId: triple.providerId,
-          model: triple.model,
-          reasoningLevel: triple.reasoningLevel,
-          title: `${WATCH_WORKER_TITLE_PREFIX}${scopeKey.slice(-16)}`,
-          pluginMetadata: {
-            role: "profi-copilot-watcher",
-            scopeKey,
-            mainThreadId: threadId,
-          },
-          prompt,
-          timeoutMs: WATCH_WORKER_TIMEOUT_MS,
-          onSuccess: async (lastAssistantText) => {
-            try {
-              if (isStale()) {
-                bb.log.debug(
-                  `[FIX:verify-watch-invalidation] [copilot.watch] discard-stale-result scope=${scopeKey} turnKey=${turnKey}`,
-                );
-                if (!workerRunner.hasJobKey(jobKey)) {
-                  await copilotRepo.setChecking(scopeKey, false).catch(() => undefined);
-                }
-                return;
-              }
-
-              const decision = parseWatchWorkerOutput(lastAssistantText ?? "");
-              if (decision.action === "silent") {
-                bb.log.debug(
-                  `[FIX:verify-watch-private-draft-logging] [copilot.watch] hint-silent scope=${scopeKey} reason=${decision.reason ?? "ok"}`,
-                );
-                await copilotRepo.updateState(scopeKey, (latest) => {
-                  const hasStaleHint =
-                    !isStale() &&
-                    latest.activeHint !== null &&
-                    latest.activeHint.turnKey !== turnKey;
-                  if (!latest.checking && !hasStaleHint) return null;
-                  return {
-                    ...latest,
-                    ...(hasStaleHint ? { activeHint: null } : {}),
-                    checking: false,
-                  };
-                });
-                return;
-              }
-
-              const fingerprint = buildHintFingerprint(decision.kind, decision.message);
-              let emitted = false;
-              let duplicate = false;
-
-              await copilotRepo.updateState(scopeKey, (latest) => {
-                if (isStale() || latest.mode !== "watch") {
-                  return latest.checking ? { ...latest, checking: false } : null;
-                }
-                if (isRepeatedHint(latest.seenFingerprints, fingerprint)) {
-                  duplicate = true;
-                  const hasStaleHint =
-                    latest.activeHint !== null && latest.activeHint.turnKey !== turnKey;
-                  if (!latest.checking && !hasStaleHint) return null;
-                  return {
-                    ...latest,
-                    ...(hasStaleHint ? { activeHint: null } : {}),
-                    checking: false,
-                  };
-                }
-                const hint: CopilotHint = {
-                  id: `hint_${randomUUID().replace(/-/g, "").slice(0, 10)}`,
-                  kind: decision.kind,
-                  message: decision.message,
-                  ...(decision.suggestedPrompt ? { suggestedPrompt: decision.suggestedPrompt } : {}),
-                  fingerprint,
-                  createdAt: Date.now(),
-                  source: "idle",
-                  turnKey,
-                };
-                emitted = true;
-                return {
-                  ...latest,
-                  activeHint: hint,
-                  seenFingerprints: [...latest.seenFingerprints, fingerprint],
-                  checking: false,
-                };
-              });
-
-              if (duplicate) {
-                bb.log.debug(
-                  `[copilot.watch] hint-duplicate-suppressed scope=${scopeKey} kind=${decision.kind}`,
-                );
-              } else if (emitted) {
-                bb.log.info(
-                  `[copilot.watch] hint-emitted scope=${scopeKey} kind=${decision.kind} source=idle`,
-                );
-              }
-            } catch (err) {
-              bb.log.warn(
-                `[copilot.watch] finalize-error scope=${scopeKey} code=${toSafeWatchErrorCode(err, "finalize_error")}`,
-              );
-              if (!workerRunner.hasJobKey(jobKey)) {
-                await copilotRepo.setChecking(scopeKey, false).catch(() => undefined);
-              }
-            }
-          },
-          onError: async (reason) => {
-            const safeCode = toSafeWatchErrorCode(reason, "provider_error");
-            bb.log.warn(`[copilot.watch] worker-error scope=${scopeKey} code=${safeCode}`);
-            if (!workerRunner.hasJobKey(jobKey)) {
-              await copilotRepo.setChecking(scopeKey, false).catch(() => undefined);
-            }
-          },
-        });
-      } catch (err) {
-        bb.log.warn(
-          `[FIX:verify-watch-turn-cursor] [copilot.watch] spawn-error scope=${scopeKey} turnKey=${turnKey} code=${toSafeWatchErrorCode(err, "spawn_error")}`,
-        );
-        if (!workerRunner.hasJobKey(jobKey)) {
-          await copilotRepo.setChecking(scopeKey, false).catch(() => undefined);
-        }
-      }
+      if (!queuedRes.updated || getModeEpoch(scopeKey) !== startModeEpoch) return;
+      linkCompanionScope(companionThreadId, scopeKey);
+      await flushPendingTurns(scopeKey, companionThreadId);
     });
+  };
+
+  const onCompanionThreadSettled = async (companionThreadId: string): Promise<void> => {
+    if (disposed || !companionThreadId) return;
+    if (restorePromise) await restorePromise.catch(() => undefined);
+    const scopes = companionToScopes.get(companionThreadId);
+    if (!scopes || scopes.size === 0) return;
+    for (const scopeKey of [...scopes]) {
+      await flushPendingTurns(scopeKey, companionThreadId);
+    }
+  };
+
+  const onCompanionThreadClosed = async (companionThreadId: string): Promise<void> => {
+    if (!companionThreadId) return;
+    if (restorePromise) await restorePromise.catch(() => undefined);
+    const scopes = companionToScopes.get(companionThreadId);
+    if (!scopes || scopes.size === 0) return;
+    companionToScopes.delete(companionThreadId);
+    for (const scopeKey of [...scopes]) {
+      await dropPendingQueue(scopeKey, "companion-closed-event");
+    }
+  };
+
+  const onDirectTellObserved: WatchObserverService["onDirectTellObserved"] = (entry) => {
+    if (!entry?.threadId || !entry?.senderThreadId) return;
+    if (entry.originPluginId === bb.pluginId) return;
+    const pairKey = `${entry.senderThreadId}:${entry.threadId}`;
+    const ts =
+      typeof entry.createdAt === "number" && Number.isFinite(entry.createdAt)
+        ? entry.createdAt
+        : Date.now();
+    const key = `live:${pairKey}:${entry.id ?? ts}`;
+    let list = directTellEntries.get(pairKey);
+    if (!list) {
+      list = [];
+      directTellEntries.set(pairKey, list);
+    }
+    if (!list.some((item) => item.key === key)) {
+      list.push({ createdAt: ts, key });
+      if (list.length > 20) list.splice(0, list.length - 20);
+    }
+    if (directTellEntries.size > 500) {
+      const oldest = directTellEntries.keys().next().value;
+      if (oldest !== undefined) directTellEntries.delete(oldest);
+    }
+  };
+
+  const restorePendingRelays = async (): Promise<void> => {
+    if (disposed) return;
+    const run = (async () => {
+      try {
+        const scopes = await copilotRepo.listStateScopes();
+        for (const scopeKey of scopes) {
+          if (disposed) return;
+          const state = await copilotRepo.getState(scopeKey).catch(() => null);
+          if (!state || state.mode !== "watch" || !state.watchPendingTurns?.length) continue;
+          const companionId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
+          if (!companionId) {
+            await dropPendingQueue(scopeKey, "restore-no-companion");
+            continue;
+          }
+          linkCompanionScope(companionId, scopeKey);
+          void flushPendingTurns(scopeKey, companionId);
+        }
+      } catch {
+        bb.log.warn("[copilot.watch] restore-pending-relays-failed");
+      }
+    })();
+    restorePromise = run;
+    await run;
   };
 
   const checkDraft = async (input: WatchDraftCheckInput): Promise<WatchDraftCheckResult> => {
@@ -666,7 +1118,6 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         return { ok: false, outcome: "error", state: latest, error: "cancelled" };
       }
     } else if (cancelledPrev) {
-      // The displaced idle worker cannot release its own flag if draft preparation is cancelled.
       await copilotRepo.setChecking(scopeKey, false).catch(() => undefined);
     }
 
@@ -693,7 +1144,6 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       return { ok: false, outcome: "error", state: initialState, error: "no-fast-model" };
     }
 
-    // Don't persist a busy draft until all fallible preparation has finished.
     const log = `[FIX:verify-watch-draft-preparation-stuck-checking] [copilot.watch] scope=${scopeKey}`;
     bb.log.debug(`${log} prepare-draft`);
     let projectId: string;
@@ -733,7 +1183,6 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
 
     const marked = await copilotRepo.updateState(scopeKey, (latest) => {
       if (isDraftStale() || latest.mode !== "watch") return null;
-      // A replacement check owns the draft feedback, even if it ends silently.
       return {
         ...latest,
         activeHint: latest.activeHint?.source === "draft-check" ? null : latest.activeHint,
@@ -769,7 +1218,6 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         resolve(result);
       };
 
-      // Cancellation owns this request's snapshot even if storage fails or a new draft takes over.
       const cancel = (error: string, state?: CopilotState): void => {
         finish({
           ok: false,
@@ -933,11 +1381,28 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     });
   };
 
+  const dispose = () => {
+    disposed = true;
+    for (const entry of relayBackoffs.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    relayBackoffs.clear();
+    companionToScopes.clear();
+    directTellEntries.clear();
+    consumedTellKeys.clear();
+  };
+
   return {
     captureScopeEpoch,
+    prepareWatchBaseline,
     onLeftThreadIdle,
+    onCompanionThreadSettled,
+    onCompanionThreadClosed,
+    onDirectTellObserved,
+    restorePendingRelays,
     onLeftThreadActivity,
     cancelForScope,
     checkDraft,
+    dispose,
   };
 }

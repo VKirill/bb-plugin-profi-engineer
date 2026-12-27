@@ -273,6 +273,16 @@ const leadCycleStateSchema = z.object({
   updatedAt: z.number(),
 });
 
+const watchPendingTurnSchema = z.object({
+  turnKey: z.string(),
+  ownerMessage: z.string(),
+  agentReply: z.string(),
+  replyTruncated: z.boolean().optional(),
+  turnStartedAt: z.number().optional(),
+  replyCreatedAt: z.number().optional(),
+  capturedAt: z.number(),
+});
+
 const copilotStateSchema = z.object({
   scopeKey: z.string(),
   mode: copilotModeSchema,
@@ -281,6 +291,9 @@ const copilotStateSchema = z.object({
   lastCheckedTurnKey: z.string().optional(),
   checking: z.boolean().optional(),
   checkingSource: copilotHintSchema.shape.source.optional(),
+  watchPendingTurns: z.array(watchPendingTurnSchema).optional(),
+  watchRelayedTurnKeys: z.array(z.string()).optional(),
+  watchEnabledAt: z.number().optional(),
   leadCycle: leadCycleStateSchema.optional(),
   proposals: z.array(copilotProposalSchema).optional(),
   aifChatAvailable: z.boolean().optional(),

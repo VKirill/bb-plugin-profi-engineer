@@ -2831,13 +2831,25 @@
   color: #a5b4fc;
 }
 
+.pe-copilot-watch-hint {
+  font-size: 11px;
+  color: var(--pe-muted, #94a3b8);
+  line-height: 1.3;
+}
+
 .pe-copilot-error {
   font-size: 11px;
   color: #ef4444;
   line-height: 1.3;
 }
 
-.dark .pe-copilot-error {
+.dark .pe-copilot-watch-hint {
+  font-size: 11px;
+  color: var(--pe-muted, #94a3b8);
+  line-height: 1.3;
+}
+
+.pe-copilot-error {
   color: #f87171;
 }
 
@@ -2921,12 +2933,40 @@
   flex-shrink: 0;
 }
 
+.pe-watch-banner-hint.kind-neutral {
+  border-color: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.pe-watch-kind-pill.kind-neutral {
+  background: rgba(148, 163, 184, 0.2);
+  color: #475569;
+}
+
+.dark .pe-watch-kind-pill.kind-neutral {
+  color: #cbd5e1;
+}
+
 .pe-watch-kind-pill.kind-risk {
   background: rgba(239, 68, 68, 0.16);
   color: #dc2626;
 }
 
-.dark .pe-watch-kind-pill.kind-risk {
+.dark .pe-watch-banner-hint.kind-neutral {
+  border-color: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.pe-watch-kind-pill.kind-neutral {
+  background: rgba(148, 163, 184, 0.2);
+  color: #475569;
+}
+
+.dark .pe-watch-kind-pill.kind-neutral {
+  color: #cbd5e1;
+}
+
+.pe-watch-kind-pill.kind-risk {
   color: #f87171;
 }
 

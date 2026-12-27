@@ -187,6 +187,7 @@ export default async function plugin(bb: BbPluginApi) {
   const watchObserver = createWatchObserverService({
     bb,
     copilotRepo,
+    companionRepo,
     workerRunner,
     mainThreadReader,
     getPrefs: () => readPrefs(),
@@ -221,6 +222,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(() => {
     bb.log.debug("[server] Disposing unified background worker runner");
+    watchObserver.dispose();
     promptAutofill.dispose();
     workerRunner.dispose();
     inFlightBriefScopes.clear();
@@ -701,8 +703,10 @@ export default async function plugin(bb: BbPluginApi) {
           payload.thread.id,
           payload.lastAssistantText ?? null,
         );
-        if (handledByLead) return;
-        await watchObserver.onLeftThreadIdle(payload, watchEpoch);
+        if (!handledByLead) {
+          await watchObserver.onLeftThreadIdle(payload, watchEpoch);
+        }
+        await watchObserver.onCompanionThreadSettled(payload.thread.id);
       })();
     });
     bb.events.on("thread.failed", (payload) => {
@@ -715,6 +719,7 @@ export default async function plugin(bb: BbPluginApi) {
           await workerRunner.handleThreadFailed(payload.thread.id, errorMessage);
         } else {
           await leadOrchestrator.onTrackedThreadFailed(payload.thread.id, errorMessage);
+          await watchObserver.onCompanionThreadSettled(payload.thread.id);
         }
       })();
     });
@@ -729,9 +734,15 @@ export default async function plugin(bb: BbPluginApi) {
         void cancelWatchOnActivity(threadId);
       }
     });
+    bb.events.on("message.queued", (payload) => {
+      if (payload?.entry) {
+        watchObserver.onDirectTellObserved(payload.entry);
+      }
+    });
     bb.events.on("message.dispatched", (payload) => {
       const threadId = payload?.entry?.threadId;
       if (typeof threadId === "string" && threadId) {
+        watchObserver.onDirectTellObserved(payload.entry);
         copilotModeService.onQueueEntrySettled(threadId, payload.entry.id);
         void leadOrchestrator.onQueuedMessage(threadId, payload.entry.id, "dispatched");
         void cancelWatchOnActivity(threadId);
@@ -748,6 +759,7 @@ export default async function plugin(bb: BbPluginApi) {
           await workerRunner.handleThreadFailed(threadId, "cancelled");
         }
         await cancelWatchOnActivity(threadId);
+        await watchObserver.onCompanionThreadClosed(threadId);
         await leadOrchestrator.onTrackedThreadClosed(threadId, reason);
       })();
     };
@@ -2685,4 +2697,5 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Recovered messages can start a companion turn; register its tools and instructions first.
   void leadOrchestrator.deliverRecoveredSummaries();
+  void watchObserver.restorePendingRelays();
 }

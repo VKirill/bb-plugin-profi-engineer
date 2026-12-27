@@ -2,6 +2,8 @@ export {
   COPILOT_MODE_PREFIX,
   COPILOT_STATE_PREFIX,
   MAX_SEEN_HINT_FINGERPRINTS,
+  MAX_WATCH_PENDING_TURNS,
+  MAX_WATCH_RELAYED_TURN_KEYS,
   type CopilotHint,
   type CopilotHintKind,
   type CopilotMode,
@@ -13,6 +15,7 @@ export {
   type LeadStage,
   type ObserverModelTriple,
   type WatchDraftCheckOutcome,
+  type WatchPendingTurn,
   type WatchSilentReason,
   type WatchWorkerDecision,
 } from "./models/types.ts";
@@ -35,12 +38,19 @@ export {
 } from "./models/mode-state.ts";
 
 export {
+  MAX_WATCH_AGENT_REPLY_CHARS,
+  MAX_WATCH_OWNER_MSG_CHARS,
   buildWatchDraftCheckPrompt,
   buildWatchIdlePrompt,
+  buildWatchRelayMessage,
   buildWatchWorkerInstructions,
+  truncateWatchReply,
+  truncateWatchText,
+  type BuiltWatchRelayMessage,
   type WatchDraftCheckPromptInput,
   type WatchDraftMessage,
   type WatchIdlePromptInput,
+  type WatchRelayMessagePart,
 } from "./models/watch-prompts.ts";
 
 export {

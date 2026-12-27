@@ -65,6 +65,16 @@ export interface LeadCycleState {
   updatedAt: number;
 }
 
+export interface WatchPendingTurn {
+  turnKey: string;
+  ownerMessage: string;
+  agentReply: string;
+  replyTruncated?: boolean;
+  turnStartedAt?: number;
+  replyCreatedAt?: number;
+  capturedAt: number;
+}
+
 export interface CopilotState {
   scopeKey: string;
   mode: CopilotMode;
@@ -73,6 +83,9 @@ export interface CopilotState {
   lastCheckedTurnKey?: string;
   checking?: boolean;
   checkingSource?: CopilotHint["source"];
+  watchPendingTurns?: WatchPendingTurn[];
+  watchRelayedTurnKeys?: string[];
+  watchEnabledAt?: number;
   leadCycle?: LeadCycleState;
   proposals?: CopilotProposal[];
   aifChatAvailable?: boolean;
@@ -104,3 +117,5 @@ export interface ObserverModelTriple {
 export const COPILOT_MODE_PREFIX = "copilot:mode:";
 export const COPILOT_STATE_PREFIX = "copilot:state:";
 export const MAX_SEEN_HINT_FINGERPRINTS = 30;
+export const MAX_WATCH_PENDING_TURNS = 20;
+export const MAX_WATCH_RELAYED_TURN_KEYS = 30;

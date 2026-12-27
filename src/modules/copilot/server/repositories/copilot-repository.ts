@@ -6,6 +6,7 @@ import {
   COPILOT_MODE_PREFIX,
   COPILOT_STATE_PREFIX,
   MAX_SEEN_HINT_FINGERPRINTS,
+  MAX_WATCH_RELAYED_TURN_KEYS,
   type CopilotMode,
   type CopilotProposal,
   type CopilotState,
@@ -63,13 +64,18 @@ export interface CopilotRepository {
   saveActivation(receipt: ActivationReceipt): Promise<void>;
   removeActivation(receipt: ActivationReceipt): Promise<void>;
   getActiveLeadCycle(scopeKey: string): LeadCycleState | null;
+  listStateScopes(): Promise<string[]>;
   getState(scopeKey: string): Promise<CopilotState>;
   restoreLeadState(scopes?: readonly string[], startup?: boolean): Promise<{
     proposals: CopilotProposal[];
     retiredHandoffTargets: string[];
     failedScopes: string[];
   }>;
-  setMode(scopeKey: string, mode: CopilotMode): Promise<CopilotState>;
+  setMode(
+    scopeKey: string,
+    mode: CopilotMode,
+    options?: { watchBaseline?: { baselineTurnKey?: string | null; enabledAt: number } },
+  ): Promise<CopilotState>;
   saveState(state: CopilotState): Promise<CopilotState>;
   updateState(
     scopeKey: string,
@@ -316,11 +322,15 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
     return normalized;
   };
 
-  const setMode = (scopeKey: string, mode: CopilotMode): Promise<CopilotState> =>
+  const setMode = (
+    scopeKey: string,
+    mode: CopilotMode,
+    options?: { watchBaseline?: { baselineTurnKey?: string | null; enabledAt: number } },
+  ): Promise<CopilotState> =>
     withScopeLock(scopeKey, async () => {
       const nextMode = normalizeCopilotMode(mode);
       const current = await getState(scopeKey);
-      const next: CopilotState = {
+      const base: CopilotState = {
         ...current,
         mode: nextMode,
         ...(nextMode === "off" ? { activeHint: null, checking: false } : {}),
@@ -329,7 +339,27 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
           : {}),
         updatedAt: Date.now(),
       };
-      return persistState(next, true);
+      if (nextMode !== "watch") {
+        delete base.watchPendingTurns;
+      } else if (options?.watchBaseline) {
+        delete base.watchPendingTurns;
+        if (base.activeHint?.source === "idle") {
+          base.activeHint = null;
+        }
+        base.watchEnabledAt = options.watchBaseline.enabledAt;
+        const baselineKey = options.watchBaseline.baselineTurnKey?.trim();
+        if (baselineKey) {
+          const nextKeys = [...(current.watchRelayedTurnKeys ?? [])];
+          const existingIdx = nextKeys.indexOf(baselineKey);
+          if (existingIdx >= 0) nextKeys.splice(existingIdx, 1);
+          nextKeys.push(baselineKey);
+          base.watchRelayedTurnKeys =
+            nextKeys.length > MAX_WATCH_RELAYED_TURN_KEYS
+              ? nextKeys.slice(-MAX_WATCH_RELAYED_TURN_KEYS)
+              : nextKeys;
+        }
+      }
+      return persistState(base, true);
     });
 
   const saveState = (state: CopilotState): Promise<CopilotState> =>
@@ -433,6 +463,7 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
     saveActivation: (receipt) => bb.storage.kv.set(activationKey(receipt), receipt),
     removeActivation: async (receipt) => { await bb.storage.kv.delete(activationKey(receipt)); },
     getActiveLeadCycle: (scopeKey) => activeLeadCycles.get(scopeKey) ?? null,
+    listStateScopes: listLeadScopes,
     getState,
     restoreLeadState,
     setMode,

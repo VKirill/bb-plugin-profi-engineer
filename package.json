@@ -57,7 +57,7 @@
   "author": "Kirill Vechkasov",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/*.test.ts",
+    "test": "node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts",
     "build": "npm run typecheck && npm test && bb plugin build ."
   }
 }

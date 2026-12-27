@@ -1,5 +1,7 @@
 import {
   MAX_SEEN_HINT_FINGERPRINTS,
+  MAX_WATCH_PENDING_TURNS,
+  MAX_WATCH_RELAYED_TURN_KEYS,
   type CopilotHint,
   type CopilotHintKind,
   type CopilotMode,
@@ -10,6 +12,7 @@ import {
   type LeadCycleState,
   type LeadStage,
   type ObserverModelTriple,
+  type WatchPendingTurn,
   type WatchSilentReason,
   type WatchWorkerDecision,
 } from "./types.ts";
@@ -207,6 +210,26 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
   };
 }
 
+function normalizeWatchPendingTurn(raw: unknown): WatchPendingTurn | null {
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const turnKey = asNonEmptyString(rec.turnKey);
+  const agentReply = typeof rec.agentReply === "string" ? rec.agentReply.trim() : "";
+  const ownerMessage = typeof rec.ownerMessage === "string" ? rec.ownerMessage.trim() : "";
+  if (!turnKey || !agentReply) return null;
+  const turnStartedAt = asFiniteNumber(rec.turnStartedAt, 0);
+  const replyCreatedAt = asFiniteNumber(rec.replyCreatedAt, 0);
+  return {
+    turnKey,
+    ownerMessage,
+    agentReply,
+    ...(rec.replyTruncated === true ? { replyTruncated: true } : {}),
+    ...(turnStartedAt > 0 ? { turnStartedAt } : {}),
+    ...(replyCreatedAt > 0 ? { replyCreatedAt } : {}),
+    capturedAt: asFiniteNumber(rec.capturedAt, 0),
+  };
+}
+
 export function normalizeCopilotState(
   scopeKey: string,
   raw: unknown,
@@ -229,6 +252,40 @@ export function normalizeCopilotState(
     seenFingerprints.length > MAX_SEEN_HINT_FINGERPRINTS
       ? seenFingerprints.slice(-MAX_SEEN_HINT_FINGERPRINTS)
       : seenFingerprints;
+
+  const watchPendingTurns: WatchPendingTurn[] = [];
+  if (Array.isArray(rec.watchPendingTurns)) {
+    const seenKeys = new Set<string>();
+    for (const rawTurn of rec.watchPendingTurns) {
+      const norm = normalizeWatchPendingTurn(rawTurn);
+      if (!norm || seenKeys.has(norm.turnKey)) continue;
+      seenKeys.add(norm.turnKey);
+      watchPendingTurns.push(norm);
+    }
+  }
+  const cappedPendingTurns =
+    watchPendingTurns.length > MAX_WATCH_PENDING_TURNS
+      ? watchPendingTurns.slice(-MAX_WATCH_PENDING_TURNS)
+      : watchPendingTurns;
+
+  const watchRelayedTurnKeys: string[] = [];
+  if (Array.isArray(rec.watchRelayedTurnKeys)) {
+    for (const rawKey of rec.watchRelayedTurnKeys) {
+      const key = asNonEmptyString(rawKey);
+      if (key && !watchRelayedTurnKeys.includes(key)) {
+        watchRelayedTurnKeys.push(key);
+      }
+    }
+  }
+  const cappedRelayedKeys =
+    watchRelayedTurnKeys.length > MAX_WATCH_RELAYED_TURN_KEYS
+      ? watchRelayedTurnKeys.slice(-MAX_WATCH_RELAYED_TURN_KEYS)
+      : watchRelayedTurnKeys;
+
+  const watchEnabledAt =
+    typeof rec.watchEnabledAt === "number" && Number.isFinite(rec.watchEnabledAt) && rec.watchEnabledAt > 0
+      ? rec.watchEnabledAt
+      : undefined;
 
   const lastCheckedTurnKey = asNonEmptyString(rec.lastCheckedTurnKey);
   const checking = typeof rec.checking === "boolean" ? rec.checking : undefined;
@@ -256,6 +313,9 @@ export function normalizeCopilotState(
     ...(checking && (rec.checkingSource === "idle" || rec.checkingSource === "draft-check")
       ? { checkingSource: rec.checkingSource }
       : {}),
+    ...(cappedPendingTurns.length > 0 ? { watchPendingTurns: cappedPendingTurns } : {}),
+    ...(cappedRelayedKeys.length > 0 ? { watchRelayedTurnKeys: cappedRelayedKeys } : {}),
+    ...(watchEnabledAt !== undefined ? { watchEnabledAt } : {}),
     ...(leadCycle ? { leadCycle } : {}),
     ...(proposals !== undefined ? { proposals } : {}),
     ...(aifChatAvailable !== undefined ? { aifChatAvailable } : {}),
@@ -460,7 +520,7 @@ export function resolveDraftBoundValue<T>(
   return matchesCheckedDraft(bound.draftText, currentDraftText) ? bound.value : null;
 }
 
-// A persisted hint alone is not evidence that this composer checked this draft.
+// Automatic idle banners were replaced by right-chat Watch relay; show only on-click draft-check hints.
 export function visibleWatchHint(
   hint: CopilotHint | null,
   binding: DraftBoundValue<string> | null,
@@ -468,8 +528,8 @@ export function visibleWatchHint(
   optimisticallyDismissedHintId?: string | null,
 ): CopilotHint | null {
   if (!hint) return null;
+  if (hint.source !== "draft-check") return null;
   if (optimisticallyDismissedHintId && hint.id === optimisticallyDismissedHintId) return null;
-  if (hint.source !== "draft-check") return hint;
   return resolveDraftBoundValue(binding, text) === hint.id ? hint : null;
 }
 

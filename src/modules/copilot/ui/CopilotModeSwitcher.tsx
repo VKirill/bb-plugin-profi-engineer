@@ -11,6 +11,7 @@ import type { CopilotMode } from "../models/types";
 export interface CopilotModeSwitcherProps {
   scopeKey: string;
   mainThreadId: string;
+  hasCompanion?: boolean;
 }
 
 const MODES: readonly { id: CopilotMode; labelKey: I18nKey; hintKey: I18nKey }[] = [
@@ -19,7 +20,11 @@ const MODES: readonly { id: CopilotMode; labelKey: I18nKey; hintKey: I18nKey }[]
   { id: "lead", labelKey: "copilot.mode.lead", hintKey: "copilot.mode.hint.lead" },
 ];
 
-export function CopilotModeSwitcher({ scopeKey, mainThreadId }: CopilotModeSwitcherProps) {
+export function CopilotModeSwitcher({
+  scopeKey,
+  mainThreadId,
+  hasCompanion,
+}: CopilotModeSwitcherProps) {
   const rpc = useRpc<typeof rpcContract>();
   const { tr } = useProfiLocale();
 
@@ -93,6 +98,11 @@ export function CopilotModeSwitcher({ scopeKey, mainThreadId }: CopilotModeSwitc
           );
         })}
       </div>
+      {activeMode === "watch" && hasCompanion === false && !errorMsg && (
+        <span className="pe-copilot-watch-hint" role="note">
+          {tr("copilot.watch.openRightChatHint")}
+        </span>
+      )}
       {errorMsg && (
         <span className="pe-copilot-error" role="alert">
           {errorMsg}

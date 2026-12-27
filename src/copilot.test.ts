@@ -1283,13 +1283,15 @@ test("server.ts integration: mode off (default) spawns zero workers on left thre
   }
 });
 
-test("server.ts integration: mode watch spawns at most one worker per left reply, deduplicates same-turn idle, and never sends to left thread", async () => {
+test("server.ts integration: mode watch relays at most once per left reply to linked right chat, deduplicates same-turn idle, and never sends to left thread", async () => {
   const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
     },
-    eventsByThread: {
-      thr_main: makeTurnEvents([{ user: "Deploy app", assistant: "Pushed directly to main without tests." }]),
+    metadata: {
+      thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
     },
   });
 
@@ -1299,64 +1301,41 @@ test("server.ts integration: mode watch spawns at most one worker per left reply
       copilotProviderId: "antigravity-pool",
       copilotModel: "gemini-4-hydrogen",
       copilotReasoningLevel: "low",
+      uiLocale: "ru",
     });
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
 
-    // First idle for turn 1 -> spawns exactly one Watch worker
+    // Turn 1 finishes after Watch is enabled -> relays exactly once to linked right companion
+    host.eventsByThread.thr_main = makeTurnEvents([
+      { user: "Deploy app", assistant: "Pushed directly to main without tests." },
+    ]);
     await host.emitEvent("thread.idle", {
       thread: host.threads.thr_main,
       lastAssistantText: "Pushed directly to main without tests.",
     });
-    await waitForCondition(() => host.spawnCalls.length === 1);
+    await waitForCondition(() => host.sentCalls.length === 1);
 
-    assert.equal(host.spawnCalls[0].visibility, "hidden");
-    assert.equal(host.spawnCalls[0].lifecycleOwnerThreadId, "thr_main");
-    assert.deepEqual(host.spawnCalls[0].pluginMetadata, {
-      role: "profi-copilot-watcher",
-      scopeKey: "thread:thr_main",
-      mainThreadId: "thr_main",
-    });
+    assert.equal(host.spawnCalls.length, 0, "Watch idle relay must not spawn a fast observer worker");
+    assert.equal(host.sentCalls[0].threadId, "thr_comp");
+    assert.equal(host.sentCalls[0].originPluginId, "profi-engineer");
+    assert.equal("senderThreadId" in host.sentCalls[0], false, "Must not set senderThreadId to avoid tell loop");
+    const input = host.sentCalls[0].input as Array<Record<string, unknown>>;
+    assert.equal(input.length, 2);
+    assert.equal(input[0].type, "text");
+    assert.equal(input[1].visibility, "agent-only");
+    assert.ok(String(input[1].text).includes("Pushed directly to main without tests."));
 
-    // Verify watcher worker agent configuration uses watch instructions with no tools/skills
-    const configure = host.getConfigure();
-    assert.ok(configure);
-    const workerConfig = (await configure({
-      pluginMetadata: host.metadata.thr_watch_1,
-    })) as { instructions?: string; tools?: unknown[]; skills?: unknown[] };
-    assert.equal(workerConfig.instructions, buildWatchWorkerInstructions());
-    assert.deepEqual(workerConfig.tools, []);
-    assert.deepEqual(workerConfig.skills, []);
-
-    // Duplicate idle for the exact same turn -> ZERO extra workers
+    // Duplicate idle for the exact same turn -> ZERO extra sends
     await host.emitEvent("thread.idle", {
       thread: host.threads.thr_main,
       lastAssistantText: "Pushed directly to main without tests.",
     });
     await delay(25);
-    assert.equal(host.spawnCalls.length, 1);
-
-    // Complete worker -> activeHint saved, worker deleted, zero threads.send on left thread
-    await host.emitEvent("thread.idle", {
-      thread: host.threads.thr_watch_1,
-      lastAssistantText: JSON.stringify({
-        action: "hint",
-        kind: "risk",
-        message: "Tests were skipped before pushing to main.",
-        suggestedPrompt: "Run npm test and verify the build on main.",
-      }),
-    });
-    await waitForCondition(async () => {
-      const st = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
-      return st.activeHint !== null && st.checking === false;
-    });
+    assert.equal(host.sentCalls.length, 1);
 
     const state = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
-    assert.equal(state.activeHint?.kind, "risk");
-    assert.equal(state.activeHint?.source, "idle");
-    assert.equal(state.activeHint?.message, "Tests were skipped before pushing to main.");
-    assert.equal(state.activeHint?.suggestedPrompt, "Run npm test and verify the build on main.");
-    assert.ok(host.deletedThreadIds.includes("thr_watch_1"));
-    assert.equal(host.sentCalls.length, 0);
+    assert.equal(state.activeHint, null, "Watch idle relay must not emit legacy Risk/Correction/Tip banner");
+    assert.ok(host.sentCalls.every((c) => c.threadId !== "thr_main"), "Must never send to left thread");
   } finally {
     host.cleanup();
   }
@@ -1410,7 +1389,7 @@ test("server.ts integration: hidden threads, Profi companions, and background wo
   }
 });
 
-test("server.ts integration: message.dispatched and thread.active cancel in-flight Watch check, delete worker, and discard late idle results", async () => {
+test("server.ts integration: message.dispatched and thread.active cancel in-flight Watch draft check, delete worker, and discard late idle results", async () => {
   const host = createWatchMockBb({
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
@@ -1429,11 +1408,18 @@ test("server.ts integration: message.dispatched and thread.active cancel in-flig
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
 
     // 1. Cancel via message.dispatched
-    await host.emitEvent("thread.idle", { thread: host.threads.thr_main, lastAssistantText: "Reply 1" });
+    const check1 = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Draft 1",
+    }) as Promise<WatchDraftCheckResult>;
     await waitForCondition(() => host.spawnCalls.length === 1);
 
     await host.emitEvent("message.dispatched", { entry: { threadId: "thr_main" } });
     await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_1"));
+    const res1 = await check1;
+    assert.equal(res1.ok, false);
+    assert.equal(res1.error, "cancelled");
 
     // Late idle from cancelled worker 1 must be discarded
     await host.emitEvent("thread.idle", {
@@ -1450,16 +1436,19 @@ test("server.ts integration: message.dispatched and thread.active cancel in-flig
     assert.equal(state.activeHint, null);
     assert.equal(state.checking, false);
 
-    // 2. Cancel via thread.active on turn 2
-    host.eventsByThread.thr_main = makeTurnEvents([
-      { user: "Turn 1", assistant: "Reply 1" },
-      { user: "Turn 2", assistant: "Reply 2" },
-    ]);
-    await host.emitEvent("thread.idle", { thread: host.threads.thr_main, lastAssistantText: "Reply 2" });
+    // 2. Cancel via thread.active on second draft check
+    const check2 = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Draft 2",
+    }) as Promise<WatchDraftCheckResult>;
     await waitForCondition(() => host.spawnCalls.length === 2);
 
     await host.emitEvent("thread.active", { thread: { id: "thr_main" } });
     await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_2"));
+    const res2 = await check2;
+    assert.equal(res2.ok, false);
+    assert.equal(res2.error, "cancelled");
 
     // Late idle from cancelled worker 2 must be discarded
     await host.emitEvent("thread.idle", {
@@ -1481,7 +1470,7 @@ test("server.ts integration: message.dispatched and thread.active cancel in-flig
   }
 });
 
-test("server.ts integration: duplicate hint on subsequent Watch run is suppressed and does not re-show dismissed hint", async () => {
+test("server.ts integration: duplicate hint on subsequent Watch draft check is suppressed and does not re-show dismissed hint", async () => {
   const host = createWatchMockBb({
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
@@ -1499,11 +1488,12 @@ test("server.ts integration: duplicate hint on subsequent Watch run is suppresse
     });
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
 
-    // Turn 1 emits hint
-    await host.emitEvent("thread.idle", {
-      thread: host.threads.thr_main,
-      lastAssistantText: "Edited schema without migration.",
-    });
+    // Draft check 1 emits hint
+    const p1 = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Apply schema changes now",
+    }) as Promise<WatchDraftCheckResult>;
     await waitForCondition(() => host.spawnCalls.length === 1);
 
     await host.emitEvent("thread.idle", {
@@ -1514,32 +1504,24 @@ test("server.ts integration: duplicate hint on subsequent Watch run is suppresse
         message: "Add a migration file before applying schema changes!",
       }),
     });
-    await waitForCondition(async () => {
-      const st = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
-      return st.activeHint !== null;
-    });
-
-    const beforeDismiss = (await host.getRpc().getCopilotState({
-      scopeKey: "thread:thr_main",
-    })) as CopilotState;
-    assert.ok(beforeDismiss.activeHint);
+    const res1 = await p1;
+    assert.equal(res1.ok, true);
+    assert.equal(res1.outcome, "hint");
+    assert.ok(res1.state.activeHint);
 
     // User dismisses hint
     const dismissed = (await host.getRpc().dismissCopilotHint({
       scopeKey: "thread:thr_main",
-      hintId: beforeDismiss.activeHint.id,
+      hintId: res1.state.activeHint.id,
     })) as CopilotState;
     assert.equal(dismissed.activeHint, null);
 
-    // Turn 2 returns equivalent hint with different casing/punctuation -> must be suppressed
-    host.eventsByThread.thr_main = makeTurnEvents([
-      { user: "Step 1", assistant: "Edited schema without migration." },
-      { user: "Step 2", assistant: "Still editing schema fields." },
-    ]);
-    await host.emitEvent("thread.idle", {
-      thread: host.threads.thr_main,
-      lastAssistantText: "Still editing schema fields.",
-    });
+    // Draft check 2 returns equivalent hint with different casing/punctuation -> must be suppressed
+    const p2 = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Apply schema changes again",
+    }) as Promise<WatchDraftCheckResult>;
     await waitForCondition(() => host.spawnCalls.length === 2);
 
     await host.emitEvent("thread.idle", {
@@ -1550,10 +1532,10 @@ test("server.ts integration: duplicate hint on subsequent Watch run is suppresse
         message: "  add a migration file before applying schema changes... ",
       }),
     });
-    await waitForCondition(async () => {
-      const st = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
-      return st.checking === false && host.deletedThreadIds.includes("thr_watch_2");
-    });
+    const res2 = await p2;
+    await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_2"));
+    assert.equal(res2.ok, true);
+    assert.equal(res2.outcome, "duplicate");
 
     const afterTurn2 = (await host.getRpc().getCopilotState({
       scopeKey: "thread:thr_main",
@@ -1565,34 +1547,46 @@ test("server.ts integration: duplicate hint on subsequent Watch run is suppresse
   }
 });
 
-for (const source of ["idle", "draft-check"] as const) {
-  test(`regression (verify-watch-private-draft-logging): ${source} never logs echoed silent reasons`, async (t) => {
+for (const source of ["relay", "draft-check"] as const) {
+  test(`regression (verify-watch-private-draft-logging): ${source} never logs private user/draft text`, async (t) => {
     const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
     const scopeKey = "thread:thr_main";
     const privateText = "Private Watch fixture\nwatch_private_marker";
     const host = createWatchMockBb({
-      threads: { thr_main: thread },
-      eventsByThread: { thr_main: makeTurnEvents([{ user: "Review", assistant: "Done" }]) },
+      kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
+      threads: {
+        thr_main: thread,
+        thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+      },
+      metadata: {
+        thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey, mainThreadId: "thr_main" },
+      },
     });
     t.after(() => host.cleanup());
     await plugin(host.bb);
     await host.getRpc().setPrefs({ copilotProviderId: "antigravity-pool", copilotModel: "gemini-4-hydrogen" });
     await host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
 
-    const check = source === "draft-check"
-      ? host.getRpc().checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: privateText })
-      : host.emitEvent("thread.idle", { thread, lastAssistantText: "Done" });
-    await waitForCondition(() => host.spawnCalls.length === 1);
-    await host.emitEvent("thread.idle", {
-      thread: host.threads.thr_watch_1,
-      lastAssistantText: JSON.stringify({ action: "silent", reason: privateText }),
-    });
-    await check;
-    await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_1"));
-    assert.ok(host.logs.debug.some((line) => line.includes("[copilot.watch] hint-silent")));
+    if (source === "draft-check") {
+      host.eventsByThread.thr_main = makeTurnEvents([{ user: "Review", assistant: "Done" }]);
+      const check = host.getRpc().checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: privateText });
+      await waitForCondition(() => host.spawnCalls.length === 1);
+      await host.emitEvent("thread.idle", {
+        thread: host.threads.thr_watch_1,
+        lastAssistantText: JSON.stringify({ action: "silent", reason: privateText }),
+      });
+      await check;
+      await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_1"));
+      assert.ok(host.logs.debug.some((line) => line.includes("[copilot.watch] hint-silent")));
+    } else {
+      host.eventsByThread.thr_main = makeTurnEvents([{ user: privateText, assistant: `Ack ${privateText}` }]);
+      await host.emitEvent("thread.idle", { thread, lastAssistantText: `Ack ${privateText}` });
+      await waitForCondition(() => host.sentCalls.length === 1);
+      assert.ok(host.logs.info.some((line) => line.includes("[copilot.watch] relayed")));
+    }
     assert.ok(!Object.values(host.logs).flat().some((line) => line.includes("watch_private_marker")));
     const state = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
-    assert.equal(state.checking, false);
+    assert.equal(Boolean(state.checking), false);
     assert.equal(state.activeHint, null);
   });
 }
@@ -1711,7 +1705,7 @@ test("Watch draft preparation failure leaves the same thread ready to retry", { 
   assert.equal(((await retry) as WatchDraftCheckResult).outcome, "clean");
 });
 
-test("Watch draft preparation cancelled after displacing an idle check releases the thread", { timeout: 2000 }, async (t) => {
+test("Watch draft preparation cancelled after displacing an earlier draft check releases the thread", { timeout: 2000 }, async (t) => {
   const thread = { id: "thr_main", projectId: "proj_1" };
   const host = createWatchMockBb({
     threads: { thr_main: thread },
@@ -1723,7 +1717,7 @@ test("Watch draft preparation cancelled after displacing an idle check releases 
   const scopeKey = `thread:${thread.id}`;
   await rpc.setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
   await rpc.setCopilotMode({ scopeKey, mode: "watch" });
-  await host.emitEvent("thread.idle", { thread, lastAssistantText: "Done" });
+  const firstDraft = rpc.checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: "First draft" }) as Promise<WatchDraftCheckResult>;
   await waitForCondition(() => host.spawnCalls.length === 1);
 
   const lookup = createDeferred<never>();
@@ -1734,6 +1728,7 @@ test("Watch draft preparation cancelled after displacing an idle check releases 
   }, { times: 1 });
   const pending = rpc.checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: "Review again" });
   await started.promise;
+  assert.equal((await firstDraft).error, "superseded");
   await host.emitEvent("thread.active", { thread });
   lookup.reject(new Error("Thread history unavailable"));
   const result = await pending as WatchDraftCheckResult;
@@ -2557,76 +2552,115 @@ test("regression (verify-active-proposal-eviction): running task survives 30 new
   assert.ok(finished.proposals!.length <= 30);
 });
 
-test("regression (verify-watch-reload-checking): reload releases an interrupted reply and retries it exactly once", async (t) => {
+test("regression (verify-watch-reload-checking): reload flushes a queued Watch relay exactly once and deduplicates replays", async (t) => {
   const scopeKey = "thread:thr_main";
   const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
-  const opts = {
-    kv: new Map<string, unknown>(),
-    threads: { thr_main: thread },
-    eventsByThread: { thr_main: makeTurnEvents([{ user: "Build", assistant: "Done" }]) },
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const turn1Events = makeTurnEvents([{ user: "Build", assistant: "Done" }]);
+  const metadata = {
+    thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey, mainThreadId: "thr_main" },
   };
-  const first = createWatchMockBb(opts);
+  const first = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: thread,
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "active" },
+    },
+    metadata,
+  });
   try {
     await plugin(first.bb);
-    await first.getRpc().setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
     await first.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+    first.eventsByThread.thr_main = turn1Events;
     await first.emitEvent("thread.idle", { thread });
-    await waitForCondition(() => first.spawnCalls.length === 1);
-    assert.equal((await first.getRpc().getCopilotState({ scopeKey }) as CopilotState).checking, true);
+    await waitForCondition(async () =>
+      (((await first.getRpc().getCopilotState({ scopeKey })) as CopilotState).watchPendingTurns?.length ?? 0) === 1,
+    );
+    assert.equal(first.sentCalls.length, 0, "busy companion must defer send");
   } finally {
     first.cleanup();
   }
 
-  const next = createWatchMockBb(opts);
+  const next = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: thread,
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+    metadata,
+    eventsByThread: { thr_main: turn1Events },
+  });
   t.after(() => next.cleanup());
   await plugin(next.bb);
-  const restored = await next.getRpc().getCopilotState({ scopeKey }) as CopilotState;
-  assert.equal(restored.checking, false);
+  await waitForCondition(() => next.sentCalls.length === 1);
+  const restored = (await next.getRpc().getCopilotState({ scopeKey })) as CopilotState;
   assert.equal(restored.mode, "watch");
-  await next.emitEvent("thread.idle", { thread });
-  await next.emitEvent("thread.idle", { thread });
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(next.spawnCalls.length, 1);
-  await next.emitEvent("thread.idle", { thread: next.threads.thr_watch_1, lastAssistantText: '{"action":"silent"}' });
-  await waitForCondition(() => next.deletedThreadIds.length === 1);
+  assert.equal(restored.watchPendingTurns, undefined);
 
-  const again = createWatchMockBb(opts);
+  await next.emitEvent("thread.idle", { thread });
+  await delay(20);
+  assert.equal(next.sentCalls.length, 1, "replayed idle after flush must not send again");
+
+  const again = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: thread,
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+    metadata,
+    eventsByThread: { thr_main: turn1Events },
+  });
   t.after(() => again.cleanup());
   await plugin(again.bb);
   await again.emitEvent("thread.idle", { thread });
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(again.spawnCalls.length, 0, "a completed reply must remain deduplicated");
+  await delay(20);
+  assert.equal(again.sentCalls.length, 0, "a relayed reply must remain deduplicated across reloads");
 });
 
-test("regression (verify-watch-reload-checking): an interrupted draft does not invalidate a completed reply", async (t) => {
+test("regression (verify-watch-reload-checking): an interrupted draft check on reload resets checking without re-relaying a completed turn", async (t) => {
   const scopeKey = "thread:thr_main";
   const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
-  const opts = {
-    kv: new Map<string, unknown>(),
-    threads: { thr_main: thread },
-    eventsByThread: { thr_main: makeTurnEvents([{ user: "Build", assistant: "Done" }]) },
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const turn1Events = makeTurnEvents([{ user: "Build", assistant: "Done" }]);
+  const metadata = {
+    thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey, mainThreadId: "thr_main" },
   };
-  const first = createWatchMockBb(opts);
+  const first = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: thread,
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+    metadata,
+  });
   try {
     await plugin(first.bb);
     await first.getRpc().setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
     await first.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+    first.eventsByThread.thr_main = turn1Events;
     await first.emitEvent("thread.idle", { thread });
-    await waitForCondition(() => first.spawnCalls.length === 1);
-    await first.emitEvent("thread.idle", { thread: first.threads.thr_watch_1, lastAssistantText: '{"action":"silent"}' });
-    await waitForCondition(() => first.deletedThreadIds.length === 1);
+    await waitForCondition(() => first.sentCalls.length === 1);
     void first.getRpc().checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: "Review" });
-    await waitForCondition(() => first.spawnCalls.length === 2);
+    await waitForCondition(() => first.spawnCalls.length === 1);
   } finally {
     first.cleanup();
   }
 
-  const next = createWatchMockBb(opts);
+  const next = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: thread,
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+    metadata,
+    eventsByThread: { thr_main: turn1Events },
+  });
   t.after(() => next.cleanup());
   await plugin(next.bb);
   assert.equal((await next.getRpc().getCopilotState({ scopeKey }) as CopilotState).checking, false);
   await next.emitEvent("thread.idle", { thread });
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await delay(20);
+  assert.equal(next.sentCalls.length, 0);
   assert.equal(next.spawnCalls.length, 0);
 });
 
@@ -3554,16 +3588,18 @@ test("regression (verify-lead-cold-start-instructions): restore only active Lead
   assert.equal(hasLead("unreadable"), false);
 });
 
-test("regression (verify-watch-invalidation): delayed idle never reverts mode off back to watch or spawns after cancelling activity", async () => {
+test("regression (verify-watch-invalidation): delayed idle never reverts mode off or relays, and cancelled draft check never spawns", async () => {
   let activeGate: Deferred<void> | null = null;
   let readStarted: Deferred<void> | null = null;
 
   const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
     },
-    eventsByThread: {
-      thr_main: makeTurnEvents([{ user: "Turn 1", assistant: "Assistant reply 1" }]),
+    metadata: {
+      thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
     },
     onListEvents: async () => {
       readStarted?.resolve();
@@ -3582,6 +3618,7 @@ test("regression (verify-watch-invalidation): delayed idle never reverts mode of
 
     // Case 1: Mode switched to "off" while thread.idle is reading main thread events
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+    host.eventsByThread.thr_main = makeTurnEvents([{ user: "Turn 1", assistant: "Assistant reply 1" }]);
     activeGate = createDeferred<void>();
     readStarted = createDeferred<void>();
 
@@ -3600,27 +3637,30 @@ test("regression (verify-watch-invalidation): delayed idle never reverts mode of
     })) as CopilotState;
     assert.equal(stateAfterOff.mode, "off", "Delayed idle must not revert mode off back to watch");
     assert.equal(stateAfterOff.checking, false);
-    assert.equal(host.spawnCalls.length, 0, "Delayed idle must not spawn after mode switched to off");
+    assert.equal(stateAfterOff.watchPendingTurns, undefined);
+    assert.equal(host.sentCalls.length, 0, "Delayed idle must not relay after mode switched to off");
 
-    // Case 2: Cancelling message.dispatched arrives while thread.idle is reading main thread events
+    // Case 2: Cancelling message.dispatched arrives while checkCopilotDraft is reading main thread events
+    activeGate = null;
+    readStarted = null;
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
-    host.eventsByThread.thr_main = makeTurnEvents([
-      { user: "Turn 1", assistant: "Assistant reply 1" },
-      { user: "Turn 2", assistant: "Assistant reply 2" },
-    ]);
     activeGate = createDeferred<void>();
     readStarted = createDeferred<void>();
 
-    void host.emitEvent("thread.idle", {
-      thread: host.threads.thr_main,
-      lastAssistantText: "Assistant reply 2",
-    });
+    const draftPromise = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Draft cancelled mid-read",
+    }) as Promise<WatchDraftCheckResult>;
     await readStarted.promise;
 
     await host.emitEvent("message.dispatched", { entry: { threadId: "thr_main" } });
     activeGate.resolve();
+    const draftRes = await draftPromise;
     await delay(30);
 
+    assert.equal(draftRes.ok, false);
+    assert.equal(draftRes.error, "cancelled");
     const stateAfterCancel = (await host.getRpc().getCopilotState({
       scopeKey: "thread:thr_main",
     })) as CopilotState;
@@ -3629,23 +3669,32 @@ test("regression (verify-watch-invalidation): delayed idle never reverts mode of
     assert.equal(
       host.spawnCalls.length,
       0,
-      "Delayed idle must not spawn after a cancelling message.dispatched",
+      "Delayed draft check must not spawn after a cancelling message.dispatched",
     );
   } finally {
     host.cleanup();
   }
 });
 
-test("regression (verify-watch-turn-cursor): Watch checks each new reply once after the message window fills", async () => {
+test("regression (verify-watch-turn-cursor): Watch relays each new reply once after the message window fills", async () => {
   const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
-  const host = createWatchMockBb({ threads: { thr_main: thread } });
+  const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
+    threads: {
+      thr_main: thread,
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+  });
   const turns = [
     { user: "Start", assistant: "Ready" },
     { user: "Build", assistant: "Built" },
   ];
+  host.eventsByThread.thr_main = makeTurnEvents(turns);
   try {
     await plugin(host.bb);
-    await host.getRpc().setPrefs({ copilotProviderId: "antigravity-pool", copilotModel: "gemini-4-hydrogen" });
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
 
     const checkReply = async (user: string, assistant: string, withSeq = true) => {
@@ -3655,19 +3704,14 @@ test("regression (verify-watch-turn-cursor): Watch checks each new reply once af
         for (const event of events) delete event.seq;
       }
       host.eventsByThread.thr_main = events;
-      const expected = host.spawnCalls.length + 1;
+      const expected = host.sentCalls.length + 1;
       await host.emitEvent("thread.idle", { thread, lastAssistantText: assistant });
-      // The server listener starts its async handler without returning its promise.
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      assert.equal(host.spawnCalls.length, expected, "new reply must start a Watch check");
+      await waitForCondition(() => host.sentCalls.length === expected);
+      assert.equal(host.sentCalls.length, expected, "new reply must relay once");
 
-      await host.emitEvent("thread.idle", {
-        thread: host.threads[`thr_watch_${expected}`],
-        lastAssistantText: '{"action":"silent"}',
-      });
       await host.emitEvent("thread.idle", { thread, lastAssistantText: assistant });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      assert.equal(host.spawnCalls.length, expected, "replayed idle must not repeat a Watch check");
+      await delay(15);
+      assert.equal(host.sentCalls.length, expected, "replayed idle must not repeat a Watch relay");
     };
 
     await checkReply("Check staging", "Done");
@@ -3682,13 +3726,15 @@ test("regression (verify-watch-turn-cursor): Watch checks each new reply once af
   }
 });
 
-test("regression (verify-watch-idempotency): two simultaneous thread.idle events for the same reply spawn at most one Watch check", async () => {
+test("regression (verify-watch-idempotency): two simultaneous thread.idle events for the same reply relay at most once", async () => {
   const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
     },
-    eventsByThread: {
-      thr_main: makeTurnEvents([{ user: "Ship release", assistant: "Force pushed to main." }]),
+    metadata: {
+      thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
     },
     onListEvents: async () => {
       await delay(15);
@@ -3697,11 +3743,8 @@ test("regression (verify-watch-idempotency): two simultaneous thread.idle events
 
   try {
     await plugin(host.bb);
-    await host.getRpc().setPrefs({
-      copilotProviderId: "antigravity-pool",
-      copilotModel: "gemini-4-hydrogen",
-    });
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+    host.eventsByThread.thr_main = makeTurnEvents([{ user: "Ship release", assistant: "Force pushed to main." }]);
 
     // Trigger two concurrent idle events for the exact same reply
     await Promise.all([
@@ -3714,13 +3757,13 @@ test("regression (verify-watch-idempotency): two simultaneous thread.idle events
         lastAssistantText: "Force pushed to main.",
       }),
     ]);
-    await waitForCondition(() => host.spawnCalls.length >= 1);
+    await waitForCondition(() => host.sentCalls.length >= 1);
     await delay(40);
 
     assert.equal(
-      host.spawnCalls.length,
+      host.sentCalls.length,
       1,
-      `Expected exactly 1 Watch worker for concurrent duplicate idle, got ${host.spawnCalls.length}`,
+      `Expected exactly 1 Watch relay for concurrent duplicate idle, got ${host.sentCalls.length}`,
     );
   } finally {
     host.cleanup();
@@ -4582,13 +4625,15 @@ test("regression (verify-lead-early-completion-loss): early thread.failed and th
   }
 });
 
-test("regression (verify-watch-draft-idle-overlap): automatic idle check replacing a draft check settles the pending draft request cleanly", async () => {
+test("regression (verify-watch-draft-idle-overlap): left thread.idle relay does not break in-flight draft check, and superseding draft check settles prior pending promise", async () => {
   const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
     },
-    eventsByThread: {
-      thr_main: makeTurnEvents([{ user: "Ship migration", assistant: "Applied schema change to prod." }]),
+    metadata: {
+      thr_comp: { profiCompanion: true, role: "profi-companion", scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
     },
   });
 
@@ -4599,6 +4644,9 @@ test("regression (verify-watch-draft-idle-overlap): automatic idle check replaci
       copilotModel: "gemini-4-hydrogen",
     });
     await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+    host.eventsByThread.thr_main = makeTurnEvents([
+      { user: "Ship migration", assistant: "Applied schema change to prod." },
+    ]);
 
     // 1. Start an explicit draft check -> spawns draft worker thr_watch_1
     let draftSettled = false;
@@ -4618,16 +4666,24 @@ test("regression (verify-watch-draft-idle-overlap): automatic idle check replaci
 
     await waitForCondition(() => host.spawnCalls.length === 1);
 
-    // 2. While the draft worker is still active, an automatic thread.idle arrives on the left thread
+    // 2. While draft worker is active, left thread.idle relays to companion without displacing draft check
     await host.emitEvent("thread.idle", {
       thread: host.threads.thr_main,
       lastAssistantText: "Applied schema change to prod.",
     });
+    await waitForCondition(() => host.sentCalls.length === 1);
+    assert.equal(draftSettled, false, "Left relay must not cancel an explicit in-flight draft check");
 
-    // Wait for the automatic idle worker thr_watch_2 to spawn (replacing thr_watch_1)
+    // 3. A second explicit draft check displaces thr_watch_1 -> first promise settles cleanly as superseded
+    const draft2Promise = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Take a backup before touching prod",
+      locale: "en",
+    }) as Promise<WatchDraftCheckResult>;
+
     await waitForCondition(() => host.spawnCalls.length === 2);
 
-    // Complete the idle worker so zero active workers remain
     await host.emitEvent("thread.idle", {
       thread: host.threads.thr_watch_2,
       lastAssistantText: JSON.stringify({
@@ -4637,18 +4693,20 @@ test("regression (verify-watch-draft-idle-overlap): automatic idle check replaci
         suggestedPrompt: "Verify backup and rollback plan before continuing.",
       }),
     });
+    const draft2Res = await draft2Promise;
     await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_2"));
     await delay(25);
 
     assert.equal(
       draftSettled,
       true,
-      "Pending checkCopilotDraft promise must settle when replaced by an automatic idle Watch check",
+      "Pending checkCopilotDraft promise must settle when replaced by a newer draft check",
     );
     const settledDraft = await draftPromise;
     assert.ok(draftResult);
     assert.equal(settledDraft.ok, false);
     assert.equal(settledDraft.error, "superseded");
+    assert.equal(draft2Res.ok, true);
     assert.ok(host.deletedThreadIds.includes("thr_watch_1"));
     assert.ok(host.deletedThreadIds.includes("thr_watch_2"));
 
@@ -4656,7 +4714,7 @@ test("regression (verify-watch-draft-idle-overlap): automatic idle check replaci
       scopeKey: "thread:thr_main",
     })) as CopilotState;
     assert.equal(finalState.checking, false);
-    assert.equal(finalState.activeHint?.source, "idle");
+    assert.equal(finalState.activeHint?.source, "draft-check");
     assert.equal(finalState.activeHint?.kind, "risk");
   } finally {
     host.cleanup();
@@ -5169,7 +5227,7 @@ test("regression (code-review 7b66991b58a9): private draft echoed inside model e
   assert.ok(host.logs.warn.some((line) => line.includes("[copilot.watch] worker-error") && line.includes("code=upstream_5xx")));
 });
 
-test("regression (advisory stale-hints): silent new turn clears previous hint and fast thread.idle + thread.active cancels Watch", async (t) => {
+test("regression (advisory stale-hints): clean draft check clears previous hint and fast checkCopilotDraft + thread.active cancels Watch", async (t) => {
   const host = createWatchMockBb({
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
@@ -5184,8 +5242,12 @@ test("regression (advisory stale-hints): silent new turn clears previous hint an
   await host.getRpc().setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
   await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
 
-  // Turn 1 produces a hint
-  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  // Draft check 1 produces a hint
+  const p1 = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: "Deploy immediately",
+  }) as Promise<WatchDraftCheckResult>;
   await waitForCondition(() => host.spawnCalls.length === 1);
   await host.emitEvent("thread.idle", {
     thread: host.threads.thr_watch_1,
@@ -5195,41 +5257,41 @@ test("regression (advisory stale-hints): silent new turn clears previous hint an
       message: "Tests were skipped before deploy.",
     }),
   });
-  await waitForCondition(async () =>
-    Boolean(((await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState).activeHint),
-  );
+  const res1 = await p1;
+  assert.ok(res1.state.activeHint);
 
-  // Turn 2 finishes cleanly (silent) -> must clear stale Turn 1 hint
-  host.eventsByThread.thr_main = makeTurnEvents([
-    { user: "Deploy", assistant: "Deployed without tests." },
-    { user: "Run tests now", assistant: "All tests passed." },
-  ]);
-  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  // Draft check 2 finishes cleanly (silent) -> must clear stale hint from previous check
+  const p2 = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: "Run tests first, then deploy",
+  }) as Promise<WatchDraftCheckResult>;
   await waitForCondition(() => host.spawnCalls.length === 2);
   await host.emitEvent("thread.idle", {
     thread: host.threads.thr_watch_2,
     lastAssistantText: JSON.stringify({ action: "silent", reason: "all_good" }),
   });
+  await p2;
   await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_2"));
-  const stateAfterTurn2 = (await host.getRpc().getCopilotState({
+  const stateAfterClean = (await host.getRpc().getCopilotState({
     scopeKey: "thread:thr_main",
   })) as CopilotState;
-  assert.equal(stateAfterTurn2.activeHint, null, "New silent reply must clear stale hint from previous turn");
+  assert.equal(stateAfterClean.activeHint, null, "New clean draft check must clear stale hint from previous check");
 
-  // Fast back-to-back thread.idle + thread.active without awaiting must cancel the stale Watch check
-  host.eventsByThread.thr_main = makeTurnEvents([
-    { user: "Deploy", assistant: "Deployed without tests." },
-    { user: "Run tests now", assistant: "All tests passed." },
-    { user: "Next task", assistant: "Started next task." },
-  ]);
-  void host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  // Fast back-to-back checkCopilotDraft + thread.active cancels the stale Watch check without leaking checking=true
+  const p3 = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: "Next task",
+  }) as Promise<WatchDraftCheckResult>;
   void host.emitEvent("thread.active", { thread: host.threads.thr_main });
+  const res3 = await p3;
   await delay(30);
-  assert.equal(
-    host.spawnCalls.length,
-    2,
-    "Back-to-back thread.idle followed immediately by thread.active must not spawn a stale Watch worker",
-  );
+  assert.equal(res3.ok, false);
+  const finalState = (await host.getRpc().getCopilotState({
+    scopeKey: "thread:thr_main",
+  })) as CopilotState;
+  assert.equal(finalState.checking, false);
 });
 
 test("regression (advisory companion-routing): Lead summary goes to original companionThreadId even after switching companion history", async (t) => {
@@ -5427,6 +5489,8 @@ test("regression (code-review fce12fc8ad51): checkCopilotDraft cancels when sour
   });
   await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_watched", mode: "watch" });
   await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_no_proj", mode: "watch" });
+  assert.ok(!readThreads.includes("thr_off"), "Enabling watch on other scopes must never read thr_off");
+  readThreads.length = 0;
 
   // 1. Mismatched scopeKey ("thread:thr_watched") + mainThreadId ("thr_off" in Off mode)
   const mismatch = (await host.getRpc().checkCopilotDraft({
@@ -5927,7 +5991,7 @@ test("review 1da9ce426afb: a clean draft retires an earlier warning across reope
   assert.equal(visibleWatchHint(hint, null, "draft A"), null);
   assert.equal(visibleWatchHint(hint, binding, "draft B"), null);
   assert.equal(visibleWatchHint(hint, { ...binding, value: "different" }, "draft A"), null);
-  assert.equal(visibleWatchHint({ ...hint, source: "idle" }, null, "draft B")?.id, hint.id);
+  assert.equal(visibleWatchHint({ ...hint, source: "idle" }, null, "draft B"), null);
   const b = await check("draft B", { action: "silent" });
   assert.equal(b.outcome, "clean");
   const reopened = createWatchMockBb({ kv: host.kv });
@@ -7087,8 +7151,10 @@ test("Watch dismiss hides hint optimistically before RPC resolves and restores h
     message: "Risky command detected.",
     fingerprint: "risk:risky command detected",
     createdAt: 1,
-    source: "idle" as const,
+    source: "draft-check" as const,
   };
+  const draftText = "Run risky command";
+  const draftBinding = { draftText, value: hint.id };
   let dismissedId: string | null = null;
   let refetched = 0;
   let errorText: string | null = null;
@@ -7112,7 +7178,7 @@ test("Watch dismiss hides hint optimistically before RPC resolves and restores h
     },
   });
 
-  assert.equal(visibleWatchHint(hint, null, "", dismissedId), null, "hint must hide immediately on click");
+  assert.equal(visibleWatchHint(hint, draftBinding, draftText, dismissedId), null, "hint must hide immediately on click");
   assert.equal(refetched, 0);
   okRpc.resolve();
   assert.equal(await okPromise, true);
@@ -7139,10 +7205,10 @@ test("Watch dismiss hides hint optimistically before RPC resolves and restores h
     },
   });
 
-  assert.equal(visibleWatchHint(hint, null, "", dismissedId), null, "hint hides optimistically while in flight");
+  assert.equal(visibleWatchHint(hint, draftBinding, draftText, dismissedId), null, "hint hides optimistically while in flight");
   failRpc.reject(new Error("KV write failed"));
   assert.equal(await failPromise, false);
-  assert.deepEqual(visibleWatchHint(hint, null, "", dismissedId), hint, "hint must restore on RPC error");
+  assert.deepEqual(visibleWatchHint(hint, draftBinding, draftText, dismissedId), hint, "hint must restore on RPC error");
   assert.equal(errorText, "KV write failed");
   assert.equal(refetched, 1, "must not trigger success refetch on failure");
 });

@@ -13,7 +13,7 @@ interface CopilotModeServiceDeps {
   bb: Pick<BbPluginApi, "sdk" | "pluginId" | "log">;
   copilotRepo: Pick<CopilotRepository, "getState" | "setMode" | "listActivations" | "saveActivation" | "removeActivation">;
   companionRepo: Pick<CompanionRepository, "getCompanionId">;
-  watchObserver: Pick<WatchObserverService, "cancelForScope">;
+  watchObserver: Pick<WatchObserverService, "cancelForScope" | "prepareWatchBaseline">;
   leadOrchestrator: Pick<LeadOrchestratorService, "cancelForScope" | "getStateWithAvailability">;
   getPrefs: () => Promise<Pick<ProfiPrefs, "uiLocale">>;
 }
@@ -258,7 +258,15 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps) {
     }
   };
 
-  const setMode = async ({ scopeKey, mode }: { scopeKey: string; mode: CopilotMode }): Promise<CopilotState> => {
+  const setMode = async ({
+    scopeKey,
+    mode,
+    mainThreadId,
+  }: {
+    scopeKey: string;
+    mode: CopilotMode;
+    mainThreadId?: string;
+  }): Promise<CopilotState> => {
     const myEpoch = (modePushEpochs.get(scopeKey) ?? 0) + 1;
     modePushEpochs.set(scopeKey, myEpoch);
     const log = `[FIX:verify-copilot-mode-write-race] [copilot.lead] scope=${scopeKey} mode=${mode} epoch=${myEpoch}`;
@@ -287,9 +295,14 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps) {
       }
       await cancelQueuedLeadActivation(scopeKey);
     }
+    let watchBaseline: { baselineTurnKey?: string | null; enabledAt: number } | undefined;
+    if (mode === "watch" && prevState.mode !== "watch") {
+      watchBaseline = await watchObserver.prepareWatchBaseline(scopeKey, mainThreadId);
+      if (!isCurrent()) return superseded();
+    }
     // The repository orders writes by enqueue time, not by the original request time.
     if (!isCurrent()) return superseded();
-    await copilotRepo.setMode(scopeKey, mode).catch((err) => {
+    await copilotRepo.setMode(scopeKey, mode, watchBaseline ? { watchBaseline } : undefined).catch((err) => {
       bb.log.warn(`${log} write-failed`);
       throw err;
     });

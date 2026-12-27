@@ -638,6 +638,7 @@ function ProfiEngineerSidebar(props: {
             <CopilotModeSwitcher
               scopeKey={`thread:${props.mainThreadId}`}
               mainThreadId={props.mainThreadId}
+              hasCompanion={Boolean(companionId)}
             />
           ) : undefined
         }
