@@ -600,7 +600,9 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       ok: z.boolean(),
       started: z.boolean(),
-      reason: z.enum(["not-found", "nothing-to-fill", "no-fast-model", "no-project"]).optional(),
+      reason: z
+        .enum(["not-found", "nothing-to-fill", "no-fast-model", "no-project", "already-pending"])
+        .optional(),
       item: storedPromptItemSchema.optional(),
     }),
   },

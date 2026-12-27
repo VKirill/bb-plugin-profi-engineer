@@ -2614,12 +2614,11 @@ export default async function plugin(bb: BbPluginApi) {
 
       if (created) {
         if (allowAutoFill && needsAutoFillOnCreate) {
-          const trigger = await promptAutofill.triggerAutofill(item.id, {
-            mode: "create",
-            projectId: input.projectId,
-          });
           return {
-            item: trigger.item ?? promptAutofill.decorateItem(item),
+            item: promptAutofill.scheduleAutofill(item, {
+              mode: "create",
+              projectId: input.projectId,
+            }),
             created,
           };
         }
@@ -2639,12 +2638,11 @@ export default async function plugin(bb: BbPluginApi) {
             promptAutofill.cancel(item.id, promptChanged ? "prompt-changed" : "retriggered");
           }
           if (allowAutoFill) {
-            const trigger = await promptAutofill.triggerAutofill(item.id, {
-              mode: explicitManualAutofill ? "manual" : "create",
-              projectId: input.projectId,
-            });
             return {
-              item: trigger.item ?? promptAutofill.decorateItem(item),
+              item: promptAutofill.scheduleAutofill(item, {
+                mode: explicitManualAutofill ? "manual" : "create",
+                projectId: input.projectId,
+              }),
               created,
             };
           }

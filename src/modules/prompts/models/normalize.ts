@@ -1,4 +1,4 @@
-import type { PromptSource, SavePromptInput, StoredPromptItem } from "./types.ts";
+import type { PromptDraftFormState, PromptSource, SavePromptInput, StoredPromptItem } from "./types.ts";
 
 export const PROMPTS_KEY = "prompts:v1";
 export const MAX_PROMPTS_ITEMS = 300;
@@ -251,6 +251,67 @@ export function upsertPromptInList(
   };
 }
 
+export function getPromptDisplayCategory(
+  item: Pick<StoredPromptItem, "category" | "categoryIsDefault">,
+  defaultCategory = DEFAULT_PROMPT_CATEGORY,
+): string {
+  const trimmed = item.category.trim();
+  if (!trimmed || item.categoryIsDefault) {
+    return defaultCategory.trim() || DEFAULT_PROMPT_CATEGORY;
+  }
+  return trimmed;
+}
+
+/**
+ * Builds the `savePrompt` RPC payload from UI form state.
+ * In edit mode, includes optional fields ONLY when the user actually changed them
+ * relative to the form's initial values so background autofill results completed
+ * while the edit form was open are never overwritten by stale form snapshots.
+ */
+export function buildPromptSavePayload(
+  form: PromptDraftFormState,
+  opts?: { projectId?: string | null; autoFill?: boolean },
+): SavePromptInput {
+  const prompt = form.prompt.trim();
+  const title = form.title.trim();
+  const category = form.category.trim();
+  const note = form.note.trim();
+
+  const payload: SavePromptInput = {
+    ...(form.id ? { id: form.id } : {}),
+    prompt,
+    source: "user",
+    ...(opts?.projectId ? { projectId: opts.projectId } : {}),
+    ...(opts?.autoFill !== undefined ? { autoFill: opts.autoFill } : {}),
+  };
+
+  if (form.id) {
+    const initialTitle = (form.initialTitle ?? "").trim();
+    const initialCategory = (form.initialCategory ?? "").trim();
+    const initialNote = (form.initialNote ?? "").trim();
+
+    if (title !== initialTitle) {
+      payload.title = title;
+    }
+    if (category !== initialCategory) {
+      payload.category = category;
+    }
+    if (note !== initialNote) {
+      payload.note = note;
+    }
+    if (form.initialPinned === undefined || form.pinned !== form.initialPinned) {
+      payload.pinned = form.pinned;
+    }
+  } else {
+    payload.pinned = form.pinned;
+    if (title) payload.title = title;
+    if (category) payload.category = category;
+    if (note) payload.note = note;
+  }
+
+  return payload;
+}
+
 export function filterPrompts(
   items: readonly StoredPromptItem[],
   opts: { query?: string; category?: string; defaultCategory?: string },
@@ -259,7 +320,7 @@ export function filterPrompts(
   const cat = (opts.category ?? "all").trim();
   const fallbackCat = opts.defaultCategory || DEFAULT_PROMPT_CATEGORY;
   return items.filter((it) => {
-    const itemCat = it.category.trim() || fallbackCat;
+    const itemCat = getPromptDisplayCategory(it, fallbackCat);
     if (cat !== "all" && itemCat !== cat) return false;
     if (!q) return true;
     return (

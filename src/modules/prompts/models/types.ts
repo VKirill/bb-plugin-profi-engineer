@@ -39,7 +39,23 @@ export type PromptAutofillSkipReason =
   | "not-found"
   | "nothing-to-fill"
   | "no-fast-model"
-  | "no-project";
+  | "no-project"
+  | "already-pending";
+
+export interface PromptDraftFormState {
+  id?: string;
+  title: string;
+  category: string;
+  prompt: string;
+  note: string;
+  pinned: boolean;
+  titleIsTemporary?: boolean;
+  categoryIsDefault?: boolean;
+  initialTitle?: string;
+  initialCategory?: string;
+  initialNote?: string;
+  initialPinned?: boolean;
+}
 
 export interface PromptAutofillTriggerResult {
   ok: boolean;

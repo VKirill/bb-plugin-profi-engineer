@@ -5,11 +5,13 @@ import type { rpcContract } from "../../../contract";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
 import {
   DEFAULT_PROMPT_CATEGORY,
+  buildPromptSavePayload,
   canAutofillPrompt,
   filterPrompts,
+  getPromptDisplayCategory,
   isDefaultPromptCategory,
 } from "../models/normalize";
-import type { StoredPromptItem } from "../models/types";
+import type { PromptDraftFormState, StoredPromptItem } from "../models/types";
 
 interface PromptsLibraryTabProps {
   mainComposer: PluginComposerApi | null;
@@ -19,18 +21,7 @@ interface PromptsLibraryTabProps {
   onError?: (msg: string) => void;
 }
 
-interface PromptDraftForm {
-  id?: string;
-  title: string;
-  category: string;
-  prompt: string;
-  note: string;
-  pinned: boolean;
-  titleIsTemporary?: boolean;
-  categoryIsDefault?: boolean;
-  initialTitle?: string;
-  initialCategory?: string;
-}
+type PromptDraftForm = PromptDraftFormState;
 
 const EMPTY_FORM: PromptDraftForm = {
   title: "",
@@ -368,7 +359,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
   const categories = useMemo(() => {
     const counts = new Map<string, number>();
     for (const it of items) {
-      const c = it.category.trim() || defaultCategory;
+      const c = getPromptDisplayCategory(it, defaultCategory);
       counts.set(c, (counts.get(c) ?? 0) + 1);
     }
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
@@ -382,54 +373,41 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
   const openCreateForm = useCallback(() => {
     setForm({
       ...EMPTY_FORM,
-      category: selectedCategory !== "all" ? selectedCategory : "",
+      category:
+        selectedCategory !== "all" && selectedCategory !== defaultCategory
+          ? selectedCategory
+          : "",
     });
     setFormOpen(true);
-  }, [selectedCategory]);
+  }, [defaultCategory, selectedCategory]);
 
   const openEditForm = useCallback((item: StoredPromptItem) => {
+    const initialCategory = item.categoryIsDefault ? "" : item.category;
+    const initialNote = item.note ?? "";
     setForm({
       id: item.id,
       title: item.title,
-      category: item.categoryIsDefault ? "" : item.category,
+      category: initialCategory,
       prompt: item.prompt,
-      note: item.note ?? "",
+      note: initialNote,
       pinned: item.pinned,
       titleIsTemporary: item.titleIsTemporary,
       categoryIsDefault: item.categoryIsDefault,
       initialTitle: item.title,
-      initialCategory: item.categoryIsDefault ? "" : item.category,
+      initialCategory,
+      initialNote,
+      initialPinned: item.pinned,
     });
     setFormOpen(true);
   }, []);
 
   const buildSavePayload = useCallback(
-    (autoFillOverride?: boolean) => {
-      const prompt = form.prompt.trim();
-      const title = form.title.trim();
-      const category = form.category.trim();
-      const note = form.note.trim();
-      const payload: Parameters<typeof rpc.call<"savePrompt">>[1] = {
-        ...(form.id ? { id: form.id } : {}),
-        prompt,
-        pinned: form.pinned,
-        source: "user",
-        ...(props.projectId ? { projectId: props.projectId } : {}),
-        ...(autoFillOverride !== undefined ? { autoFill: autoFillOverride } : {}),
-      };
-      if (form.id) {
-        // On edit, pass title/category/note explicitly; cleared fields become temporary/default again.
-        payload.title = title;
-        payload.category = category;
-        payload.note = note;
-      } else {
-        if (title) payload.title = title;
-        if (category) payload.category = category;
-        if (note) payload.note = note;
-      }
-      return payload;
-    },
-    [form, props.projectId, rpc],
+    (autoFillOverride?: boolean) =>
+      buildPromptSavePayload(form, {
+        projectId: props.projectId,
+        autoFill: autoFillOverride,
+      }),
+    [form, props.projectId],
   );
 
   const handleSaveForm = useCallback(
@@ -764,7 +742,9 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                     {item.autofillStatus === "pending" && (
                       <span className="pe-prompt-filling-chip">{tr("promptsFillingBadge")}</span>
                     )}
-                    <span className="pe-domain-chip">{item.category}</span>
+                    <span className="pe-domain-chip">
+                      {getPromptDisplayCategory(item, defaultCategory)}
+                    </span>
                     {item.source === "agent" && (
                       <span className="pe-prompt-agent-chip" title={tr("promptsAgentBadgeTitle")}>
                         🤖

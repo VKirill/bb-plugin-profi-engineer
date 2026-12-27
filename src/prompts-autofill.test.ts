@@ -16,12 +16,16 @@ import {
   PROMPTS_KEY,
   PROMPT_AUTOFILL_ROLE,
   buildPromptAutofillWorkerPrompt,
+  buildPromptSavePayload,
   canAutofillPrompt,
   createPromptAutofillService,
   createPromptsRepository,
   deriveTemporaryPromptTitle,
+  filterPrompts,
+  getPromptDisplayCategory,
   normalizeStoredPrompt,
   parsePromptAutofillOutput,
+  type PromptDraftFormState,
   type StoredPromptItem,
 } from "./modules/prompts/index.ts";
 import { DEFAULT_PREFS, type ProfiPrefs } from "./types.ts";
@@ -78,6 +82,8 @@ function createPromptMockBb(opts?: {
   kv?: Map<string, unknown>;
   projects?: Array<{ id: string; name: string; kind: string }>;
   onSpawn?: (args: Record<string, unknown>, seq: number) => Promise<{ id: string }>;
+  onKvGet?: (key: string) => Promise<void> | void;
+  onKvSet?: (key: string, value: unknown) => Promise<void> | void;
 }) {
   const dataDir = mkdtempSync(join(tmpdir(), "profi-prompt-autofill-"));
   const kv = opts?.kv ?? new Map<string, unknown>();
@@ -115,8 +121,12 @@ function createPromptMockBb(opts?: {
     storage: {
       kv: {
         list: async (prefix = "") => [...kv.keys()].filter((key) => key.startsWith(prefix)),
-        get: async (k: string) => kv.get(k),
+        get: async (k: string) => {
+          if (opts?.onKvGet) await opts.onKvGet(k);
+          return kv.get(k);
+        },
         set: async (k: string, v: unknown) => {
+          if (opts?.onKvSet) await opts.onKvSet(k, v);
           kv.set(k, v);
         },
         delete: async (k: string) => {
@@ -257,6 +267,18 @@ async function emitWorkerIdle(
   await new Promise((r) => setTimeout(r, 20));
 }
 
+async function waitForCondition(
+  check: () => boolean | Promise<boolean>,
+  timeoutMs = 1000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.fail(`Condition not met within ${timeoutMs}ms`);
+}
+
 async function emitWorkerFailed(
   host: ReturnType<typeof createPromptMockBb>,
   workerId: string,
@@ -391,6 +413,7 @@ test("prompt autofill integration: save with text only spawns 1 worker on fast R
   assert.equal(saved.item.categoryIsDefault, true);
   assert.equal(saved.item.autofillStatus, "pending");
   assert.equal(saved.item.prompt, rawPromptText);
+  await waitForCondition(() => host.spawnCalls.length === 1);
   assert.equal(host.spawnCalls.length, 1, "exactly one model call on save");
 
   // Verify fast Role Scout model setting & worker role config
@@ -454,6 +477,7 @@ test("prompt autofill integration: English prompt autofill & manual fields prote
   })) as { item: StoredPromptItem; created: boolean };
   assert.equal(partial.item.titleIsTemporary, undefined);
   assert.equal(partial.item.categoryIsDefault, true);
+  await waitForCondition(() => host.spawnCalls.length === 1);
   assert.equal(host.spawnCalls.length, 1);
 
   await emitWorkerIdle(
@@ -477,6 +501,7 @@ test("prompt autofill integration: English prompt autofill & manual fields prote
     prompt: "Summarize customer interview transcripts into key pains and quotes.",
     source: "user",
   })) as { item: StoredPromptItem; created: boolean };
+  await waitForCondition(() => host.spawnCalls.length === 2);
   assert.equal(host.spawnCalls.length, 2);
 
   await host.getRpc().savePrompt({
@@ -510,6 +535,7 @@ test("prompt autofill integration: English prompt autofill & manual fields prote
     prompt: "Draft release changelog notes from git commits.",
     source: "user",
   })) as { item: StoredPromptItem };
+  await waitForCondition(() => host.spawnCalls.length === 3);
   assert.equal(host.spawnCalls.length, 3);
 
   await host.getRpc().savePrompt({
@@ -527,6 +553,7 @@ test("prompt autofill integration: English prompt autofill & manual fields prote
     prompt: "Old prompt text about CSS grids.",
     source: "user",
   })) as { item: StoredPromptItem };
+  await waitForCondition(() => host.spawnCalls.length === 4);
   assert.equal(host.spawnCalls.length, 4);
 
   const newPromptText = "New prompt text about PostgreSQL indexing strategy.";
@@ -538,6 +565,7 @@ test("prompt autofill integration: English prompt autofill & manual fields prote
     prompt: newPromptText,
     source: "user",
   });
+  await waitForCondition(() => host.spawnCalls.length === 5);
   assert.ok(host.deletedThreadIds.includes("thr_pf_4"), "old worker cancelled when prompt text changes");
   assert.equal(host.spawnCalls.length, 5, "fresh worker spawned for edited prompt text");
 
@@ -576,6 +604,7 @@ test("prompt autofill integration: deleting prompt while worker runs cancels wor
     prompt: "Напиши короткий релиз-ноут по списку коммитов.",
     source: "user",
   })) as { item: StoredPromptItem };
+  await waitForCondition(() => host.spawnCalls.length === 1);
   assert.equal(host.spawnCalls.length, 1);
 
   const deleted = (await host.getRpc().deletePrompt({ id: saved.item.id })) as { ok: boolean };
@@ -599,15 +628,18 @@ test("prompt autofill integration: unconfigured model, worker error, malformed o
 
   await plugin(host.bb);
 
-  // 1) Fast model NOT configured -> prompt saves with temp title + default category, 0 spawns
+  // 1) Fast model NOT configured -> prompt saves with temp title + default category, 0 spawns, pending clears in background
   const noModelSaved = (await host.getRpc().savePrompt({
     prompt: "Сделай план миграции базы данных без простоя.",
     source: "user",
   })) as { item: StoredPromptItem };
+  await waitForCondition(async () => {
+    const cur = ((await host.getRpc().listPrompts({})) as { items: StoredPromptItem[] }).items[0];
+    return Boolean(cur && !Object.hasOwn(cur, "autofillStatus"));
+  });
   assert.equal(host.spawnCalls.length, 0);
   assert.equal(noModelSaved.item.titleIsTemporary, true);
   assert.equal(noModelSaved.item.category, DEFAULT_PROMPT_CATEGORY);
-  assert.equal(Object.hasOwn(noModelSaved.item, "autofillStatus"), false);
 
   const noModelRetry = (await host.getRpc().autofillPrompt({ id: noModelSaved.item.id })) as {
     ok: boolean;
@@ -634,6 +666,7 @@ test("prompt autofill integration: unconfigured model, worker error, malformed o
   assert.equal(failRetry.ok, true);
   assert.equal(failRetry.started, true);
   assert.equal(failRetry.item?.autofillStatus, "pending");
+  await waitForCondition(() => host.spawnCalls.length === 1);
 
   await emitWorkerFailed(host, "thr_pf_1", "Provider 503");
   let list = (await host.getRpc().listPrompts({})) as { items: StoredPromptItem[] };
@@ -644,6 +677,7 @@ test("prompt autofill integration: unconfigured model, worker error, malformed o
 
   // 3) Malformed output -> marks autofillStatus: "failed" and preserves temp title
   await host.getRpc().autofillPrompt({ id: noModelSaved.item.id });
+  await waitForCondition(() => host.spawnCalls.length === 2);
   await emitWorkerIdle(host, "thr_pf_2", "Извините, я не понял задачу");
   list = (await host.getRpc().listPrompts({})) as { items: StoredPromptItem[] };
   item = list.items.find((it) => it.id === noModelSaved.item.id)!;
@@ -652,6 +686,7 @@ test("prompt autofill integration: unconfigured model, worker error, malformed o
 
   // 4) Retry succeeds -> fills metadata and clears failed status
   await host.getRpc().autofillPrompt({ id: noModelSaved.item.id });
+  await waitForCondition(() => host.spawnCalls.length === 3);
   await emitWorkerIdle(
     host,
     "thr_pf_3",
@@ -683,6 +718,7 @@ test("prompt autofill integration: unconfigured model, worker error, malformed o
     started: boolean;
   };
   assert.equal(oldTrigger.started, true);
+  await waitForCondition(() => host.spawnCalls.length === spawnsBeforeOld + 1);
   assert.equal(host.spawnCalls.length, spawnsBeforeOld + 1);
 
   await emitWorkerIdle(
@@ -796,4 +832,256 @@ test("prompt autofill integration: plugin reload never leaves permanent 'Filling
   assert.equal(Object.hasOwn(reloaded, "autofillStatus"), false, "reload must never leave stuck pending status");
   assert.equal(reloaded.titleIsTemporary, true);
   assert.equal(canAutofillPrompt(reloaded), true, "retry button remains available after reload");
+});
+
+// ==================== REVIEW FIXES TESTS (1, 2, 3) ====================
+
+test("prompt autofill review #1: editing form opened while autofill runs never overwrites autofilled fields, while intentional clear still works", async (t) => {
+  const host = createPromptMockBb();
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({
+    glossaryProviderId: "antigravity-pool",
+    glossaryModel: "gemini-4-flash",
+    glossaryReasoningLevel: "low",
+  });
+
+  // 1) Save text-only -> prompt starts with temporary title and empty category/note
+  const saved = (await host.getRpc().savePrompt({
+    prompt: "Проверь безопасность API и наличие ограничений скорости запросов.",
+    source: "user",
+  })) as { item: StoredPromptItem };
+  assert.equal(saved.item.autofillStatus, "pending");
+
+  // 2) Owner opens edit form while model is still running (captures initial snapshot)
+  const openedForm: PromptDraftFormState = {
+    id: saved.item.id,
+    title: saved.item.title,
+    category: saved.item.categoryIsDefault ? "" : saved.item.category,
+    prompt: saved.item.prompt,
+    note: saved.item.note ?? "",
+    pinned: saved.item.pinned,
+    titleIsTemporary: saved.item.titleIsTemporary,
+    categoryIsDefault: saved.item.categoryIsDefault,
+    initialTitle: saved.item.title,
+    initialCategory: saved.item.categoryIsDefault ? "" : saved.item.category,
+    initialNote: saved.item.note ?? "",
+    initialPinned: saved.item.pinned,
+  };
+
+  // 3) Model finishes autofill while the form is open
+  await waitForCondition(() => host.spawnCalls.length === 1);
+  await emitWorkerIdle(
+    host,
+    "thr_pf_1",
+    JSON.stringify({
+      title: "Аудит безопасности API",
+      category: "Безопасность",
+      note: "Перед выкладкой новых эндпоинтов.",
+    }),
+  );
+
+  // 4) Owner saves changing nothing -> autofilled title, category, note survive intact
+  const unchangedPayload = buildPromptSavePayload(openedForm);
+  assert.equal(Object.hasOwn(unchangedPayload, "title"), false);
+  assert.equal(Object.hasOwn(unchangedPayload, "category"), false);
+  assert.equal(Object.hasOwn(unchangedPayload, "note"), false);
+  assert.equal(Object.hasOwn(unchangedPayload, "pinned"), false);
+
+  const afterNoChange = (await host.getRpc().savePrompt(unchangedPayload)) as { item: StoredPromptItem };
+  assert.equal(afterNoChange.item.title, "Аудит безопасности API");
+  assert.equal(afterNoChange.item.category, "Безопасность");
+  assert.equal(afterNoChange.item.note, "Перед выкладкой новых эндпоинтов.");
+  assert.equal(Object.hasOwn(afterNoChange.item, "titleIsTemporary"), false);
+
+  // 5) Owner saves changing ONLY prompt text -> autofilled fields still survive intact
+  const editedTextPayload = buildPromptSavePayload({
+    ...openedForm,
+    prompt: "Проверь безопасность API, авторизацию и ограничения скорости запросов.",
+  });
+  const afterTextOnly = (await host.getRpc().savePrompt(editedTextPayload)) as { item: StoredPromptItem };
+  assert.equal(afterTextOnly.item.title, "Аудит безопасности API");
+  assert.equal(afterTextOnly.item.category, "Безопасность");
+  assert.equal(afterTextOnly.item.note, "Перед выкладкой новых эндпоинтов.");
+  assert.equal(afterTextOnly.item.prompt, "Проверь безопасность API, авторизацию и ограничения скорости запросов.");
+
+  // 6) Intentional clearing of a previously non-empty field still sends empty string and clears it
+  const clearNotePayload = buildPromptSavePayload({
+    id: afterTextOnly.item.id,
+    title: afterTextOnly.item.title,
+    category: afterTextOnly.item.category,
+    prompt: afterTextOnly.item.prompt,
+    note: "",
+    pinned: afterTextOnly.item.pinned,
+    initialTitle: afterTextOnly.item.title,
+    initialCategory: afterTextOnly.item.category,
+    initialNote: afterTextOnly.item.note ?? "",
+    initialPinned: afterTextOnly.item.pinned,
+  });
+  assert.equal(clearNotePayload.note, "");
+  const afterClearNote = (await host.getRpc().savePrompt(clearNotePayload)) as { item: StoredPromptItem };
+  assert.equal(Object.hasOwn(afterClearNote.item, "note"), false);
+  assert.equal(afterClearNote.item.title, "Аудит безопасности API");
+  assert.equal(afterClearNote.item.category, "Безопасность");
+});
+
+test("prompt autofill review #2: hanging spawn does not block savePrompt, launch errors never fail savePrompt, delete before spawn cleans up, and double-click deduplicates", async (t) => {
+  // Part A: Hanging threads.spawn must NOT block savePrompt; deleting before spawn resolves cancels cleanly
+  let releaseSpawn: ((res: { id: string }) => void) | null = null;
+  let spawnEntered = false;
+  const hostA = createPromptMockBb({
+    onSpawn: () =>
+      new Promise<{ id: string }>((resolve) => {
+        spawnEntered = true;
+        releaseSpawn = resolve;
+      }),
+  });
+  t.after(() => hostA.cleanup());
+
+  await plugin(hostA.bb);
+  await hostA.getRpc().setPrefs({
+    glossaryProviderId: "antigravity-pool",
+    glossaryModel: "gemini-4-flash",
+    glossaryReasoningLevel: "low",
+  });
+
+  const startedAt = Date.now();
+  const savedA = (await hostA.getRpc().savePrompt({
+    prompt: "Собери короткий отчёт по релизам недели.",
+    source: "user",
+  })) as { item: StoredPromptItem; created: boolean };
+  assert.equal(savedA.created, true);
+  assert.equal(savedA.item.autofillStatus, "pending", "pending status must be set synchronously on save");
+  assert.ok(Date.now() - startedAt < 250, "savePrompt must return immediately without awaiting threads.spawn");
+
+  await waitForCondition(() => spawnEntered);
+
+  // Delete prompt BEFORE spawn resolves -> late worker thread gets deleted and prompt is never resurrected
+  await hostA.getRpc().deletePrompt({ id: savedA.item.id });
+  releaseSpawn!({ id: "thr_pf_late" });
+  await waitForCondition(() => hostA.deletedThreadIds.includes("thr_pf_late"));
+  const listA = (await hostA.getRpc().listPrompts({})) as { items: StoredPromptItem[] };
+  assert.equal(listA.items.length, 0);
+
+  // Part B: Failing getPrefs & failing setAutofillFailed must NOT fail savePrompt
+  let failPrefs = false;
+  const hostB = createPromptMockBb({
+    onKvGet: async (key) => {
+      if (failPrefs && key === "prefs") {
+        throw new Error("prefs storage offline");
+      }
+    },
+    onSpawn: async () => {
+      throw new Error("spawn offline");
+    },
+  });
+  t.after(() => hostB.cleanup());
+  await plugin(hostB.bb);
+  await hostB.getRpc().setPrefs({
+    glossaryProviderId: "antigravity-pool",
+    glossaryModel: "gemini-4-flash",
+    glossaryReasoningLevel: "low",
+  });
+  failPrefs = true;
+
+  const savedB = (await hostB.getRpc().savePrompt({
+    prompt: "Промпт, который должен сохраниться несмотря на сбой автозаполнения.",
+    source: "user",
+  })) as { item: StoredPromptItem; created: boolean };
+  assert.equal(savedB.created, true);
+  assert.equal(savedB.item.autofillStatus, "pending");
+  await waitForCondition(async () => {
+    const it = ((await hostB.getRpc().listPrompts({})) as { items: StoredPromptItem[] }).items[0];
+    return it?.autofillStatus === "failed";
+  });
+
+  // Part C: Double-click on autofillPrompt in the same tick spawns AT MOST ONE worker
+  let releaseDoubleSpawn: ((res: { id: string }) => void) | null = null;
+  const hostC = createPromptMockBb({
+    onSpawn: () =>
+      new Promise<{ id: string }>((resolve) => {
+        releaseDoubleSpawn = resolve;
+      }),
+  });
+  t.after(() => hostC.cleanup());
+  await plugin(hostC.bb);
+  await hostC.getRpc().setPrefs({
+    glossaryProviderId: "antigravity-pool",
+    glossaryModel: "gemini-4-flash",
+    glossaryReasoningLevel: "low",
+  });
+
+  const manualItem = (await hostC.getRpc().savePrompt({
+    prompt: "Manual retry double-click test prompt.",
+    autoFill: false,
+    source: "user",
+  })) as { item: StoredPromptItem };
+
+  const [click1, click2] = (await Promise.all([
+    hostC.getRpc().autofillPrompt({ id: manualItem.item.id }),
+    hostC.getRpc().autofillPrompt({ id: manualItem.item.id }),
+  ])) as Array<{ ok: boolean; started: boolean; reason?: string }>;
+
+  assert.equal(click1.ok, true);
+  assert.equal(click1.started, true);
+  assert.equal(click2.ok, true);
+  assert.equal(click2.started, false);
+  assert.equal(click2.reason, "already-pending");
+
+  await waitForCondition(() => hostC.spawnCalls.length === 1);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(hostC.spawnCalls.length, 1, "double-click must never spawn a second worker");
+  releaseDoubleSpawn!({ id: "thr_pf_single" });
+});
+
+test("prompt autofill review #3: categoryIsDefault displays and filters as localized General in EN and Общее in RU", () => {
+  const defaultPrompt: StoredPromptItem = {
+    id: "prm_en_default",
+    title: "Check API contracts",
+    prompt: "Verify OpenAPI spec matches handler types.",
+    category: DEFAULT_PROMPT_CATEGORY,
+    categoryIsDefault: true,
+    pinned: false,
+    source: "user",
+    usedCount: 0,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const customPrompt: StoredPromptItem = {
+    id: "prm_en_custom",
+    title: "SQL tuning",
+    prompt: "Check missing indexes.",
+    category: "Database",
+    pinned: false,
+    source: "user",
+    usedCount: 0,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  const enDefault = t("rolesDefaultDomain", {}, "en");
+  const ruDefault = t("rolesDefaultDomain", {}, "ru");
+  assert.equal(enDefault, "General");
+  assert.equal(ruDefault, "Общее");
+
+  // Card & pill category label uses localized default for categoryIsDefault
+  assert.equal(getPromptDisplayCategory(defaultPrompt, enDefault), "General");
+  assert.equal(getPromptDisplayCategory(defaultPrompt, ruDefault), "Общее");
+  assert.equal(getPromptDisplayCategory(customPrompt, enDefault), "Database");
+
+  // Filter in EN matches "General" and NOT raw Russian "Общее"
+  assert.deepEqual(
+    filterPrompts([defaultPrompt, customPrompt], { category: "General", defaultCategory: enDefault }).map((i) => i.id),
+    ["prm_en_default"],
+  );
+  assert.deepEqual(
+    filterPrompts([defaultPrompt, customPrompt], { category: "Общее", defaultCategory: enDefault }).map((i) => i.id),
+    [],
+  );
+  // Search by localized category name also works in EN
+  assert.deepEqual(
+    filterPrompts([defaultPrompt, customPrompt], { query: "general", defaultCategory: enDefault }).map((i) => i.id),
+    ["prm_en_default"],
+  );
 });
