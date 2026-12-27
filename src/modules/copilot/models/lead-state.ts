@@ -268,12 +268,98 @@ const STAGE_DISPLAY_LABELS: Record<"en" | "ru", Record<LeadStage, string>> = {
   },
 };
 
+const MANUAL_REVIEW_REASON_LABELS: Record<"en" | "ru", Record<string, string>> = {
+  en: {
+    max_iterations: "Automatic review reached its iteration limit.",
+    new_blockers_after_rework: "New blocking review findings appeared after rework.",
+    malformed_review_output_fallback:
+      "Reviewer returned an unstructured report — manual review is required.",
+  },
+  ru: {
+    max_iterations: "Достигнут лимит итераций автоматического ревью.",
+    new_blockers_after_rework: "После доработки появились новые блокирующие замечания.",
+    malformed_review_output_fallback:
+      "Ревьюер вернул неструктурированный отчёт — требуется ручная проверка.",
+  },
+};
+
+export function formatHandoffManualReviewReason(
+  rawReason: string | undefined,
+  locale: "en" | "ru",
+): string | undefined {
+  const cleaned = cleanStringField(rawReason);
+  if (!cleaned) return undefined;
+  const normalized = cleaned.toLowerCase();
+  const known = MANUAL_REVIEW_REASON_LABELS[locale][normalized];
+  if (known) return known;
+  if (/^[a-z0-9_]+$/.test(normalized) && normalized.includes("_")) {
+    const humanized = normalized.replace(/_/g, " ");
+    return locale === "ru"
+      ? `Требуется ручная проверка (${humanized}).`
+      : `Manual review required (${humanized}).`;
+  }
+  return cleaned;
+}
+
+function pluralRu(n: number, one: string, few: string, many: string): string {
+  const mod100 = Math.abs(n) % 100;
+  if (mod100 >= 11 && mod100 <= 14) return many;
+  const mod10 = mod100 % 10;
+  if (mod10 === 1) return one;
+  if (mod10 >= 2 && mod10 <= 4) return few;
+  return many;
+}
+
+export function formatRetryAfterLabel(
+  rawRetryAfter: string | undefined,
+  locale: "en" | "ru",
+  opts?: { nowMs?: number },
+): string | undefined {
+  const cleaned = cleanStringField(rawRetryAfter);
+  if (!cleaned) return undefined;
+  // Parse ISO 8601 / RFC date strings while preserving already-human phrases as-is.
+  const looksLikeTimestamp =
+    /^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}|$)/.test(cleaned) ||
+    /^[A-Za-z]{3},\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}/.test(cleaned);
+  if (!looksLikeTimestamp) return cleaned;
+  const parsedMs = Date.parse(cleaned);
+  if (!Number.isFinite(parsedMs)) return cleaned;
+
+  const nowMs = opts?.nowMs ?? Date.now();
+  const diffMs = parsedMs - nowMs;
+
+  if (diffMs <= 30_000) {
+    return locale === "ru" ? "в ближайшее время" : "soon";
+  }
+
+  const totalMinutes = Math.max(1, Math.round(diffMs / 60_000));
+  if (totalMinutes < 60) {
+    return locale === "ru"
+      ? `примерно через ${totalMinutes} ${pluralRu(totalMinutes, "минуту", "минуты", "минут")}`
+      : `in about ${totalMinutes} ${totalMinutes === 1 ? "minute" : "minutes"}`;
+  }
+
+  const totalHours = Math.round(diffMs / 3_600_000);
+  if (totalHours < 24) {
+    return locale === "ru"
+      ? `примерно через ${totalHours} ${pluralRu(totalHours, "час", "часа", "часов")}`
+      : `in about ${totalHours} ${totalHours === 1 ? "hour" : "hours"}`;
+  }
+
+  const totalDays = Math.max(1, Math.round(diffMs / 86_400_000));
+  return locale === "ru"
+    ? `примерно через ${totalDays} ${pluralRu(totalDays, "день", "дня", "дней")}`
+    : `in about ${totalDays} ${totalDays === 1 ? "day" : "days"}`;
+}
+
 export interface LeadPauseNoticeInput {
   handoffStatus: string;
   stage: LeadStage;
   pauseReason?: string;
   retryAfter?: string;
   manualReviewRequired?: boolean;
+  manualReviewReason?: string;
+  nowMs?: number;
   locale: "en" | "ru";
 }
 
@@ -281,8 +367,12 @@ export function formatLeadPauseNotice(input: LeadPauseNoticeInput): string {
   const isRu = input.locale === "ru";
   const normalized = input.handoffStatus.trim().toLowerCase();
   const stageLabel = STAGE_DISPLAY_LABELS[input.locale][input.stage];
-  const reason = cleanStringField(input.pauseReason);
-  const retryAfter = cleanStringField(input.retryAfter);
+  const reason =
+    cleanStringField(input.pauseReason) ??
+    formatHandoffManualReviewReason(input.manualReviewReason, input.locale);
+  const retryAfter = formatRetryAfterLabel(input.retryAfter, input.locale, {
+    nowMs: input.nowMs,
+  });
 
   if (normalized === "stopped") {
     if (isRu) {

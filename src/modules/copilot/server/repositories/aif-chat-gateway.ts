@@ -32,6 +32,7 @@ export interface HandoffStatusResult {
   pauseReason?: string;
   retryAfter?: string;
   manualReviewRequired?: boolean;
+  manualReviewReason?: string;
   revision?: number;
   paused?: boolean;
 }
@@ -80,9 +81,11 @@ function extractHandoffPauseDetails(rec: Record<string, unknown>): {
   pauseReason?: string;
   retryAfter?: string;
   manualReviewRequired?: boolean;
+  manualReviewReason?: string;
 } {
   const parts: string[] = [];
   let retryAfter: string | undefined;
+  let manualReviewReason: string | undefined;
 
   const block = asRecord(rec.block);
   if (block) {
@@ -119,12 +122,7 @@ function extractHandoffPauseDetails(rec: Record<string, unknown>): {
         }
       }
     }
-    if (parts.length === 0) {
-      const handoffReason = asTrimmedString(manualReview.handoffReason);
-      if (handoffReason) {
-        parts.push(`manual review (${handoffReason})`);
-      }
-    }
+    manualReviewReason = asTrimmedString(manualReview.handoffReason);
   }
 
   if (parts.length === 0) {
@@ -156,6 +154,7 @@ function extractHandoffPauseDetails(rec: Record<string, unknown>): {
     ...(pauseReason ? { pauseReason } : {}),
     ...(retryAfter ? { retryAfter } : {}),
     ...(manualReviewRequired ? { manualReviewRequired: true } : {}),
+    ...(manualReviewReason ? { manualReviewReason } : {}),
   };
 }
 
@@ -223,7 +222,8 @@ export function createAifChatGateway(bb: BbPluginApi): AifChatGateway {
       const taskId = asTrimmedString(rec.taskId) ?? asTrimmedString(rec.id);
       const status = asTrimmedString(rec.status);
       const summary = asTrimmedString(rec.summary);
-      const { pauseReason, retryAfter, manualReviewRequired } = extractHandoffPauseDetails(rec);
+      const { pauseReason, retryAfter, manualReviewRequired, manualReviewReason } =
+        extractHandoffPauseDetails(rec);
       const revision =
         typeof rec.revision === "number" && Number.isFinite(rec.revision) ? rec.revision : undefined;
       const paused = typeof rec.paused === "boolean" ? rec.paused : undefined;
@@ -234,6 +234,7 @@ export function createAifChatGateway(bb: BbPluginApi): AifChatGateway {
         ...(pauseReason ? { pauseReason } : {}),
         ...(retryAfter ? { retryAfter } : {}),
         ...(manualReviewRequired ? { manualReviewRequired: true } : {}),
+        ...(manualReviewReason ? { manualReviewReason } : {}),
         ...(revision !== undefined ? { revision } : {}),
         ...(paused !== undefined ? { paused } : {}),
       };

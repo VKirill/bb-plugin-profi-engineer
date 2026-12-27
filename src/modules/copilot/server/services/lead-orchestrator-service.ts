@@ -18,6 +18,7 @@ import {
   canConfirmProposal,
   completeLeadStage,
   createDefaultLeadCycleState,
+  formatHandoffManualReviewReason,
   formatLeadPauseNotice,
   formatLeadReturnSummary,
   mapHandoffStatusToLeadStage,
@@ -268,6 +269,30 @@ function isActiveHandoffProposalStatus(status: CopilotProposal["status"] | undef
   return status === "running" || status === "awaiting_decision";
 }
 
+function omitProposalFields<K extends keyof CopilotProposal>(
+  proposal: CopilotProposal,
+  keys: readonly K[],
+): Omit<CopilotProposal, K> {
+  const excluded = new Set<string>(keys as readonly string[]);
+  const next: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(proposal)) {
+    if (!excluded.has(k) && v !== undefined) {
+      next[k] = v;
+    }
+  }
+  return next as Omit<CopilotProposal, K>;
+}
+
+function cleanProposal(proposal: CopilotProposal): CopilotProposal {
+  return omitProposalFields(proposal, []) as CopilotProposal;
+}
+
+function cleanOptionalProposal(
+  proposal: CopilotProposal | null | undefined,
+): { proposal?: CopilotProposal } {
+  return proposal ? { proposal: cleanProposal(proposal) } : {};
+}
+
 export function createLeadOrchestratorService(
   deps: LeadOrchestratorServiceDeps,
 ): LeadOrchestratorService {
@@ -286,6 +311,7 @@ export function createLeadOrchestratorService(
   const outcomeTimers = new Set<ReturnType<typeof setTimeout>>();
   const pauseNoticeBackoffs = new Map<string, { attempts: number; nextRetryAt: number }>();
   const pauseNoticeInFlight = new Set<string>();
+  const deliveredPauseEpisodes = new Map<string, string>();
   // Once a target has carried multiple tasks, a legacy untagged status is ambiguous
   // even after one proposal has finished or dropped out of the history window.
   const sharedHandoffs = new Set<string>();
@@ -400,7 +426,9 @@ export function createLeadOrchestratorService(
         return {
           ...state,
           proposals: state.proposals.map((p) =>
-            p.summaryPending ? { ...p, summaryPending: undefined, updatedAt: Date.now() } : p,
+            p.summaryPending
+              ? { ...omitProposalFields(p, ["summaryPending"]), updatedAt: Date.now() }
+              : p,
           ),
         };
       })
@@ -410,6 +438,7 @@ export function createLeadOrchestratorService(
   const stopTracking = (threadId: string, proposalId: string) => {
     pauseNoticeBackoffs.delete(proposalId);
     pauseNoticeInFlight.delete(proposalId);
+    deliveredPauseEpisodes.delete(proposalId);
     const runs = trackedRuns.get(threadId);
     const tracked = runs?.get(proposalId);
     if (!runs || !tracked) return;
@@ -435,6 +464,7 @@ export function createLeadOrchestratorService(
     pendingSpawns.clear();
     pauseNoticeBackoffs.clear();
     pauseNoticeInFlight.clear();
+    deliveredPauseEpisodes.clear();
   });
 
   // Handoff may publish its final status after the last idle, with no further thread event.
@@ -558,6 +588,9 @@ export function createLeadOrchestratorService(
 
   const enrichState = (state: CopilotState, aifChatAvailable: boolean): CopilotState => ({
     ...state,
+    ...(state.proposals
+      ? { proposals: state.proposals.map((p) => omitProposalFields(p, []) as CopilotProposal) }
+      : {}),
     aifChatAvailable,
     ...(state.mode === "lead" && !state.leadCycle
       ? { leadCycle: createDefaultLeadCycleState() }
@@ -761,15 +794,16 @@ export function createLeadOrchestratorService(
         decided =
           status === "rejected"
             ? {
-                ...proposal,
+                ...omitProposalFields(proposal, [
+                  "pauseReason",
+                  "activePauseKey",
+                  "lastPauseNoticeKey",
+                  "summaryPending",
+                ]),
                 status,
-                pauseReason: undefined,
-                activePauseKey: undefined,
-                lastPauseNoticeKey: undefined,
-                summaryPending: undefined,
                 updatedAt: Date.now(),
               }
-            : { ...proposal, status, updatedAt: Date.now() };
+            : { ...omitProposalFields(proposal, []), status, updatedAt: Date.now() };
         proposals[index] = decided;
         return { ...current, proposals };
       });
@@ -822,7 +856,7 @@ export function createLeadOrchestratorService(
 
     const selfCompletionPending = async (proposal: CopilotProposal, state: CopilotState): Promise<ConfirmProposalResult> => ({
       ok: false,
-      proposal,
+      proposal: cleanProposal(proposal),
       state: enrichState(state, aifChatGateway.getCachedAvailability()),
       error: await confirmationError("copilot.lead.confirmError.selfPending", proposal),
     });
@@ -865,14 +899,14 @@ export function createLeadOrchestratorService(
           return {
             ok: true,
             alreadyLaunched: true,
-            proposal,
+            proposal: cleanProposal(proposal),
             state: enrichState(state, aifChatGateway.getCachedAvailability()),
           };
         }
 
         const blocked = async (key: I18nKey): Promise<ConfirmProposalResult> => ({
           ok: false,
-          proposal,
+          ...cleanOptionalProposal(proposal),
           state: enrichState(state, aifChatGateway.getCachedAvailability()),
           error: await confirmationError(key, proposal),
         });
@@ -927,7 +961,7 @@ export function createLeadOrchestratorService(
           restored.proposals?.find((p) => p.id === proposalId) ?? activeProposal;
         return {
           ok: false,
-          proposal: restoredProposal,
+          proposal: cleanProposal(restoredProposal),
           state: enrichState(restored, aifChatGateway.getCachedAvailability()),
           error: await confirmationError("copilot.lead.confirmError.modeChanged", restoredProposal),
         };
@@ -1169,7 +1203,7 @@ export function createLeadOrchestratorService(
             : launched;
         return {
           ok: true,
-          proposal: current.proposal ?? launched.proposal,
+          proposal: cleanProposal(current.proposal ?? launched.proposal),
           state: enrichState(current.state, aifChatGateway.getCachedAvailability()),
         };
       };
@@ -1196,7 +1230,7 @@ export function createLeadOrchestratorService(
               error: locale === "ru"
                 ? "Не удалось отправить сообщение в правый чат. Подтвердите шаг ещё раз."
                 : "Could not notify the companion. Retry confirmation.",
-              proposal: activeProposal,
+              proposal: cleanProposal(activeProposal),
               state: enrichState(restored, aifChatGateway.getCachedAvailability()),
             };
           }
@@ -1229,7 +1263,7 @@ export function createLeadOrchestratorService(
               error: locale === "ru"
                 ? "Не удалось отправить сообщение в правый чат. Подтвердите шаг ещё раз."
                 : "Could not notify the companion. Retry confirmation.",
-              proposal: activeProposal,
+              proposal: cleanProposal(activeProposal),
               state: enrichState(restored, aifChatGateway.getCachedAvailability()),
             };
           }
@@ -1286,7 +1320,7 @@ export function createLeadOrchestratorService(
           );
           return {
             ok: true,
-            proposal: completedProposal,
+            proposal: cleanProposal(completedProposal),
             state: enrichState(updatedState, aifChatGateway.getCachedAvailability()),
           };
         }
@@ -1422,7 +1456,7 @@ export function createLeadOrchestratorService(
           );
           return {
             ok: false,
-            proposal: failedProposal,
+            proposal: cleanProposal(failedProposal),
             state: enrichState(updatedState, false),
             error: await confirmationError("copilot.lead.handoffUnavailable", failedProposal),
           };
@@ -1461,7 +1495,7 @@ export function createLeadOrchestratorService(
 
         return {
           ok: true,
-          proposal: runningProposal,
+          proposal: cleanProposal(runningProposal),
           state: enrichState(updatedState, true),
         };
       } catch (err) {
@@ -1480,12 +1514,12 @@ export function createLeadOrchestratorService(
           const fallbackState = await copilotRepo.getState(scopeKey).catch(() => state);
           return {
             ok: true,
-            proposal: {
+            proposal: cleanProposal({
               ...launchingProposal,
               status: "running",
               ...(registeredTargetThreadId ? { targetThreadId: registeredTargetThreadId } : {}),
               updatedAt: Date.now(),
-            },
+            }),
             state: enrichState(fallbackState, aifChatGateway.getCachedAvailability()),
           };
         }
@@ -1506,7 +1540,7 @@ export function createLeadOrchestratorService(
         );
         return {
           ok: false,
-          proposal: failedProposal,
+          proposal: cleanProposal(failedProposal),
           state: enrichState(updatedState ?? state, aifChatGateway.getCachedAvailability()),
           error: errMsg,
         };
@@ -1537,7 +1571,7 @@ export function createLeadOrchestratorService(
     }
     return {
       ok: Boolean(decided),
-      proposal: decided ?? proposal,
+      ...cleanOptionalProposal(decided ?? proposal),
       state: enrichState(state, aifChatGateway.getCachedAvailability()),
       ...(decided ? {} : { error: proposal ? `Proposal is already ${proposal.status}` : "Proposal not found" }),
     };
@@ -1605,11 +1639,12 @@ export function createLeadOrchestratorService(
               proposals: latest.proposals?.map((p) =>
                 p === current
                   ? {
-                      ...p,
+                      ...omitProposalFields(p, [
+                        "pauseReason",
+                        "activePauseKey",
+                        "lastPauseNoticeKey",
+                      ]),
                       status: "running" as const,
-                      pauseReason: undefined,
-                      activePauseKey: undefined,
-                      lastPauseNoticeKey: undefined,
                       updatedAt: Date.now(),
                     }
                   : p,
@@ -1622,6 +1657,7 @@ export function createLeadOrchestratorService(
     if (updated) {
       pauseNoticeBackoffs.delete(run.proposalId);
       pauseNoticeInFlight.delete(run.proposalId);
+      deliveredPauseEpisodes.delete(run.proposalId);
       bb.log.debug(`${HANDOFF_LOG} active proposalId=${run.proposalId} stage=${stage ?? "unchanged"}`);
     }
     return state;
@@ -1633,9 +1669,12 @@ export function createLeadOrchestratorService(
     statusRes: HandoffStatusResult,
   ): Promise<CopilotState> => {
     const handoffStatus = statusRes.status ?? "blocked_external";
-    const pauseReason = statusRes.pauseReason;
+    const prefsForReason =
+      !statusRes.pauseReason && statusRes.manualReviewReason ? await getPrefs() : null;
+    let pauseReason = statusRes.pauseReason;
     let episodeKey = "";
     let needsNotice = false;
+    let needsNoticeKeyBackfill = false;
     let companionThreadId: string | undefined = run.companionThreadId;
     let noticeStage: LeadStage = run.stage;
     let proposalReason = "";
@@ -1655,12 +1694,19 @@ export function createLeadOrchestratorService(
       companionThreadId = companionThreadId ?? current.companionThreadId;
       noticeStage = latest.leadCycle?.currentStage ?? current.stage;
       proposalReason = current.reason;
+      if (!pauseReason && statusRes.manualReviewReason && prefsForReason) {
+        const reasonLocale = resolveLocale(prefsForReason, current.reason);
+        pauseReason = formatHandoffManualReviewReason(statusRes.manualReviewReason, reasonLocale);
+      }
       // Keep one continuous pause episode key even if pauseReason appears or changes between polls.
       episodeKey =
         current.status === "awaiting_decision" && current.activePauseKey
           ? current.activePauseKey
           : `pause_${Date.now()}_${randomUUID().slice(0, 6)}`;
-      needsNotice = current.lastPauseNoticeKey !== episodeKey;
+      const alreadyDeliveredInMemory = deliveredPauseEpisodes.get(run.proposalId) === episodeKey;
+      needsNotice = current.lastPauseNoticeKey !== episodeKey && !alreadyDeliveredInMemory;
+      needsNoticeKeyBackfill =
+        alreadyDeliveredInMemory && current.lastPauseNoticeKey !== episodeKey;
       const needsStateChange =
         current.status !== "awaiting_decision" ||
         current.pauseReason !== pauseReason ||
@@ -1671,9 +1717,9 @@ export function createLeadOrchestratorService(
         proposals: latest.proposals?.map((p) =>
           p === current
             ? {
-                ...p,
+                ...omitProposalFields(p, ["pauseReason"]),
                 status: "awaiting_decision" as const,
-                pauseReason,
+                ...(pauseReason ? { pauseReason } : {}),
                 activePauseKey: episodeKey,
                 updatedAt: Date.now(),
               }
@@ -1688,6 +1734,36 @@ export function createLeadOrchestratorService(
       );
     }
 
+    const persistDeliveredPauseKey = async (): Promise<CopilotState | null> => {
+      try {
+        const res = await copilotRepo.updateState(run.scopeKey, (latest) => {
+          const current = latest.proposals?.find((p) => p.id === run.proposalId);
+          if (
+            !current ||
+            current.status !== "awaiting_decision" ||
+            current.activePauseKey !== episodeKey ||
+            current.lastPauseNoticeKey === episodeKey
+          ) {
+            return null;
+          }
+          return {
+            ...latest,
+            proposals: latest.proposals?.map((p) =>
+              p === current ? { ...p, lastPauseNoticeKey: episodeKey, updatedAt: Date.now() } : p,
+            ),
+          };
+        });
+        return res.state;
+      } catch {
+        return null;
+      }
+    };
+
+    if (needsNoticeKeyBackfill && episodeKey && !disposed) {
+      const backfilled = await persistDeliveredPauseKey();
+      return backfilled ?? state;
+    }
+
     if (needsNotice && episodeKey && !disposed) {
       const now = Date.now();
       const existingBackoff = pauseNoticeBackoffs.get(run.proposalId);
@@ -1700,7 +1776,7 @@ export function createLeadOrchestratorService(
 
       pauseNoticeInFlight.add(run.proposalId);
       try {
-        const prefs = await getPrefs();
+        const prefs = prefsForReason ?? (await getPrefs());
         const locale = resolveLocale(prefs, `${proposalReason}\n${pauseReason ?? ""}`);
         const noticeText = formatLeadPauseNotice({
           handoffStatus,
@@ -1708,6 +1784,7 @@ export function createLeadOrchestratorService(
           pauseReason,
           retryAfter: statusRes.retryAfter,
           manualReviewRequired: statusRes.manualReviewRequired,
+          manualReviewReason: statusRes.manualReviewReason,
           locale,
         });
         const targetCompanion =
@@ -1723,27 +1800,11 @@ export function createLeadOrchestratorService(
         if (!sent.ok) {
           throw new Error("send-rejected");
         }
+        // Remember delivery in memory before persisting so a KV write failure cannot trigger duplicate notices.
+        deliveredPauseEpisodes.set(run.proposalId, episodeKey);
         pauseNoticeBackoffs.delete(run.proposalId);
         // Record delivery only if still in the same continuous pause episode.
-        await copilotRepo
-          .updateState(run.scopeKey, (latest) => {
-            const current = latest.proposals?.find((p) => p.id === run.proposalId);
-            if (
-              !current ||
-              current.status !== "awaiting_decision" ||
-              current.activePauseKey !== episodeKey ||
-              current.lastPauseNoticeKey === episodeKey
-            ) {
-              return null;
-            }
-            return {
-              ...latest,
-              proposals: latest.proposals?.map((p) =>
-                p === current ? { ...p, lastPauseNoticeKey: episodeKey, updatedAt: Date.now() } : p,
-              ),
-            };
-          })
-          .catch(() => undefined);
+        await persistDeliveredPauseKey();
       } catch {
         const attempts = (pauseNoticeBackoffs.get(run.proposalId)?.attempts ?? 0) + 1;
         const retryMs = Math.min(
@@ -1834,7 +1895,10 @@ export function createLeadOrchestratorService(
       // A concurrent idle, failure or plugin shutdown can retire this run during the RPC.
       if (disposed || (observed && !isTracked(targetThreadId, observed))) {
         const latest = await copilotRepo.getProposal(scopeKey, proposalId);
-        return { proposal: latest.proposal, state: enrichState(latest.state, aifChatAvailable) };
+        return {
+          proposal: latest.proposal ? cleanProposal(latest.proposal) : null,
+          state: enrichState(latest.state, aifChatAvailable),
+        };
       }
       const tracked: TrackedLeadRun = observed ?? {
         scopeKey,
@@ -1856,7 +1920,7 @@ export function createLeadOrchestratorService(
     }
 
     return {
-      proposal,
+      proposal: proposal ? cleanProposal(proposal) : null,
       state: enrichState(state, aifChatAvailable),
     };
   };
@@ -1869,7 +1933,9 @@ export function createLeadOrchestratorService(
         return {
           ...state,
           proposals: state.proposals?.map((p) =>
-            p === match ? { ...p, summaryPending: undefined, updatedAt: Date.now() } : p,
+            p === match
+              ? { ...omitProposalFields(p, ["summaryPending"]), updatedAt: Date.now() }
+              : p,
           ),
         };
       })
@@ -1919,9 +1985,11 @@ export function createLeadOrchestratorService(
         if (!match?.summaryPending) return null;
         return {
           ...state,
-          proposals: state.proposals?.map((p) => p === match
-            ? { ...p, summary, summaryPending: undefined, updatedAt: Date.now() }
-            : p),
+          proposals: state.proposals?.map((p) =>
+            p === match
+              ? { ...omitProposalFields(p, ["summaryPending"]), summary, updatedAt: Date.now() }
+              : p,
+          ),
         };
       });
       bb.log.info(`${log} summary-delivered companionThreadId=${companionThreadId}`);
@@ -1985,16 +2053,18 @@ export function createLeadOrchestratorService(
         });
         const shouldDeliver = state.mode === "lead";
         const terminal: CopilotProposal = {
-          ...match,
+          ...omitProposalFields(match, [
+            "queuedMessageId",
+            "pauseReason",
+            "activePauseKey",
+            "lastPauseNoticeKey",
+            "summaryPending",
+          ]),
           status,
           targetThreadId: opts.threadId,
           ...(tracked.handoffTaskId ? { handoffTaskId: tracked.handoffTaskId } : {}),
-          queuedMessageId: undefined,
-          pauseReason: undefined,
-          activePauseKey: undefined,
-          lastPauseNoticeKey: undefined,
           summary: fallbackSummary,
-          ...(shouldDeliver ? { summaryPending: true } : { summaryPending: undefined }),
+          ...(shouldDeliver ? { summaryPending: true } : {}),
           ...(opts.failed && opts.errorMessage ? { error: opts.errorMessage } : {}),
           updatedAt: Date.now(),
         };
@@ -2186,10 +2256,14 @@ export function createLeadOrchestratorService(
         return {
           ...state,
           proposals: state.proposals?.map((p) =>
-            p === match ? {
-              ...p, queuedMessageId: undefined, dispatchedMessageId: queuedMessageId, updatedAt: Date.now(),
-              ...(tracked.restoredTurn?.leftTurn ? { leftTurn: tracked.restoredTurn.leftTurn } : {}),
-            } : p,
+            p === match
+              ? {
+                  ...omitProposalFields(p, ["queuedMessageId"]),
+                  dispatchedMessageId: queuedMessageId,
+                  updatedAt: Date.now(),
+                  ...(tracked.restoredTurn?.leftTurn ? { leftTurn: tracked.restoredTurn.leftTurn } : {}),
+                }
+              : p,
           ),
           ...(state.mode === "lead"
             ? { leadCycle: progressLeadStage(state.leadCycle, tracked.stage) }
@@ -2243,9 +2317,8 @@ export function createLeadOrchestratorService(
         const match = state.proposals?.find((p) => p.id === tracked.proposalId);
         if (!match || (match.status !== "running" && match.status !== "launching")) return null;
         const terminal: CopilotProposal = {
-          ...match,
+          ...omitProposalFields(match, ["queuedMessageId"]),
           status,
-          queuedMessageId: undefined,
           ...(opts.failed && opts.errorMessage ? { error: opts.errorMessage } : {}),
           updatedAt: Date.now(),
         };

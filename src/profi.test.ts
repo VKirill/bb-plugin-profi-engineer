@@ -68,6 +68,54 @@ import { BUILTIN_SVGS, isRelevantWikiTitle, matchBuiltinSvgKey } from "./visuals
 
 // ==================== FAKE BB HOST FOR REAL SERVER.TS INTEGRATION TESTS ====================
 
+function assertStrictJsonValue(value: unknown, path = "$result", seen = new Set<object>()): void {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`rpc result at ${path} is not a JSON value (${String(value)})`);
+    }
+    return;
+  }
+  if (typeof value !== "object") {
+    throw new Error(`rpc result at ${path} is not a JSON value (${typeof value})`);
+  }
+  if (seen.has(value)) {
+    throw new Error(`rpc result at ${path} is not a JSON value (circular)`);
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        assertStrictJsonValue(value[i], `${path}[${i}]`, seen);
+      }
+      return;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`rpc result at ${path} is not a JSON value (${proto?.constructor?.name ?? "object"})`);
+    }
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      assertStrictJsonValue(v, `${path}.${k}`, seen);
+    }
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function wrapStrictJsonRpcHandlers(
+  handlers: Record<string, (input: unknown) => Promise<unknown>>,
+): Record<string, (input: unknown) => Promise<unknown>> {
+  const wrapped: Record<string, (input: unknown) => Promise<unknown>> = {};
+  for (const [name, fn] of Object.entries(handlers)) {
+    wrapped[name] = async (input: unknown) => {
+      const res = await fn(input);
+      assertStrictJsonValue(res, `$result`);
+      return res;
+    };
+  }
+  return wrapped;
+}
+
 function createMockBb(opts?: {
   threads?: Record<string, Record<string, unknown>>;
   metadata?: Record<string, Record<string, unknown>>;
@@ -221,7 +269,7 @@ function createMockBb(opts?: {
         await fn(payload);
       }
     },
-    getRpc: () => rpcHandlers,
+    getRpc: () => wrapStrictJsonRpcHandlers(rpcHandlers),
     getConfigure: () => configureFn,
     metadata,
     kv,

@@ -24,7 +24,10 @@ import {
   canConfirmProposal,
   completeLeadStage,
   createDefaultLeadCycleState,
+  formatHandoffManualReviewReason,
+  formatLeadPauseNotice,
   formatLeadReturnSummary,
+  formatRetryAfterLabel,
   isRepeatedHint,
   matchesCheckedDraft,
   parseLeadSummaryOutput,
@@ -935,6 +938,54 @@ function makeTurnEvents(turns: Array<{ user: string; assistant: string }>): Arra
   return desc;
 }
 
+function assertStrictJsonValue(value: unknown, path = "$result", seen = new Set<object>()): void {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`rpc result at ${path} is not a JSON value (${String(value)})`);
+    }
+    return;
+  }
+  if (typeof value !== "object") {
+    throw new Error(`rpc result at ${path} is not a JSON value (${typeof value})`);
+  }
+  if (seen.has(value)) {
+    throw new Error(`rpc result at ${path} is not a JSON value (circular)`);
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        assertStrictJsonValue(value[i], `${path}[${i}]`, seen);
+      }
+      return;
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new Error(`rpc result at ${path} is not a JSON value (${proto?.constructor?.name ?? "object"})`);
+    }
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      assertStrictJsonValue(v, `${path}.${k}`, seen);
+    }
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function wrapStrictJsonRpcHandlers(
+  handlers: Record<string, (input: unknown) => Promise<unknown>>,
+): Record<string, (input: unknown) => Promise<unknown>> {
+  const wrapped: Record<string, (input: unknown) => Promise<unknown>> = {};
+  for (const [name, fn] of Object.entries(handlers)) {
+    wrapped[name] = async (input: unknown) => {
+      const res = await fn(input);
+      assertStrictJsonValue(res, `$result`);
+      return res;
+    };
+  }
+  return wrapped;
+}
+
 function createWatchMockBb(opts?: {
   kv?: Map<string, unknown>;
   threads?: Record<string, Record<string, unknown>>;
@@ -1189,7 +1240,7 @@ function createWatchMockBb(opts?: {
         await fn(payload);
       }
     },
-    getRpc: () => rpcHandlers,
+    getRpc: () => wrapStrictJsonRpcHandlers(rpcHandlers),
     getConfigure: () => configureFn,
     getTool: (name: string) => registeredTools.get(name),
     cleanup: () => {
@@ -7509,4 +7560,369 @@ test("review #5 & string question: Russian pause uses translated stage, retryAft
     proposalId,
   })) as { proposal: CopilotProposal };
   assert.equal(withQuestion.proposal.pauseReason, "Уточните ветку для слияния?");
+});
+
+test("v1.4.3 regression: reject/confirm/status omit cleared and missing fields (strict JSON)", async (t) => {
+  const kv = new Map<string, unknown>();
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_json", taskId: "task_json_1", status: "implementing" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return {
+          id: "task_json_1",
+          threadId: "thr_hoff_json",
+          status: "stopped",
+          paused: true,
+          question: "Нужно решение",
+        };
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+
+  // 1) Ordinary Cancel on a pending proposal returns clean strict JSON without cleared undefined keys.
+  const pendingToolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "implement",
+      reason: "Отменить не запущенный план.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const pendingCardId = extractCardIdFromToolResult(pendingToolRes);
+  const { card: pendingCard } = (await host.getRpc().getCard({ cardId: pendingCardId })) as {
+    card: ProfiCardPayload;
+  };
+  const rejectedPending = (await host.getRpc().rejectCopilotProposal({
+    scopeKey: "thread:thr_main",
+    proposalId: pendingCard.proposal!.proposalId,
+  })) as { ok: boolean; proposal?: Record<string, unknown> };
+  assert.equal(rejectedPending.ok, true);
+  assert.equal(rejectedPending.proposal?.status, "rejected");
+  for (const clearedKey of ["pauseReason", "activePauseKey", "lastPauseNoticeKey", "summaryPending"]) {
+    assert.equal(Object.hasOwn(rejectedPending.proposal!, clearedKey), false);
+  }
+
+  // 2) Missing proposal on reject & confirm omits `proposal` key cleanly (strict JSON).
+  const missingReject = (await host.getRpc().rejectCopilotProposal({
+    scopeKey: "thread:thr_main",
+    proposalId: "prop_missing",
+  })) as Record<string, unknown>;
+  assert.equal(missingReject.ok, false);
+  assert.equal(Object.hasOwn(missingReject, "proposal"), false);
+
+  const missingConfirm = (await host.getRpc().confirmCopilotProposal({
+    scopeKey: "thread:thr_main",
+    proposalId: "prop_missing",
+  })) as Record<string, unknown>;
+  assert.equal(missingConfirm.ok, false);
+  assert.equal(Object.hasOwn(missingConfirm, "proposal"), false);
+
+  // 3) Stop tracking on a paused proposal omits all pause keys cleanly.
+  const pausedToolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "implement",
+      reason: "Остановить слежение после паузы.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const pausedCardId = extractCardIdFromToolResult(pausedToolRes);
+  const { card: pausedCard } = (await host.getRpc().getCard({ cardId: pausedCardId })) as {
+    card: ProfiCardPayload;
+  };
+  const pausedId = pausedCard.proposal!.proposalId;
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: pausedId });
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId: pausedId });
+  const stoppedTracking = (await host.getRpc().rejectCopilotProposal({
+    scopeKey: "thread:thr_main",
+    proposalId: pausedId,
+  })) as { ok: boolean; proposal?: Record<string, unknown> };
+  assert.equal(stoppedTracking.ok, true);
+  assert.equal(stoppedTracking.proposal?.status, "rejected");
+  for (const clearedKey of ["pauseReason", "activePauseKey", "lastPauseNoticeKey", "summaryPending"]) {
+    assert.equal(Object.hasOwn(stoppedTracking.proposal!, clearedKey), false);
+  }
+});
+
+test("v1.4.3 regression: delivered pause episodeKey stays remembered in memory when KV write fails", async (t) => {
+  const kv = new Map<string, unknown>();
+  let failLastNoticeWrite = false;
+  let handoffResponse: Record<string, unknown> = {
+    id: "task_mem_1",
+    threadId: "thr_hoff_mem",
+    status: "blocked_external",
+    block: { blockedReason: "Нужно подтвердить лимит." },
+  };
+
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onKvSet: async (key, val) => {
+      if (
+        failLastNoticeWrite &&
+        key === "copilot:state:thread:thr_main" &&
+        JSON.stringify(val).includes('"lastPauseNoticeKey"')
+      ) {
+        throw new Error("transient KV write error on lastPauseNoticeKey");
+      }
+    },
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_mem", taskId: "task_mem_1", status: "implementing" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return handoffResponse;
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "implement",
+      reason: "Проверить память доставленной паузы.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+
+  // Fail KV persistence of lastPauseNoticeKey immediately after the notice is sent.
+  failLastNoticeWrite = true;
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId });
+  assert.equal(host.sentCalls.length, 1, "first pause notice should be sent");
+
+  // Subsequent poll during the same continuous pause must NOT send a duplicate even though KV lacks lastPauseNoticeKey.
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId });
+  assert.equal(host.sentCalls.length, 1, "in-memory episodeKey must suppress duplicate notice");
+
+  // Once KV recovers, the next poll backfills lastPauseNoticeKey without re-sending.
+  failLastNoticeWrite = false;
+  const recovered = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+  assert.equal(host.sentCalls.length, 1);
+  assert.equal(recovered.proposal.lastPauseNoticeKey, recovered.proposal.activePauseKey);
+
+  // Resume then pause a second time -> new episode sends a fresh notice.
+  handoffResponse = { id: "task_mem_1", threadId: "thr_hoff_mem", status: "implementing", paused: false };
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId });
+  handoffResponse = {
+    id: "task_mem_1",
+    threadId: "thr_hoff_mem",
+    status: "blocked_external",
+    block: { blockedReason: "Вторая пауза." },
+  };
+  await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId });
+  assert.equal(host.sentCalls.length, 2, "new pause episode after resume should deliver one fresh notice");
+});
+
+test("v1.4.3 unit: formatRetryAfterLabel and formatHandoffManualReviewReason humanize raw codes and relative ISO timestamps", () => {
+  const nowMs = Date.parse("2026-12-27T18:00:00.000Z");
+  const isoAfter = (ms: number) => new Date(nowMs + ms).toISOString();
+
+  // Russian minute declensions: 1, 2, 5, 11, 21 minutes
+  assert.equal(formatRetryAfterLabel(isoAfter(60_000), "ru", { nowMs }), "примерно через 1 минуту");
+  assert.equal(formatRetryAfterLabel(isoAfter(2 * 60_000), "ru", { nowMs }), "примерно через 2 минуты");
+  assert.equal(formatRetryAfterLabel(isoAfter(5 * 60_000), "ru", { nowMs }), "примерно через 5 минут");
+  assert.equal(formatRetryAfterLabel(isoAfter(11 * 60_000), "ru", { nowMs }), "примерно через 11 минут");
+  assert.equal(formatRetryAfterLabel(isoAfter(21 * 60_000), "ru", { nowMs }), "примерно через 21 минуту");
+
+  // English minutes
+  assert.equal(formatRetryAfterLabel(isoAfter(60_000), "en", { nowMs }), "in about 1 minute");
+  assert.equal(formatRetryAfterLabel(isoAfter(15 * 60_000), "en", { nowMs }), "in about 15 minutes");
+
+  // Hours
+  assert.equal(formatRetryAfterLabel(isoAfter(60 * 60_000), "ru", { nowMs }), "примерно через 1 час");
+  assert.equal(formatRetryAfterLabel(isoAfter(2 * 60 * 60_000), "ru", { nowMs }), "примерно через 2 часа");
+  assert.equal(formatRetryAfterLabel(isoAfter(5 * 60 * 60_000), "ru", { nowMs }), "примерно через 5 часов");
+  assert.equal(formatRetryAfterLabel(isoAfter(2 * 60 * 60_000), "en", { nowMs }), "in about 2 hours");
+
+  // More than a day
+  assert.equal(formatRetryAfterLabel(isoAfter(50 * 60 * 60_000), "ru", { nowMs }), "примерно через 2 дня");
+  assert.equal(formatRetryAfterLabel(isoAfter(50 * 60 * 60_000), "en", { nowMs }), "in about 2 days");
+
+  // Past or almost due
+  assert.equal(formatRetryAfterLabel(isoAfter(-60_000), "ru", { nowMs }), "в ближайшее время");
+  assert.equal(formatRetryAfterLabel(isoAfter(15_000), "ru", { nowMs }), "в ближайшее время");
+  assert.equal(formatRetryAfterLabel(isoAfter(-60_000), "en", { nowMs }), "soon");
+  assert.equal(formatRetryAfterLabel(isoAfter(15_000), "en", { nowMs }), "soon");
+
+  // Unrecognized non-timestamp text passes through cleanly
+  assert.equal(formatRetryAfterLabel("через 5 минут", "ru", { nowMs }), "через 5 минут");
+  assert.equal(formatRetryAfterLabel("next window", "en", { nowMs }), "next window");
+
+  // Timezone invariance: identical output under TZ=UTC and TZ=Europe/Moscow
+  const prevTz = process.env.TZ;
+  try {
+    const sampleIso = isoAfter(15 * 60_000);
+    process.env.TZ = "UTC";
+    const utcRu = formatRetryAfterLabel(sampleIso, "ru", { nowMs });
+    const utcEn = formatRetryAfterLabel(sampleIso, "en", { nowMs });
+    const utcNotice = formatLeadPauseNotice({
+      handoffStatus: "review",
+      stage: "verify",
+      manualReviewRequired: true,
+      manualReviewReason: "max_iterations",
+      retryAfter: sampleIso,
+      nowMs,
+      locale: "ru",
+    });
+
+    process.env.TZ = "Europe/Moscow";
+    const mskRu = formatRetryAfterLabel(sampleIso, "ru", { nowMs });
+    const mskEn = formatRetryAfterLabel(sampleIso, "en", { nowMs });
+    const mskNotice = formatLeadPauseNotice({
+      handoffStatus: "review",
+      stage: "verify",
+      manualReviewRequired: true,
+      manualReviewReason: "max_iterations",
+      retryAfter: sampleIso,
+      nowMs,
+      locale: "ru",
+    });
+
+    assert.equal(utcRu, "примерно через 15 минут");
+    assert.equal(mskRu, utcRu);
+    assert.equal(mskEn, utcEn);
+    assert.equal(mskNotice, utcNotice);
+    assert.match(mskNotice, /примерно через 15 минут/);
+    assert.match(mskNotice, /Достигнут лимит итераций автоматического ревью/);
+    assert.doesNotMatch(mskNotice, /max_iterations/);
+    assert.doesNotMatch(mskNotice, /2026-12-27T/);
+  } finally {
+    if (prevTz === undefined) {
+      delete process.env.TZ;
+    } else {
+      process.env.TZ = prevTz;
+    }
+  }
+
+  // Known manual review codes translate cleanly in RU and EN
+  assert.equal(
+    formatHandoffManualReviewReason("max_iterations", "ru"),
+    "Достигнут лимит итераций автоматического ревью.",
+  );
+  assert.equal(
+    formatHandoffManualReviewReason("max_iterations", "en"),
+    "Automatic review reached its iteration limit.",
+  );
+  assert.equal(
+    formatHandoffManualReviewReason("new_blockers_after_rework", "ru"),
+    "После доработки появились новые блокирующие замечания.",
+  );
+  assert.equal(
+    formatHandoffManualReviewReason("malformed_review_output_fallback", "ru"),
+    "Ревьюер вернул неструктурированный отчёт — требуется ручная проверка.",
+  );
+  assert.equal(
+    formatHandoffManualReviewReason("custom_gate_timeout", "en"),
+    "Manual review required (custom gate timeout).",
+  );
+});
+
+test("v1.4.3 integration: manualReview handoffReason and retryAfter reach card and chat in plain language", async (t) => {
+  const kv = new Map<string, unknown>();
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ pluginId, method }) => {
+      if (pluginId === "aif-chat" && method === "handoffLaunchPlan") {
+        return { threadId: "thr_hoff_mr", taskId: "task_mr_1", status: "review" };
+      }
+      if (pluginId === "aif-chat" && method === "handoffStatus") {
+        return {
+          id: "task_mr_1",
+          threadId: "thr_hoff_mr",
+          status: "review",
+          manualReview: {
+            required: true,
+            handoffReason: "max_iterations",
+            blockingFindings: [],
+            autoReworkAt: "2026-12-27T20:15:00.000Z",
+          },
+        };
+      }
+      throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const proposeTool = host.getTool("profi_propose_launch")!;
+  const toolRes = await proposeTool.execute(
+    {
+      route: "handoff",
+      stage: "verify",
+      reason: "Проверить ручное ревью в Handoff.",
+      planPath: ".ai-factory/plans/qa-smoke.md",
+    },
+    { threadId: "thr_comp" },
+  );
+  const cardId = extractCardIdFromToolResult(toolRes);
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+  const statusRes = (await host.getRpc().getCopilotProposalStatus({
+    scopeKey: "thread:thr_main",
+    proposalId,
+  })) as { proposal: CopilotProposal };
+
+  assert.equal(statusRes.proposal.status, "awaiting_decision");
+  assert.equal(
+    statusRes.proposal.pauseReason,
+    "Достигнут лимит итераций автоматического ревью.",
+  );
+  assert.doesNotMatch(statusRes.proposal.pauseReason!, /max_iterations/);
+
+  const noticeText = JSON.stringify(host.sentCalls[0].input);
+  assert.match(noticeText, /Достигнут лимит итераций автоматического ревью/);
+  assert.match(noticeText, /повторит попытку сам/);
+  assert.doesNotMatch(noticeText, /max_iterations/);
+  assert.doesNotMatch(noticeText, /2026-12-27T20:15:00/);
 });
