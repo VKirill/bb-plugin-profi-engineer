@@ -113,6 +113,7 @@ function createMockBb(opts?: {
     },
     storage: {
       kv: {
+        list: async (prefix = "") => [...kv.keys()].filter((key) => key.startsWith(prefix)),
         get: async (k: string) => kv.get(k),
         set: async (k: string, v: unknown) => {
           kv.set(k, v);

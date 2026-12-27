@@ -29,7 +29,7 @@ The companion agent emits structured cards via the `profi_emit_card` tool. Every
 | `visual-card` | Explain a concept or show a draft screen | Built-in SVG, Wikimedia reference photo, or sandboxed HTML/CSS mockup iframe |
 | `prompt-bridge` | Final ready-to-send prompt with optional explanation | Plain-language summary, optional 1-click **▶ Listen to explanation** (Gemini 3.8 TTS), prompt preview & send actions |
 | `critic` | Honest critique of a draft or agent reply | Numeric score (`/ 10`), concrete weak spots, and fix-oriented prompt |
-| `route-proposal` | Lead-mode execution launch proposal (`profi_propose_launch`) | Target route (`self`, `left-thread`, `new-thread`, `handoff-aif`), summary, and explicit **Confirm** / **Cancel** controls |
+| `route-proposal` | Lead-mode execution launch proposal (`profi_propose_launch`) | Target route (`self`, `left-thread`, `new-thread`, `handoff`), summary, and explicit **Confirm** / **Cancel** controls |
 
 ## 3. Saved Prompts Library (`Prompts`)
 

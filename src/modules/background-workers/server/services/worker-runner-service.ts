@@ -21,9 +21,36 @@ interface ActiveWorkerJob {
   cancelled: boolean;
 }
 
-function formatErrorMessage(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message;
-  return String(err);
+/**
+ * Maps arbitrary runtime or provider error messages to a fixed, privacy-safe error code.
+ * Never returns raw error text so user drafts/prompts echoed by an upstream model error
+ * can never enter `bb.log` or downstream diagnostics.
+ */
+function classifySafeErrorCode(raw: unknown): string {
+  const msg =
+    typeof raw === "string"
+      ? raw.trim()
+      : raw instanceof Error && typeof raw.message === "string"
+        ? raw.message.trim()
+        : "";
+  if (!msg) return "failed";
+  const lower = msg.toLowerCase();
+  if (lower === "timeout" || /\btimed?\s*out\b|\bdeadline\b/.test(lower)) return "timeout";
+  if (/\b429\b|rate[\s_-]*limit|too many requests|quota/.test(lower)) return "rate_limited";
+  if (/\b401\b|\b403\b|unauthori[sz]ed|forbidden|invalid[\s_-]*api[\s_-]*key|auth/.test(lower)) {
+    return "auth_error";
+  }
+  if (/\b50[0234]\b|upstream|overloaded|service unavailable|internal server error/.test(lower)) {
+    return "upstream_5xx";
+  }
+  if (/econnrefused|econnreset|etimedout|enotfound|fetch failed|network/.test(lower)) {
+    return "network_error";
+  }
+  if (/context[\s_-]*length|too many tokens|token limit|max[\s_-]*tokens/.test(lower)) {
+    return "context_length";
+  }
+  if (/\bcancell?ed\b|\babort(?:ed)?\b|\bsuperseded\b/.test(lower)) return "cancelled";
+  return "provider_error";
 }
 
 function resolveWorkerEnvironment(spec: BackgroundWorkerJobSpec): WorkerEnvironment {
@@ -120,7 +147,7 @@ export function createBackgroundWorkerRunner(bb: BackgroundWorkerBbApi): Backgro
     } catch (err) {
       if (logErrors) {
         bb.log.warn(
-          `[background-workers] cleanup-error key=${jobKey} thread=${workerThreadId} error=${formatErrorMessage(err)}`,
+          `[background-workers] cleanup-error key=${jobKey} thread=${workerThreadId} code=${classifySafeErrorCode(err)}`,
         );
       }
     }
@@ -147,7 +174,7 @@ export function createBackgroundWorkerRunner(bb: BackgroundWorkerBbApi): Backgro
         await job.onFinally(meta);
       } catch (err) {
         bb.log.warn(
-          `[background-workers] cleanup-error key=${job.jobKey} thread=${job.workerThreadId} error=${formatErrorMessage(err)}`,
+          `[background-workers] cleanup-error key=${job.jobKey} thread=${job.workerThreadId} code=${classifySafeErrorCode(err)}`,
         );
       }
     }
@@ -171,7 +198,7 @@ export function createBackgroundWorkerRunner(bb: BackgroundWorkerBbApi): Backgro
       await job.onError("timeout", meta);
     } catch (err) {
       bb.log.warn(
-        `[background-workers] failed key=${job.jobKey} thread=${job.workerThreadId} error=${formatErrorMessage(err)}`,
+        `[background-workers] failed key=${job.jobKey} thread=${job.workerThreadId} code=${classifySafeErrorCode(err)}`,
       );
     } finally {
       await runFinallyAndCleanup(job, meta);
@@ -298,7 +325,7 @@ export function createBackgroundWorkerRunner(bb: BackgroundWorkerBbApi): Backgro
       await job.onSuccess(lastAssistantText, meta);
     } catch (err) {
       bb.log.warn(
-        `[background-workers] failed key=${job.jobKey} thread=${workerThreadId} error=${formatErrorMessage(err)}`,
+        `[background-workers] failed key=${job.jobKey} thread=${workerThreadId} code=${classifySafeErrorCode(err)}`,
       );
     } finally {
       await runFinallyAndCleanup(job, meta);
@@ -316,20 +343,17 @@ export function createBackgroundWorkerRunner(bb: BackgroundWorkerBbApi): Backgro
     if (!job || job.cancelled) return false;
 
     const meta = buildMeta(job);
-    const reason =
-      typeof errorMessage === "string" && errorMessage.trim()
-        ? errorMessage.trim()
-        : "failed";
+    const safeCode = classifySafeErrorCode(errorMessage);
 
     bb.log.warn(
-      `[background-workers] failed key=${job.jobKey} thread=${workerThreadId} reason=${reason}`,
+      `[background-workers] failed key=${job.jobKey} thread=${workerThreadId} code=${safeCode}`,
     );
 
     try {
-      await job.onError(reason, meta);
+      await job.onError(safeCode, meta);
     } catch (err) {
       bb.log.warn(
-        `[background-workers] failed key=${job.jobKey} thread=${workerThreadId} error=${formatErrorMessage(err)}`,
+        `[background-workers] failed key=${job.jobKey} thread=${workerThreadId} code=${classifySafeErrorCode(err)}`,
       );
     } finally {
       await runFinallyAndCleanup(job, meta);

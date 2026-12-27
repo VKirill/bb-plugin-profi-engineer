@@ -29,6 +29,7 @@ export interface CopilotProposal {
   id: string;
   scopeKey: string;
   mainThreadId?: string;
+  companionThreadId?: string;
   route: CopilotRoute;
   stage: LeadStage;
   reason: string;
@@ -37,8 +38,15 @@ export interface CopilotProposal {
   planTitle?: string;
   status: CopilotProposalStatus;
   targetThreadId?: string;
+  queuedMessageId?: string;
+  /** Matched queue row, retained after dispatch when a mixed turn has no common plugin origin. */
+  dispatchedMessageId?: string;
+  /** Bound the request search when BB queued the message or returned a null sequence. */
+  leftTurn?: { afterSeq: number; messageSequence?: number };
   handoffTaskId?: string;
   summary?: string;
+  /** Persisted until the companion accepts the return summary. */
+  summaryPending?: boolean;
   error?: string;
   createdAt: number;
   updatedAt: number;
@@ -57,14 +65,27 @@ export interface CopilotState {
   seenFingerprints: string[];
   lastCheckedTurnKey?: string;
   checking?: boolean;
+  checkingSource?: CopilotHint["source"];
   leadCycle?: LeadCycleState;
   proposals?: CopilotProposal[];
   aifChatAvailable?: boolean;
   updatedAt: number;
 }
 
+// Only fixed diagnostics may reach the Watch logs.
+export type WatchSilentReason =
+  | "all_good"
+  | "empty_output"
+  | "malformed_json"
+  | "invalid_payload"
+  | "unknown_action"
+  | "invalid_kind"
+  | "empty_message";
+
+export type WatchDraftCheckOutcome = "clean" | "hint" | "duplicate" | "error";
+
 export type WatchWorkerDecision =
-  | { action: "silent"; reason?: string }
+  | { action: "silent"; reason?: WatchSilentReason }
   | { action: "hint"; kind: CopilotHintKind; message: string; suggestedPrompt?: string };
 
 export interface ObserverModelTriple {

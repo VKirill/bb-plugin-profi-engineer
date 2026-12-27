@@ -40,6 +40,31 @@ export function advanceLeadStage(
   };
 }
 
+/**
+ * Advances the active stage forward for automatic run/dispatch transitions
+ * without rewinding past a later stage that is already in progress.
+ */
+export function progressLeadStage(
+  cycle: LeadCycleState | undefined,
+  targetStage: LeadStage,
+  now = Date.now(),
+): LeadCycleState {
+  const targetIdx = LEAD_STAGES.indexOf(targetStage);
+  const currentIdx = cycle ? LEAD_STAGES.indexOf(cycle.currentStage) : -1;
+  const completedSet = new Set<LeadStage>(cycle?.completedStages ?? []);
+  for (let i = 0; i < targetIdx; i += 1) {
+    completedSet.add(LEAD_STAGES[i]);
+  }
+  const completedStages = LEAD_STAGES.filter((s) => completedSet.has(s));
+  const nextStage: LeadStage =
+    currentIdx > targetIdx ? cycle!.currentStage : targetStage;
+  return {
+    currentStage: nextStage,
+    completedStages,
+    updatedAt: now,
+  };
+}
+
 export function completeLeadStage(
   cycle: LeadCycleState | undefined,
   stage: LeadStage,
@@ -49,10 +74,14 @@ export function completeLeadStage(
   const completedSet = new Set<LeadStage>(cycle?.completedStages ?? []);
   completedSet.add(stage);
   const completedStages = LEAD_STAGES.filter((s) => completedSet.has(s));
-  const nextStage: LeadStage =
+  const candidateNextStage: LeadStage =
     stageIdx >= 0 && stageIdx + 1 < LEAD_STAGES.length
       ? LEAD_STAGES[stageIdx + 1]
       : "commit";
+  const currentIdx = cycle ? LEAD_STAGES.indexOf(cycle.currentStage) : -1;
+  const candidateIdx = LEAD_STAGES.indexOf(candidateNextStage);
+  const nextStage: LeadStage =
+    currentIdx > candidateIdx ? cycle!.currentStage : candidateNextStage;
   return {
     currentStage: nextStage,
     completedStages,

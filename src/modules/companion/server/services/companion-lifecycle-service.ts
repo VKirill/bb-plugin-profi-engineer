@@ -9,6 +9,7 @@ import {
 import {
   MAX_HISTORY_ENTRIES,
   extractFirstTextFromInput,
+  isProfiWorkerRow,
   unwrapMetadata,
   type CompanionScoutLaunchArgs,
   type CompanionSummary,
@@ -154,6 +155,10 @@ export function createCompanionLifecycleService(
       threadRaw && typeof threadRaw === "object" ? threadRaw : {}
     ) as Record<string, unknown>;
     const metaObj = unwrapMetadata(metaRaw);
+    if (isProfiWorkerRow(threadObj, metaObj)) {
+      bb.log.warn(`[FIX:verify-companion-worker-discovery] [companion.lifecycle] rejected worker thread=${companionThreadId}`);
+      throw new Error("A service thread cannot be selected as a companion.");
+    }
     const boundMainId =
       typeof metaObj.mainThreadId === "string"
         ? metaObj.mainThreadId
@@ -195,7 +200,7 @@ export function createCompanionLifecycleService(
     bb.rpc.experimental_invalidate([`companion:${scopeKey}`, `history:${scopeKey}`]);
     bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId });
     bb.log.info(
-      `[companion.lifecycle] Selected companion ${companionThreadId} for scope=${scopeKey}`,
+      `[FIX:verify-companion-worker-discovery] [companion.lifecycle] Selected companion ${companionThreadId} for scope=${scopeKey}`,
     );
     return { companionThreadId };
   };

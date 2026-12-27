@@ -241,6 +241,7 @@ const copilotProposalSchema = z.object({
   id: z.string(),
   scopeKey: z.string(),
   mainThreadId: z.string().optional(),
+  companionThreadId: z.string().optional(),
   route: copilotRouteSchema,
   stage: leadStageSchema,
   reason: z.string(),
@@ -249,6 +250,9 @@ const copilotProposalSchema = z.object({
   planTitle: z.string().optional(),
   status: copilotProposalStatusSchema,
   targetThreadId: z.string().optional(),
+  queuedMessageId: z.string().optional(),
+  dispatchedMessageId: z.string().optional(),
+  leftTurn: z.object({ afterSeq: z.number(), messageSequence: z.number().optional() }).optional(),
   handoffTaskId: z.string().optional(),
   summary: z.string().optional(),
   error: z.string().optional(),
@@ -269,6 +273,7 @@ const copilotStateSchema = z.object({
   seenFingerprints: z.array(z.string()),
   lastCheckedTurnKey: z.string().optional(),
   checking: z.boolean().optional(),
+  checkingSource: copilotHintSchema.shape.source.optional(),
   leadCycle: leadCycleStateSchema.optional(),
   proposals: z.array(copilotProposalSchema).optional(),
   aifChatAvailable: z.boolean().optional(),
@@ -615,6 +620,7 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({
       ok: z.boolean(),
+      outcome: z.enum(["clean", "hint", "duplicate", "error"]).optional(),
       state: copilotStateSchema,
       error: z.string().optional(),
     }),
@@ -623,6 +629,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       scopeKey: z.string().min(1),
       proposalId: z.string().min(1),
+      locale: z.enum(["en", "ru"]).optional(),
     }),
     output: z.object({
       ok: z.boolean(),

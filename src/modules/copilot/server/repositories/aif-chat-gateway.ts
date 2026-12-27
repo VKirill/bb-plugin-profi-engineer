@@ -26,6 +26,7 @@ export interface LaunchPlanResult {
 }
 
 export interface HandoffStatusResult {
+  taskId?: string;
   status?: string;
   summary?: string;
 }
@@ -131,6 +132,7 @@ export function createAifChatGateway(bb: BbPluginApi): AifChatGateway {
       const summary =
         typeof rec.summary === "string" && rec.summary.trim() ? rec.summary.trim() : undefined;
       return {
+        ...(typeof rec.taskId === "string" && rec.taskId.trim() ? { taskId: rec.taskId.trim() } : {}),
         ...(status ? { status } : {}),
         ...(summary ? { summary } : {}),
       };

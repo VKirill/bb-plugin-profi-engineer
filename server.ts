@@ -47,7 +47,7 @@ import {
 import {
   buildLeadModeInstructions,
   buildWatchWorkerInstructions,
-  createDefaultLeadCycleState,
+  createCopilotModeService,
 } from "./src/modules/copilot/index.ts";
 import { createAifChatGateway } from "./src/modules/copilot/server/repositories/aif-chat-gateway.ts";
 import { createCopilotRepository } from "./src/modules/copilot/server/repositories/copilot-repository.ts";
@@ -194,6 +194,14 @@ export default async function plugin(bb: BbPluginApi) {
     mainThreadReader,
     companionRepo,
     persistCard,
+    getPrefs: () => readPrefs(),
+  });
+  const copilotModeService = createCopilotModeService({
+    bb,
+    copilotRepo,
+    companionRepo,
+    watchObserver,
+    leadOrchestrator,
     getPrefs: () => readPrefs(),
   });
   void aifChatGateway.isAvailable().catch(() => false);
@@ -667,18 +675,21 @@ export default async function plugin(bb: BbPluginApi) {
 
   if (bb.events && typeof bb.events.on === "function") {
     bb.events.on("thread.idle", (payload) => {
+      // Capture Watch epoch synchronously before any await so a fast thread.active /
+      // message.dispatched arriving while Lead checks tracking still invalidates Watch.
+      const watchEpoch = watchObserver.captureScopeEpoch(payload.thread.id);
       void (async () => {
-        const handledByWorker = await workerRunner.handleThreadIdle(
-          payload.thread.id,
-          payload.lastAssistantText ?? null,
-        );
-        if (handledByWorker) return;
+        // Do not yield before routing non-worker events: a queue dispatch can follow immediately.
+        if (workerRunner.hasJob(payload.thread.id)) {
+          await workerRunner.handleThreadIdle(payload.thread.id, payload.lastAssistantText ?? null);
+          return;
+        }
         const handledByLead = await leadOrchestrator.onTrackedThreadIdle(
           payload.thread.id,
           payload.lastAssistantText ?? null,
         );
         if (handledByLead) return;
-        await watchObserver.onLeftThreadIdle(payload);
+        await watchObserver.onLeftThreadIdle(payload, watchEpoch);
       })();
     });
     bb.events.on("thread.failed", (payload) => {
@@ -687,26 +698,51 @@ export default async function plugin(bb: BbPluginApi) {
           ? String((payload as unknown as { error?: unknown }).error)
           : null;
       void (async () => {
-        const handledByWorker = await workerRunner.handleThreadFailed(
-          payload.thread.id,
-          errorMessage,
-        );
-        if (!handledByWorker) {
+        if (workerRunner.hasJob(payload.thread.id)) {
+          await workerRunner.handleThreadFailed(payload.thread.id, errorMessage);
+        } else {
           await leadOrchestrator.onTrackedThreadFailed(payload.thread.id, errorMessage);
         }
       })();
     });
+    const cancelWatchOnActivity = (threadId: string) =>
+      watchObserver.onLeftThreadActivity(threadId).catch(() => {
+        bb.log.warn(`[FIX:verify-watch-cancellation-storage-failure] [copilot.watch] activity-cancel-failed thread=${threadId}`);
+      });
     bb.events.on("thread.active", (payload) => {
       const threadId = payload?.thread?.id;
       if (typeof threadId === "string" && threadId) {
-        void watchObserver.onLeftThreadActivity(threadId);
+        leadOrchestrator.onTrackedThreadActive(threadId);
+        void cancelWatchOnActivity(threadId);
       }
     });
     bb.events.on("message.dispatched", (payload) => {
       const threadId = payload?.entry?.threadId;
       if (typeof threadId === "string" && threadId) {
-        void watchObserver.onLeftThreadActivity(threadId);
+        copilotModeService.onQueueEntrySettled(threadId, payload.entry.id);
+        void leadOrchestrator.onQueuedMessage(threadId, payload.entry.id, "dispatched");
+        void cancelWatchOnActivity(threadId);
       }
+    });
+    bb.events.on("message.cancelled", ({ entry }) => {
+      copilotModeService.onQueueEntrySettled(entry.threadId, entry.id);
+      void leadOrchestrator.onQueuedMessage(entry.threadId, entry.id, "cancelled");
+    });
+    const handleThreadClosed = (threadId: unknown, reason: "archived" | "deleted") => {
+      if (typeof threadId !== "string" || !threadId) return;
+      void (async () => {
+        if (workerRunner.hasJob(threadId)) {
+          await workerRunner.handleThreadFailed(threadId, "cancelled");
+        }
+        await cancelWatchOnActivity(threadId);
+        await leadOrchestrator.onTrackedThreadClosed(threadId, reason);
+      })();
+    };
+    bb.events.on("thread.archived", (payload) => {
+      handleThreadClosed(payload?.thread?.id, "archived");
+    });
+    bb.events.on("thread.deleted", (payload) => {
+      handleThreadClosed(payload?.thread?.id, "deleted");
     });
   }
 
@@ -1307,6 +1343,8 @@ export default async function plugin(bb: BbPluginApi) {
     readPrefs().catch(() => undefined),
     readGlossary().catch(() => undefined),
     readRoleCatalog().catch(() => undefined),
+    // The first synchronous agents.configure call may precede any sidebar read.
+    leadOrchestrator.trackingReady,
   ]);
 
   const listEnvCatalogKeys = async (): Promise<{ available: boolean; keys: string[] }> => {
@@ -1939,11 +1977,13 @@ export default async function plugin(bb: BbPluginApi) {
           .getPluginMetadata({ pluginId: bb.pluginId, threadId: ctx.threadId })
           .catch(() => ({})),
       );
+      // Workers share the scope. Only role-less legacy companions may use the old marker.
       const isCompanion =
-        metaObj.profiCompanion === true ||
         metaObj.role === "profi-companion" ||
-        typeof metaObj.scopeKey === "string";
+        (metaObj.role === undefined && metaObj.profiCompanion === true);
+      const roleLog = `[FIX:verify-proposal-companion-role-boundary] [copilot.lead] thread=${ctx.threadId}`;
       if (!isCompanion) {
+        bb.log.warn(`${roleLog} proposal-denied`);
         return {
           isError: true,
           content: [
@@ -1964,6 +2004,7 @@ export default async function plugin(bb: BbPluginApi) {
           ? metaObj.mainThreadId.trim()
           : null;
 
+      bb.log.debug(`${roleLog} companion-verified`);
       const res = await leadOrchestrator.proposeLaunch({
         scopeKey,
         mainThreadId,
@@ -1999,14 +2040,15 @@ export default async function plugin(bb: BbPluginApi) {
   bb.agents.configure(
     createAgentConfigHandler({
       pluginId: bb.pluginId,
+      log: bb.log,
       getCachedPersona: (scopeKey) => personaCache.get(scopeKey) ?? null,
       getCachedPrefs: () => cachedPrefs,
       getCachedGlossary: () => cachedGlossary,
       extraCompanionTools: ["profi_propose_launch"],
       getExtraCompanionInstructions: (scopeKey) => {
         if (!scopeKey) return null;
-        if (copilotRepo.getCachedMode(scopeKey) !== "lead") return null;
-        const cycle = copilotRepo.getCachedLeadCycle(scopeKey) ?? createDefaultLeadCycleState();
+        const cycle = copilotRepo.getActiveLeadCycle(scopeKey);
+        if (!cycle) return null;
         const locale: "en" | "ru" = cachedPrefs?.uiLocale === "en" ? "en" : "ru";
         return buildLeadModeInstructions({
           currentStage: cycle.currentStage,
@@ -2548,21 +2590,14 @@ export default async function plugin(bb: BbPluginApi) {
 
     getCopilotState: ({ scopeKey }) => leadOrchestrator.getStateWithAvailability(scopeKey),
 
-    setCopilotMode: async ({ scopeKey, mode }) => {
-      if (mode !== "watch") {
-        await watchObserver.cancelForScope(scopeKey, "mode-changed");
-      }
-      await copilotRepo.setMode(scopeKey, mode);
-      return leadOrchestrator.getStateWithAvailability(scopeKey);
-    },
+    setCopilotMode: copilotModeService.setMode,
 
     dismissCopilotHint: ({ scopeKey, hintId }) => copilotRepo.dismissHint(scopeKey, hintId),
 
     checkCopilotDraft: ({ scopeKey, mainThreadId, draftText, locale }) =>
       watchObserver.checkDraft({ scopeKey, mainThreadId, draftText, locale }),
 
-    confirmCopilotProposal: ({ scopeKey, proposalId }) =>
-      leadOrchestrator.confirmProposal({ scopeKey, proposalId }),
+    confirmCopilotProposal: leadOrchestrator.confirmProposal,
 
     rejectCopilotProposal: ({ scopeKey, proposalId }) =>
       leadOrchestrator.rejectProposal({ scopeKey, proposalId }),
@@ -2572,4 +2607,7 @@ export default async function plugin(bb: BbPluginApi) {
     getCopilotProposalStatus: ({ scopeKey, proposalId }) =>
       leadOrchestrator.getProposalStatus({ scopeKey, proposalId }),
   });
+
+  // Recovered messages can start a companion turn; register its tools and instructions first.
+  void leadOrchestrator.deliverRecoveredSummaries();
 }

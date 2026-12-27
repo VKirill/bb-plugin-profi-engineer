@@ -12,6 +12,8 @@ export {
   type LeadCycleState,
   type LeadStage,
   type ObserverModelTriple,
+  type WatchDraftCheckOutcome,
+  type WatchSilentReason,
   type WatchWorkerDecision,
 } from "./models/types.ts";
 
@@ -19,11 +21,15 @@ export {
   appendSuggestionToComposer,
   buildHintFingerprint,
   isRepeatedHint,
+  isWatchParseErrorReason,
+  matchesCheckedDraft,
   normalizeCopilotMode,
   normalizeCopilotState,
   parseWatchWorkerOutput,
+  resolveDraftBoundValue,
   resolveObserverModelTriple,
   type ComposerInsertableLike,
+  type DraftBoundValue,
 } from "./models/mode-state.ts";
 
 export {
@@ -44,6 +50,7 @@ export {
   formatLeadReturnSummary,
   mapHandoffStatusToLeadStage,
   parseLeadSummaryOutput,
+  progressLeadStage,
   validateRelativePlanPath,
   type ConfirmProposalCheckResult,
   type LeadReturnSummaryInput,
@@ -55,6 +62,9 @@ export {
 export {
   buildLeadModeInstructions,
   buildLeadSummaryPrompt,
+  buildLiveLeadActivationMessage,
   type LeadModeInstructionsInput,
   type LeadSummaryPromptInput,
 } from "./models/lead-prompts.ts";
+
+export { createCopilotModeService } from "./server/services/copilot-mode-service.ts";

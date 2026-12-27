@@ -10,7 +10,7 @@ import {
   buildRubricInstructions,
   computeDomainMastery,
 } from "../../../session-brief/index.ts";
-import type { AgentConfigureContextDeps } from "../../models/types.ts";
+import { LEAD_EXECUTOR_ROLE, type AgentConfigureContextDeps } from "../../models/types.ts";
 
 const BASE_COMPANION_TOOLS = [
   "profi_read_main_thread",
@@ -74,7 +74,18 @@ export function createAgentConfigHandler(
       }
     }
 
-    const isCompanion = role === "profi-companion" || ctx.origin?.pluginId === deps.pluginId;
+    if (role === LEAD_EXECUTOR_ROLE) {
+      deps.log?.debug(
+        `[FIX:verify-lead-execution-role] [agent-config] external-execution-role role=${role}`,
+      );
+      return { tools: [...EXTERNAL_THREAD_TOOLS], skills: [] };
+    }
+
+    const hasExplicitNonCompanionRole =
+      typeof role === "string" && role.trim().length > 0 && role !== "profi-companion";
+    const isCompanion =
+      !hasExplicitNonCompanionRole &&
+      (role === "profi-companion" || ctx.origin?.pluginId === deps.pluginId);
     if (!isCompanion) {
       return { tools: [...EXTERNAL_THREAD_TOOLS], skills: [] };
     }

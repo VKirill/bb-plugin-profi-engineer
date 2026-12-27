@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   experimental_useAppPanel,
   experimental_useRpcQuery,
@@ -18,7 +18,13 @@ import {
 } from "../../composer-bridge/index";
 import type { I18nKey, Locale } from "../../i18n/index";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
-import { appendSuggestionToComposer } from "../models/mode-state";
+import {
+  appendSuggestionToComposer,
+  matchesCheckedDraft,
+  resolveDraftBoundValue,
+  visibleWatchHint,
+  type DraftBoundValue,
+} from "../models/mode-state";
 import type { CopilotHint, CopilotHintKind } from "../models/types";
 
 const HINT_KIND_KEY: Record<CopilotHintKind, I18nKey> = {
@@ -78,13 +84,36 @@ export function WatchComposerBanner() {
 
   const [checkingLocal, setCheckingLocal] = useState(false);
   const [dismissing, setDismissing] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusResult, setStatusResult] = useState<DraftBoundValue<string> | null>(null);
+  const [draftErrorResult, setDraftErrorResult] = useState<DraftBoundValue<string> | null>(null);
+  const [dismissErrorMsg, setDismissErrorMsg] = useState<string | null>(null);
+  const [checkedHintBinding, setCheckedHintBinding] = useState<DraftBoundValue<string> | null>(
+    null,
+  );
+
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const checkSeqRef = useRef(0);
+
+  // Pure local read used only to hide stale draft-check feedback when the draft changes (zero model calls).
+  const currentDraftText = composer.text.trim();
 
   useEffect(() => {
-    setStatusMsg(null);
-    setErrorMsg(null);
+    checkSeqRef.current += 1;
+    setStatusResult(null);
+    setDraftErrorResult(null);
+    setDismissErrorMsg(null);
+    setCheckedHintBinding(null);
   }, [scopeKey]);
+
+  useEffect(() => {
+    if (statusResult && !matchesCheckedDraft(statusResult.draftText, currentDraftText)) {
+      setStatusResult(null);
+    }
+    if (draftErrorResult && !matchesCheckedDraft(draftErrorResult.draftText, currentDraftText)) {
+      setDraftErrorResult(null);
+    }
+  }, [currentDraftText, draftErrorResult, statusResult]);
 
   useRealtime(COPILOT_CHANGED_EVENT, (payload) => {
     const rec =
@@ -97,14 +126,17 @@ export function WatchComposerBanner() {
   });
 
   const state = stateQuery.data;
-  const activeHint = state?.activeHint ?? null;
+  const rawActiveHint = state?.activeHint ?? null;
+  const activeHint = visibleWatchHint(rawActiveHint, checkedHintBinding, currentDraftText);
+  const statusMsg = resolveDraftBoundValue(statusResult, currentDraftText);
+  const errorMsg = resolveDraftBoundValue(draftErrorResult, currentDraftText);
   const isChecking = checkingLocal || Boolean(state?.checking);
 
   const handleInsert = useCallback(() => {
-    const suggested = activeHint?.suggestedPrompt;
+    const suggested = visibleWatchHint(activeHint, checkedHintBinding, composer.text)?.suggestedPrompt;
     if (!suggested?.trim()) return;
     appendSuggestionToComposer(composer, suggested);
-  }, [activeHint, composer]);
+  }, [activeHint, checkedHintBinding, composer]);
 
   const handleDiscuss = useCallback(() => {
     if (!activeHint || !scopeKey) return;
@@ -120,25 +152,28 @@ export function WatchComposerBanner() {
   const handleDismiss = useCallback(async () => {
     if (!activeHint || !scopeKey || dismissing) return;
     setDismissing(true);
-    setErrorMsg(null);
+    setDismissErrorMsg(null);
     try {
       await rpc.call("dismissCopilotHint", { scopeKey, hintId: activeHint.id });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setDismissErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setDismissing(false);
     }
   }, [activeHint, dismissing, rpc, scopeKey]);
 
-  // CRITICAL: composer.text is read STRICTLY inside this click handler (no keystroke watchers).
+  // Model check is triggered STRICTLY inside this click handler (never on keystrokes).
   const handleCheckDraft = useCallback(async () => {
     if (!threadId || !scopeKey || checkingLocal) return;
-    setStatusMsg(null);
-    setErrorMsg(null);
+    const seq = ++checkSeqRef.current;
+    setCheckedHintBinding(null);
+    setStatusResult(null);
+    setDraftErrorResult(null);
+    setDismissErrorMsg(null);
 
     const draftText = composer.text.trim();
     if (!draftText) {
-      setErrorMsg(tr("copilot.watch.emptyDraft"));
+      setDraftErrorResult({ draftText: "", value: tr("copilot.watch.emptyDraft") });
       return;
     }
 
@@ -150,20 +185,61 @@ export function WatchComposerBanner() {
         draftText,
         locale,
       });
-      if (!res.ok) {
+      // Discard stale check results if the user switched threads or edited the draft in-flight.
+      if (
+        seq !== checkSeqRef.current ||
+        scopeKeyRef.current !== scopeKey ||
+        !matchesCheckedDraft(draftText, composer.text)
+      ) {
+        return;
+      }
+      if (
+        res.ok &&
+        res.outcome === "hint" &&
+        res.state.activeHint?.source === "draft-check"
+      ) {
+        setCheckedHintBinding({ draftText, value: res.state.activeHint.id });
+      }
+      if (!res.ok || res.outcome === "error") {
         if (res.error === "no-fast-model") {
-          setErrorMsg(tr("copilot.watch.noFastModel"));
+          setDraftErrorResult({ draftText, value: tr("copilot.watch.noFastModel") });
+        } else if (
+          res.error === "empty_output" ||
+          res.error === "malformed_json" ||
+          res.error === "invalid_payload" ||
+          res.error === "unknown_action" ||
+          res.error === "invalid_kind" ||
+          res.error === "empty_message"
+        ) {
+          setDraftErrorResult({ draftText, value: tr("copilot.watch.invalidOutput") });
         } else {
-          setErrorMsg(tr("copilot.watch.error", { error: res.error ?? "unknown" }));
+          setDraftErrorResult({
+            draftText,
+            value: tr("copilot.watch.error", { error: res.error ?? "unknown" }),
+          });
         }
         return;
       }
-      if (!res.state.activeHint) {
-        setStatusMsg(tr("copilot.watch.noIssues"));
+      if (res.outcome === "duplicate") {
+        setStatusResult({ draftText, value: tr("copilot.watch.duplicateWarning") });
+        return;
+      }
+      if (res.outcome === "clean") {
+        setStatusResult({ draftText, value: tr("copilot.watch.noIssues") });
       }
     } catch (err) {
+      if (
+        seq !== checkSeqRef.current ||
+        scopeKeyRef.current !== scopeKey ||
+        !matchesCheckedDraft(draftText, composer.text)
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      setErrorMsg(tr("copilot.watch.error", { error: msg }));
+      setDraftErrorResult({
+        draftText,
+        value: tr("copilot.watch.error", { error: msg }),
+      });
     } finally {
       setCheckingLocal(false);
     }
@@ -211,9 +287,9 @@ export function WatchComposerBanner() {
             {tr("copilot.watch.dismiss")}
           </button>
         </div>
-        {errorMsg && (
+        {dismissErrorMsg && (
           <div className="pe-watch-error" role="alert">
-            {errorMsg}
+            {dismissErrorMsg}
           </div>
         )}
       </div>

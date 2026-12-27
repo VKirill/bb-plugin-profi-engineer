@@ -10,6 +10,7 @@ import {
   type LeadCycleState,
   type LeadStage,
   type ObserverModelTriple,
+  type WatchSilentReason,
   type WatchWorkerDecision,
 } from "./types.ts";
 
@@ -152,10 +153,21 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
   if (!id || !route || !stage || !reason || !status) return null;
 
   const mainThreadId = asNonEmptyString(rec.mainThreadId);
+  const companionThreadId = asNonEmptyString(rec.companionThreadId);
   const prompt = asNonEmptyString(rec.prompt);
   const planPath = asNonEmptyString(rec.planPath);
   const planTitle = asNonEmptyString(rec.planTitle);
   const targetThreadId = asNonEmptyString(rec.targetThreadId);
+  const queuedMessageId = asNonEmptyString(rec.queuedMessageId);
+  const dispatchedMessageId = route === "left-thread" && !queuedMessageId
+    ? asNonEmptyString(rec.dispatchedMessageId) : undefined;
+  const cursor = asRecord(rec.leftTurn);
+  const leftTurn = route === "left-thread" && cursor && Number.isSafeInteger(cursor.afterSeq)
+    ? {
+        afterSeq: asFiniteNumber(cursor.afterSeq),
+        ...(Number.isSafeInteger(cursor.messageSequence) ? { messageSequence: asFiniteNumber(cursor.messageSequence) } : {}),
+      }
+    : undefined;
   const handoffTaskId = asNonEmptyString(rec.handoffTaskId);
   const summary = asNonEmptyString(rec.summary);
   const error = asNonEmptyString(rec.error);
@@ -164,6 +176,7 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
     id,
     scopeKey,
     ...(mainThreadId ? { mainThreadId } : {}),
+    ...(companionThreadId ? { companionThreadId } : {}),
     route,
     stage,
     reason,
@@ -172,8 +185,14 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
     ...(planTitle ? { planTitle } : {}),
     status,
     ...(targetThreadId ? { targetThreadId } : {}),
+    ...(queuedMessageId ? { queuedMessageId } : {}),
+    ...(dispatchedMessageId ? { dispatchedMessageId } : {}),
+    ...(leftTurn ? { leftTurn } : {}),
     ...(handoffTaskId ? { handoffTaskId } : {}),
     ...(summary ? { summary } : {}),
+    ...(rec.summaryPending === true && summary && route !== "self" && (status === "completed" || status === "failed")
+      ? { summaryPending: true }
+      : {}),
     ...(error ? { error } : {}),
     createdAt: asFiniteNumber(rec.createdAt, 0),
     updatedAt: asFiniteNumber(rec.updatedAt, 0),
@@ -226,6 +245,9 @@ export function normalizeCopilotState(
     seenFingerprints: cappedFingerprints,
     ...(lastCheckedTurnKey ? { lastCheckedTurnKey } : {}),
     ...(checking !== undefined ? { checking } : {}),
+    ...(checking && (rec.checkingSource === "idle" || rec.checkingSource === "draft-check")
+      ? { checkingSource: rec.checkingSource }
+      : {}),
     ...(leadCycle ? { leadCycle } : {}),
     ...(proposals !== undefined ? { proposals } : {}),
     ...(aifChatAvailable !== undefined ? { aifChatAvailable } : {}),
@@ -311,8 +333,10 @@ export function parseWatchWorkerOutput(rawText: string): WatchWorkerDecision {
   }
 
   if (rec.action === "silent") {
-    const reason = asNonEmptyString(rec.reason);
-    return reason ? { action: "silent", reason } : { action: "silent" };
+    // A worker can echo private input in reason. Preserve only the known success code.
+    return rec.reason === "all_good"
+      ? { action: "silent", reason: "all_good" }
+      : { action: "silent" };
   }
 
   if (rec.action !== "hint") {
@@ -339,6 +363,19 @@ export function parseWatchWorkerOutput(rawText: string): WatchWorkerDecision {
   return suggestedPrompt
     ? { action: "hint", kind, message, suggestedPrompt }
     : { action: "hint", kind, message };
+}
+
+const WATCH_PARSE_ERROR_REASONS = new Set<WatchSilentReason>([
+  "empty_output",
+  "malformed_json",
+  "invalid_payload",
+  "unknown_action",
+  "invalid_kind",
+  "empty_message",
+]);
+
+export function isWatchParseErrorReason(reason?: WatchSilentReason): boolean {
+  return reason !== undefined && WATCH_PARSE_ERROR_REASONS.has(reason);
 }
 
 export function resolveObserverModelTriple(prefs: {
@@ -388,4 +425,39 @@ export function appendSuggestionToComposer(
   if (!trimmed || !composer) return false;
   const result = composer.insert(trimmed, { at: "end", block: true });
   return result !== false;
+}
+
+export interface DraftBoundValue<T = string> {
+  draftText: string;
+  value: T;
+}
+
+/**
+ * Checks whether a draft-check result still matches the current composer text
+ * without invoking any model or RPC on edits.
+ */
+export function matchesCheckedDraft(checkedDraftText: string, currentDraftText: string): boolean {
+  return checkedDraftText.trim() === currentDraftText.trim();
+}
+
+/**
+ * Returns the bound draft-check value only while the composer still contains
+ * the exact trimmed text that was checked; otherwise returns null.
+ */
+export function resolveDraftBoundValue<T>(
+  bound: DraftBoundValue<T> | null,
+  currentDraftText: string,
+): T | null {
+  if (!bound) return null;
+  return matchesCheckedDraft(bound.draftText, currentDraftText) ? bound.value : null;
+}
+
+// A persisted hint alone is not evidence that this composer checked this draft.
+export function visibleWatchHint(
+  hint: CopilotHint | null,
+  binding: DraftBoundValue<string> | null,
+  text: string,
+): CopilotHint | null {
+  if (hint?.source !== "draft-check") return hint;
+  return resolveDraftBoundValue(binding, text) === hint.id ? hint : null;
 }

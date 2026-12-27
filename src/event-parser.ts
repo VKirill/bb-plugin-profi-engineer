@@ -5,6 +5,7 @@ const HINDSIGHT_RE = /<hindsight-memory[\s\S]*?<\/hindsight-memory>/gi;
 export interface ExtractedMessage {
   role: "user" | "assistant" | "agent_initiator";
   text: string;
+  replyEventId?: string;
 }
 
 /**
@@ -41,6 +42,7 @@ export function extractMessagesFromEvents(
 
     let role: ExtractedMessage["role"] | null = null;
     let text = "";
+    let replyEventId: string | undefined;
 
     if (type === "client/turn/requested") {
       role = data.initiator && data.initiator !== "user" ? "agent_initiator" : "user";
@@ -69,6 +71,11 @@ export function extractMessagesFromEvents(
       if (!item || item.type !== "agentMessage") continue;
       role = "assistant";
       if (typeof item.text === "string") text = item.text;
+      if (typeof ev.seq === "number" || (typeof ev.seq === "string" && ev.seq.trim())) {
+        replyEventId = `seq:${ev.seq}`;
+      } else if (typeof item.id === "string" && item.id.trim()) {
+        replyEventId = `item:${item.id}`;
+      }
     } else {
       const lower = type.toLowerCase();
       if (lower.includes("user") || data.role === "user") role = "user";
@@ -80,7 +87,7 @@ export function extractMessagesFromEvents(
     if (!role) continue;
     const cleaned = text.trim();
     if (!cleaned) continue;
-    collected.push({ role, text: cleaned });
+    collected.push({ role, text: cleaned, ...(replyEventId ? { replyEventId } : {}) });
     if (collected.length >= limit) break;
   }
 

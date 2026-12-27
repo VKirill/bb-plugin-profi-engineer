@@ -13,6 +13,8 @@ export const MAX_EVENT_PAGES = 5;
 export const GLOSSARY_WORKER_TITLE_PREFIX = "📚 Словарь · ";
 export const BRIEF_SCOUT_TITLE_PREFIX = "🧭 Бриф · ";
 export const RUBRIC_SCOUT_TITLE_PREFIX = "📐 Рубрика · ";
+export const WATCH_WORKER_TITLE_PREFIX = "👁️ Watch · ";
+export const LEAD_SUMMARY_WORKER_TITLE_PREFIX = "📋 Итог · ";
 
 export interface StoredHistoryEntry {
   id: string;
@@ -101,6 +103,8 @@ export type CompanionModeContextProvider = (
   mainThreadId: string | null,
 ) => string | null | undefined;
 
+export const LEAD_EXECUTOR_ROLE = "profi-lead-executor";
+
 export interface AgentConfigureContextDeps {
   pluginId: string;
   getCachedPersona: (scopeKey: string) => PersonaLens | null;
@@ -109,18 +113,40 @@ export interface AgentConfigureContextDeps {
   extraWorkerRoles?: Record<string, ExtraWorkerRoleConfig>;
   getExtraCompanionInstructions?: CompanionModeContextProvider;
   extraCompanionTools?: readonly string[];
+  log?: { debug: (message: string) => void };
+}
+
+function threadPluginMetadata(row: Record<string, unknown>): Record<string, unknown> {
+  const metadata = unwrapMetadata(row.metadata);
+  return unwrapMetadata(row.pluginMetadata ?? metadata.pluginMetadata ?? metadata);
+}
+
+export function isProfiWorkerRow(row: Record<string, unknown>, metadata?: Record<string, unknown>): boolean {
+  // Workers and companions share the same plugin origin and lifecycle owner.
+  const role = threadPluginMetadata(row).role;
+  if ([role, metadata?.role].some((value) => value != null && value !== "profi-companion")) {
+    return true;
+  }
+  const title = typeof row.title === "string" ? row.title : "";
+  return (
+    title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX) ||
+    title.startsWith(BRIEF_SCOUT_TITLE_PREFIX) ||
+    title.startsWith(RUBRIC_SCOUT_TITLE_PREFIX) ||
+    title.startsWith(WATCH_WORKER_TITLE_PREFIX) ||
+    title.startsWith(LEAD_SUMMARY_WORKER_TITLE_PREFIX) ||
+    title.startsWith("Lead · ")
+  );
 }
 
 export function isProfiThreadRow(row: Record<string, unknown>): boolean {
+  if (isProfiWorkerRow(row)) return false;
+  return row.originPluginId === "profi-engineer" || hasCompanionMarker(row);
+}
+
+export function hasCompanionMarker(row: Record<string, unknown>): boolean {
+  const metadata = threadPluginMetadata(row);
+  if (metadata.role === "profi-companion" || metadata.profiCompanion === true) return true;
   const title = typeof row.title === "string" ? row.title : "";
-  if (
-    title.startsWith(GLOSSARY_WORKER_TITLE_PREFIX) ||
-    title.startsWith(BRIEF_SCOUT_TITLE_PREFIX) ||
-    title.startsWith(RUBRIC_SCOUT_TITLE_PREFIX)
-  ) {
-    return false;
-  }
-  if (row.originPluginId === "profi-engineer") return true;
   return title.startsWith("Профи Инженер") || title.startsWith("🔥 Профи");
 }
 

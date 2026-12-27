@@ -4,7 +4,10 @@ import {
   HISTORY_PREFIX,
   MAX_COMPANION_CACHE,
   MAX_HISTORY_ENTRIES,
+  hasCompanionMarker,
   isProfiThreadRow,
+  isProfiWorkerRow,
+  unwrapMetadata,
   type StoredHistoryEntry,
 } from "../../models/types.ts";
 
@@ -44,12 +47,29 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     setBoundedEntry(companionCache, scopeKey, companionThreadId, MAX_COMPANION_CACHE);
   };
 
+  // Older bindings and origin-only list rows may predate worker filtering.
+  const verifyCompanionRole = async (threadId: string): Promise<boolean> => {
+    const log = `[FIX:verify-companion-worker-discovery] [companion.repository] thread=${threadId}`;
+    try {
+      const metadata = unwrapMetadata(
+        await bb.sdk.threads.getPluginMetadata({ pluginId: bb.pluginId, threadId }),
+      );
+      const allowed = !isProfiWorkerRow({ pluginMetadata: metadata });
+      bb.log.debug(`${log} allowed=${allowed}`);
+      return allowed;
+    } catch {
+      bb.log.warn(`${log} metadata-unavailable`);
+      return false;
+    }
+  };
+
   const getCompanionId = async (scopeKey: string): Promise<string | null> => {
     if (companionCache.has(scopeKey)) {
       return companionCache.get(scopeKey) ?? null;
     }
     const saved = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
-    return typeof saved === "string" && saved.length > 0 ? saved : null;
+    if (typeof saved !== "string" || !saved) return null;
+    return (await verifyCompanionRole(saved)) ? saved : null;
   };
 
   const setCompanionId = async (scopeKey: string, companionThreadId: string): Promise<void> => {
@@ -89,6 +109,7 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
   }): Promise<StoredHistoryEntry[]> => {
     try {
       const merged = new Map<string, StoredHistoryEntry>();
+      const ambiguous = new Set<string>();
       const ingest = (listRes: unknown, filterMode: "match-parent" | "root-only" | "all") => {
         if (!listRes) return;
         const rows = Array.isArray(listRes)
@@ -110,6 +131,7 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
             continue;
           }
           if (!merged.has(r.id)) {
+            if (!hasCompanionMarker(r)) ambiguous.add(r.id);
             merged.set(r.id, {
               id: r.id,
               title: typeof r.title === "string" && r.title.trim() ? r.title : "🔥 Профи Инженер",
@@ -145,6 +167,12 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
         ingest(projectRes, "root-only");
       }
 
+      const ids = [...ambiguous];
+      for (let i = 0; i < ids.length; i += 16) {
+        await Promise.all(ids.slice(i, i + 16).map(async (id) => {
+          if (!(await verifyCompanionRole(id))) merged.delete(id);
+        }));
+      }
       return [...merged.values()].sort((a, b) => b.createdAt - a.createdAt);
     } catch (err) {
       bb.log.warn(

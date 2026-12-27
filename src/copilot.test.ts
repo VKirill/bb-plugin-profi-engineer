@@ -26,14 +26,21 @@ import {
   createDefaultLeadCycleState,
   formatLeadReturnSummary,
   isRepeatedHint,
+  matchesCheckedDraft,
   parseLeadSummaryOutput,
   parseWatchWorkerOutput,
+  progressLeadStage,
+  resolveDraftBoundValue,
   resolveObserverModelTriple,
   validateRelativePlanPath,
   type CopilotProposal,
   type CopilotState,
   type LeadCycleState,
 } from "./modules/copilot/index.ts";
+import { createMainThreadReader } from "./modules/companion/index.ts";
+import { visibleWatchHint } from "./modules/copilot/models/mode-state.ts";
+import { createCopilotRepository } from "./modules/copilot/server/repositories/copilot-repository.ts";
+import { createWatchObserverService, type WatchDraftCheckResult } from "./modules/copilot/server/services/watch-observer-service.ts";
 import { normalizePrefs, type ProfiCardPayload } from "./types.ts";
 
 interface Deferred<T> {
@@ -221,7 +228,11 @@ test("background worker runner still invokes onFinally and deletes hidden thread
   assert.equal(finallyCount, 1);
   assert.equal(runner.activeCount(), 0);
   assert.deepEqual(deleteCalls, [{ threadId: handle.workerThreadId, childThreadsConfirmed: true }]);
-  assert.ok(logs.warn.some((line) => line.includes("boom in onSuccess")));
+  assert.ok(logs.warn.some((line) => line.includes("code=provider_error")));
+  assert.ok(
+    !logs.warn.some((line) => line.includes("boom in onSuccess")),
+    "Raw callback error text must not leak into worker logs",
+  );
 
   runner.dispose();
 });
@@ -469,11 +480,12 @@ test("handleThreadFailed fires onError with trimmed reason, invokes onFinally, a
   assert.equal(successCount, 0);
   assert.deepEqual(callOrder, ["onError", "onFinally"]);
   assert.equal(errors.length, 1);
-  assert.equal(errors[0].reason, "upstream 503");
+  assert.equal(errors[0].reason, "upstream_5xx");
   assert.equal(errors[0].meta.jobKey, "glossary:fail_1");
   assert.equal(runner.activeCount(), 0);
   assert.deepEqual(deleteCalls, [{ threadId: h1.workerThreadId, childThreadsConfirmed: true }]);
-  assert.ok(logs.warn.some((line) => line.includes("upstream 503")));
+  assert.ok(logs.warn.some((line) => line.includes("code=upstream_5xx")));
+  assert.ok(!logs.warn.some((line) => line.includes("upstream 503")));
 
   // Blank errorMessage falls back to "failed", and onFinally + delete still run if onError throws.
   let finally2 = 0;
@@ -927,6 +939,13 @@ function createWatchMockBb(opts?: {
   threads?: Record<string, Record<string, unknown>>;
   metadata?: Record<string, Record<string, unknown>>;
   eventsByThread?: Record<string, Array<Record<string, unknown>>>;
+  onListEvents?: (args: {
+    threadId: string;
+    limit?: number;
+    beforeSeq?: number | string;
+  }) => Promise<void> | void;
+  onKvGet?: (key: string) => Promise<void> | void;
+  onKvSet?: (key: string, value: unknown) => Promise<void> | void;
   pluginsList?: Array<Record<string, unknown>> | (() => Promise<unknown>);
   onPluginCallRpc?: (req: {
     pluginId: string;
@@ -952,6 +971,8 @@ function createWatchMockBb(opts?: {
   const sentCalls: Array<Record<string, unknown>> = [];
   const pluginRpcCalls: Array<{ pluginId: string; method: string; input: unknown }> = [];
   const deletedThreadIds: string[] = [];
+  const deletedQueuedMessages: Array<{ threadId: string; queuedMessageId: string }> = [];
+  const stoppedThreadIds: string[] = [];
   const invalidatedTags: string[][] = [];
   const realtimePublished: Array<{ event: string; payload: unknown }> = [];
   const eventListeners = new Map<string, Array<(payload: unknown) => void | Promise<void>>>();
@@ -972,6 +993,9 @@ function createWatchMockBb(opts?: {
     limit?: number;
     beforeSeq?: number | string;
   }) => {
+    if (opts?.onListEvents) {
+      await opts.onListEvents({ threadId, limit, beforeSeq });
+    }
     const allDesc = eventsByThread[threadId] ?? [];
     const filtered =
       beforeSeq !== undefined ? allDesc.filter((e) => Number(e.seq) < Number(beforeSeq)) : allDesc;
@@ -1010,8 +1034,17 @@ function createWatchMockBb(opts?: {
     },
     storage: {
       kv: {
-        get: async (k: string) => kv.get(k),
+        list: async (prefix = "") => [...kv.keys()].filter((key) => key.startsWith(prefix)),
+        get: async (k: string) => {
+          if (opts?.onKvGet) {
+            await opts.onKvGet(k);
+          }
+          return kv.get(k);
+        },
         set: async (k: string, v: unknown) => {
+          if (opts?.onKvSet) {
+            await opts.onKvSet(k, v);
+          }
           kv.set(k, v);
         },
         delete: async (k: string) => {
@@ -1095,6 +1128,10 @@ function createWatchMockBb(opts?: {
           delete threads[threadId];
           return { ok: true };
         },
+        stop: async ({ threadId }: { threadId: string }) => {
+          stoppedThreadIds.push(threadId);
+          return { ok: true };
+        },
         send: async (args: Record<string, unknown>) => {
           sentCalls.push(args);
           return { ok: true };
@@ -1115,6 +1152,18 @@ function createWatchMockBb(opts?: {
         events: {
           list: listEvents,
         },
+        queuedMessages: {
+          delete: async ({
+            threadId,
+            queuedMessageId,
+          }: {
+            threadId: string;
+            queuedMessageId: string;
+          }) => {
+            deletedQueuedMessages.push({ threadId, queuedMessageId });
+            return { ok: true };
+          },
+        },
       },
     },
   };
@@ -1130,6 +1179,8 @@ function createWatchMockBb(opts?: {
     sentCalls,
     pluginRpcCalls,
     deletedThreadIds,
+    deletedQueuedMessages,
+    stoppedThreadIds,
     invalidatedTags,
     realtimePublished,
     emitEvent: async (event: string, payload: unknown) => {
@@ -1462,6 +1513,183 @@ test("server.ts integration: duplicate hint on subsequent Watch run is suppresse
   }
 });
 
+for (const source of ["idle", "draft-check"] as const) {
+  test(`regression (verify-watch-private-draft-logging): ${source} never logs echoed silent reasons`, async (t) => {
+    const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
+    const scopeKey = "thread:thr_main";
+    const privateText = "Private Watch fixture\nwatch_private_marker";
+    const host = createWatchMockBb({
+      threads: { thr_main: thread },
+      eventsByThread: { thr_main: makeTurnEvents([{ user: "Review", assistant: "Done" }]) },
+    });
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ copilotProviderId: "antigravity-pool", copilotModel: "gemini-4-hydrogen" });
+    await host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+
+    const check = source === "draft-check"
+      ? host.getRpc().checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: privateText })
+      : host.emitEvent("thread.idle", { thread, lastAssistantText: "Done" });
+    await waitForCondition(() => host.spawnCalls.length === 1);
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_watch_1,
+      lastAssistantText: JSON.stringify({ action: "silent", reason: privateText }),
+    });
+    await check;
+    await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_1"));
+    assert.ok(host.logs.debug.some((line) => line.includes("[copilot.watch] hint-silent")));
+    assert.ok(!Object.values(host.logs).flat().some((line) => line.includes("watch_private_marker")));
+    const state = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+    assert.equal(state.checking, false);
+    assert.equal(state.activeHint, null);
+  });
+}
+
+test("regression (verify-off-draft-model-call): configured draft checks stay inactive in Off", async (t) => {
+  const host = createWatchMockBb({
+    onSpawn: async () => { throw new Error("Unexpected draft worker"); },
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ glossaryProviderId: "antigravity-pool", glossaryModel: "gemini-4-hydrogen" });
+  const scopeKey = "thread:thr_main";
+  const result = await host.getRpc().checkCopilotDraft({
+    scopeKey, mainThreadId: "thr_main", draftText: "Check this draft.",
+  }) as { ok: boolean; state: CopilotState };
+  assert.equal(host.spawnCalls.length, 0);
+  assert.equal(result.ok, false);
+  assert.equal(result.state.mode, "off");
+  assert.ok(!result.state.checking);
+  assert.equal(result.state.activeHint, null);
+  assert.equal(host.sentCalls.length, 0);
+});
+
+for (const event of ["thread.active", "message.dispatched"]) {
+  test(`Watch draft cancellation survives storage failure on ${event}`, { timeout: 2000 }, async (t) => {
+    const thread = { id: "thr_main", projectId: "proj_1", environmentId: "env_1" };
+    const scopeKey = `thread:${thread.id}`;
+    const stateKey = `copilot:state:${scopeKey}`;
+    let failWrite = false;
+    let offline = false;
+    let failedReads = 0;
+    const host = createWatchMockBb({
+      threads: { thr_main: thread },
+      onKvSet(key) {
+        if (key === stateKey && failWrite) {
+          offline = true;
+          throw new Error("storage write failed");
+        }
+      },
+      onKvGet(key) {
+        if (key === stateKey && offline) {
+          failedReads++;
+          throw new Error("storage read failed");
+        }
+      },
+    });
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    await rpc.setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
+    await rpc.setCopilotMode({ scopeKey, mode: "watch" });
+    const input = { scopeKey, mainThreadId: thread.id, draftText: "Review this draft" };
+    const pending = rpc.checkCopilotDraft(input);
+    await waitForCondition(() => host.spawnCalls.length === 1);
+
+    failWrite = true;
+    await host.emitEvent(event, event === "thread.active"
+      ? { thread }
+      : { entry: { threadId: thread.id, id: "queue_1" } });
+    const result = (await pending) as WatchDraftCheckResult;
+    assert.ok(failedReads > 0);
+    assert.equal(result.ok, false);
+    assert.equal(result.outcome, "error");
+    assert.equal(result.error, "cancelled");
+    assert.equal(result.state.scopeKey, scopeKey);
+    assert.equal(result.state.mode, "watch");
+    assert.equal(result.state.checking, false);
+    assert.equal(result.state.checkingSource, undefined);
+    assert.ok(host.deletedThreadIds.includes("thr_watch_1"));
+
+    offline = false;
+    failWrite = false;
+    const retry = rpc.checkCopilotDraft(input);
+    await waitForCondition(() => host.spawnCalls.length === 2);
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_watch_2,
+      lastAssistantText: '{"action":"silent"}',
+    });
+    assert.equal(((await retry) as WatchDraftCheckResult).outcome, "clean");
+  });
+}
+
+test("Watch draft preparation failure leaves the same thread ready to retry", { timeout: 2000 }, async (t) => {
+  const thread = { id: "thr_main", projectId: "proj_1" };
+  const host = createWatchMockBb({ threads: { thr_main: thread } });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  const scopeKey = `thread:${thread.id}`;
+  await rpc.setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
+  await rpc.setCopilotMode({ scopeKey, mode: "watch" });
+  const input = { scopeKey, mainThreadId: thread.id, draftText: "Private draft marker" };
+  t.mock.method(host.bb.sdk.threads, "get", async () => {
+    throw new Error("Transient thread context error");
+  }, { times: 1 });
+
+  const [attempt] = await Promise.allSettled([rpc.checkCopilotDraft(input)]);
+  assert.equal(host.spawnCalls.length, 0);
+  const state = await rpc.getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(state.checking, false);
+  assert.equal(state.checkingSource, undefined);
+  assert.equal(attempt.status, "fulfilled");
+  const result = attempt.value as WatchDraftCheckResult;
+  assert.equal(result.ok, false);
+  assert.equal(result.outcome, "error");
+  assert.equal(result.state.checking, false);
+  assert.ok(result.error);
+  assert.ok(!JSON.stringify([result, host.logs]).includes(input.draftText));
+
+  const retry = rpc.checkCopilotDraft(input);
+  await waitForCondition(() => host.spawnCalls.length === 1);
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_watch_1,
+    lastAssistantText: '{"action":"silent"}',
+  });
+  assert.equal(((await retry) as WatchDraftCheckResult).outcome, "clean");
+});
+
+test("Watch draft preparation cancelled after displacing an idle check releases the thread", { timeout: 2000 }, async (t) => {
+  const thread = { id: "thr_main", projectId: "proj_1" };
+  const host = createWatchMockBb({
+    threads: { thr_main: thread },
+    eventsByThread: { thr_main: makeTurnEvents([{ user: "Review", assistant: "Done" }]) },
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  const scopeKey = `thread:${thread.id}`;
+  await rpc.setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
+  await rpc.setCopilotMode({ scopeKey, mode: "watch" });
+  await host.emitEvent("thread.idle", { thread, lastAssistantText: "Done" });
+  await waitForCondition(() => host.spawnCalls.length === 1);
+
+  const lookup = createDeferred<never>();
+  const started = createDeferred<void>();
+  t.mock.method(host.bb.sdk.threads.events, "list", () => {
+    started.resolve();
+    return lookup.promise;
+  }, { times: 1 });
+  const pending = rpc.checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: "Review again" });
+  await started.promise;
+  await host.emitEvent("thread.active", { thread });
+  lookup.reject(new Error("Thread history unavailable"));
+  const result = await pending as WatchDraftCheckResult;
+  assert.equal(result.error, "cancelled");
+  assert.equal(host.spawnCalls.length, 1);
+  assert.equal((await rpc.getCopilotState({ scopeKey }) as CopilotState).checking, false);
+});
+
 test("server.ts integration: checkCopilotDraft returns no-fast-model when unconfigured and runs on demand when configured", async () => {
   const host = createWatchMockBb({
     threads: {
@@ -1475,6 +1703,7 @@ test("server.ts integration: checkCopilotDraft returns no-fast-model when unconf
   try {
     await plugin(host.bb);
 
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
     // 1. No fast model configured -> fails cleanly with no-fast-model
     const noModelRes = (await host.getRpc().checkCopilotDraft({
       scopeKey: "thread:thr_main",
@@ -1487,7 +1716,7 @@ test("server.ts integration: checkCopilotDraft returns no-fast-model when unconf
     assert.equal(noModelRes.error, "no-fast-model");
     assert.equal(host.spawnCalls.length, 0);
 
-    // 2. Configure fallback glossary fast model -> checkCopilotDraft runs on demand even in mode "off"
+    // 2. In Watch, an explicit check uses the configured fallback glossary model.
     await host.getRpc().setPrefs({
       glossaryProviderId: "antigravity-pool",
       glossaryModel: "gemini-4-hydrogen",
@@ -1527,6 +1756,38 @@ test("server.ts integration: checkCopilotDraft returns no-fast-model when unconf
     host.cleanup();
   }
 });
+
+for (const mode of ["lead", "watch"] as const) {
+  test(`regression (verify-copilot-mode-write-race): delayed ${mode} cannot overwrite a completed Off`, async (t) => {
+    const scopeKey = "thread:thr_main";
+    const paused = createDeferred<void>();
+    const resume = createDeferred<void>();
+    // Pause Lead during its initial read and Watch during queued activation cleanup.
+    const delayedKey = mode === "lead" ? `copilot:mode:${scopeKey}` : `companion:${scopeKey}`;
+    let armed = false;
+    const host = createWatchMockBb({
+      onKvGet: async (key) => {
+        if (!armed || key !== delayedKey) return;
+        armed = false;
+        paused.resolve();
+        await resume.promise;
+      },
+    });
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    armed = true;
+    const older = rpc.setCopilotMode({ scopeKey, mode });
+    await paused.promise;
+    const off = await rpc.setCopilotMode({ scopeKey, mode: "off" }) as CopilotState;
+    assert.equal(off.mode, "off");
+    resume.resolve();
+    const result = await older as CopilotState;
+    assert.equal(host.kv.get(`copilot:mode:${scopeKey}`), "off");
+    assert.equal((await rpc.getCopilotState({ scopeKey }) as CopilotState).mode, "off");
+    assert.equal(result.mode, "off");
+  });
+}
 
 test("server.ts integration: setCopilotMode persists watch and lead across fresh plugin(bb) reloads over shared KV", async () => {
   const sharedKv = new Map<string, unknown>();
@@ -1757,6 +2018,793 @@ function extractCardIdFromToolResult(res: unknown): string {
   return match[1];
 }
 
+async function enableLeadModeForTest(
+  host: ReturnType<typeof createWatchMockBb>,
+  scopeKey = "thread:thr_main",
+): Promise<CopilotState> {
+  const state = (await host.getRpc().setCopilotMode({ scopeKey, mode: "lead" })) as CopilotState;
+  host.sentCalls.length = 0;
+  return state;
+}
+
+async function proposeForMain(
+  host: ReturnType<typeof createWatchMockBb>,
+  route: CopilotProposal["route"],
+  prompt = "Prepare the plan.",
+) {
+  const cardId = extractCardIdFromToolResult(
+    await host.getTool("profi_propose_launch")!.execute(
+      { route, stage: "plan", reason: "Plan the change.", prompt },
+      { threadId: "thr_comp" },
+    ),
+  );
+  const { card } = await host.getRpc().getCard({ cardId }) as { card: ProfiCardPayload };
+  return { scopeKey: "thread:thr_main", proposalId: card.proposal!.proposalId };
+}
+
+function createLeadHost(onKvGet?: (key: string) => void) {
+  return createWatchMockBb({
+    onKvGet,
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+  });
+}
+
+test("regression (verify-lead-private-prompt-logging): spawn errors never log the echoed task", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const prompt = "Private Lead fixture\nlead_private_marker";
+  const launch = await proposeForMain(host, "new-thread", prompt);
+  host.bb.sdk.threads.spawn = async (args) => {
+    throw new Error(`Spawn rejected: ${args.prompt}`);
+  };
+
+  const result = await host.getRpc().confirmCopilotProposal(launch) as { ok: boolean; proposal: CopilotProposal };
+  assert.equal(result.ok, false);
+  assert.equal(result.proposal.status, "failed");
+  assert.ok(host.logs.warn.some((line) => line.includes("[copilot.lead] confirm-failed") && line.includes("route=new-thread")));
+  for (const line of Object.values(host.logs).flat()) {
+    assert.doesNotMatch(line, /Private Lead fixture|lead_private_marker|Spawn rejected/);
+  }
+});
+
+for (const route of ["left-thread", "new-thread"] as const) {
+  for (const event of ["thread.idle", "thread.failed"] as const) {
+    test(`regression (verify-lead-completion-state-read-failure): ${route} recovers ${event} without another event`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+      let failures = 0;
+      const host = createLeadHost((key) => {
+        if (key === "copilot:state:thread:thr_main" && failures > 0) {
+          failures--;
+          throw new Error("Temporary state read failure");
+        }
+      });
+      t.after(() => host.cleanup());
+      await plugin(host.bb);
+      await enableLeadModeForTest(host);
+      const launch = await proposeForMain(host, route);
+      const { proposal } = await host.getRpc().confirmCopilotProposal(launch) as { proposal: CopilotProposal };
+      assert.equal(proposal.status, "running");
+      const success = event === "thread.idle";
+      failures = success ? 1 : 3;
+      await host.emitEvent(event, {
+        thread: { id: proposal.targetThreadId },
+        ...(success ? { lastAssistantText: "Plan ready." } : { error: "Plan failed." }),
+      });
+      await flush();
+      for (let i = 0; i < 4; i++) {
+        t.mock.timers.tick(30_000);
+        await flush();
+      }
+
+      assert.equal(failures, 0);
+      const summaries = host.sentCalls.filter((call) => call.threadId === "thr_comp");
+      assert.equal(summaries.length, 1);
+      const summary = (summaries[0].input as Array<{ text: string }>)[0].text;
+      assert.match(summary, success ? /Plan ready/ : /Plan failed/);
+      const { proposal: saved, state } = await host.getRpc().getCopilotProposalStatus(launch) as {
+        proposal: CopilotProposal; state: CopilotState;
+      };
+      assert.equal(saved.status, success ? "completed" : "failed");
+      assert.equal(saved.summary, summary);
+      assert.ok(!saved.summaryPending);
+      assert.equal(state.leadCycle?.completedStages.includes("plan"), success);
+    });
+
+    test(`regression (verify-lead-summary-reload-loss): reload during ${route} summary after ${event}`, async (t) => {
+      const first = createLeadHost();
+      let launch;
+      const success = event === "thread.idle";
+      try {
+        await plugin(first.bb);
+        await first.getRpc().setPrefs({ uiLocale: "en", copilotProviderId: "openai", copilotModel: "fast" });
+        await enableLeadModeForTest(first);
+        launch = await proposeForMain(first, route);
+        const { proposal } = await first.getRpc().confirmCopilotProposal(launch) as { proposal: CopilotProposal };
+        await first.emitEvent(event, {
+          thread: first.threads[proposal.targetThreadId!],
+          ...(success ? { lastAssistantText: "Plan ready." } : { error: "Plan failed." }),
+        });
+        await waitForCondition(() => first.spawnCalls.some((call) =>
+          (call.pluginMetadata as Record<string, unknown>)?.role === "profi-lead-summarizer"));
+        assert.ok(!first.sentCalls.some((call) => call.threadId === "thr_comp"));
+      } finally {
+        first.cleanup();
+      }
+
+      // No new event from the completed target, and no response from the interrupted worker.
+      const next = createWatchMockBb({ kv: first.kv, threads: first.threads });
+      try {
+        await plugin(next.bb);
+        await waitForCondition(() => next.sentCalls.length > 0);
+        const { proposal, state } = await next.getRpc().getCopilotProposalStatus(launch) as {
+          proposal: CopilotProposal; state: CopilotState;
+        };
+        assert.equal(proposal.status, success ? "completed" : "failed");
+        assert.equal(state.leadCycle?.completedStages.includes("plan"), success);
+        assert.equal(next.sentCalls.length, 1);
+        assert.equal(next.sentCalls[0].threadId, "thr_comp");
+        const summary = (next.sentCalls[0].input as Array<{ text: string }>)[0].text;
+        assert.equal(summary, proposal.summary);
+        assert.match(summary, /What was done:.*What is unverified:.*Decision needed:/s);
+        assert.match(summary, success ? /Plan ready/ : /Plan failed/);
+      } finally {
+        next.cleanup();
+      }
+
+      const again = createWatchMockBb({ kv: first.kv, threads: first.threads });
+      t.after(() => again.cleanup());
+      await plugin(again.bb);
+      await delay(0); // Let any startup delivery reach the mock companion.
+      assert.equal(again.sentCalls.length, 0, "A delivered summary must not be replayed");
+    });
+
+    test(`regression (verify-lead-reload-tracking): ${route} handles ${event} once after reload`, async (t) => {
+      const first = createLeadHost();
+      const scopeKey = "thread:thr_main";
+      let launch;
+      let targetThreadId: string;
+      try {
+        await plugin(first.bb);
+        await first.getRpc().setPrefs({ uiLocale: "en" });
+        await first.getRpc().setCopilotMode({ scopeKey, mode: "lead" });
+        launch = await proposeForMain(first, route);
+        const result = await first.getRpc().confirmCopilotProposal(launch) as { proposal: CopilotProposal };
+        assert.equal(result.proposal.status, "running");
+        assert.ok(result.proposal.targetThreadId);
+        targetThreadId = result.proposal.targetThreadId;
+      } finally {
+        first.cleanup();
+      }
+
+      const next = createWatchMockBb({ kv: first.kv, threads: first.threads });
+      t.after(() => next.cleanup());
+      await plugin(next.bb);
+      const payload = {
+        thread: { id: targetThreadId },
+        ...(event === "thread.idle" ? { lastAssistantText: "Plan ready." } : { error: "Plan failed." }),
+      };
+      await next.emitEvent(event, payload);
+      await waitForCondition(() => next.sentCalls.length > 0);
+      const result = await next.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+      assert.equal(result.proposal.status, event === "thread.idle" ? "completed" : "failed");
+      assert.equal(next.sentCalls[0].threadId, "thr_comp");
+      const summary = (next.sentCalls[0].input as Array<{ text: string }>)[0].text;
+      assert.equal(result.proposal.summary, summary);
+      assert.match(summary, /What was done:.*What is unverified:.*Decision needed:/s);
+      assert.match(summary, event === "thread.idle" ? /Plan ready/ : /Plan failed/);
+
+      await next.emitEvent(event, payload);
+      await delay(20);
+      assert.equal(next.sentCalls.length, 1);
+    });
+  }
+}
+
+for (const event of ["thread.idle", "thread.failed"] as const) {
+  test(`regression (verify-lead-pre-spawn-completion-loss): new-thread handles ${event} before spawn returns`, async (t) => {
+    const host = createLeadHost();
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    await enableLeadModeForTest(host);
+    const launch = await proposeForMain(host, "new-thread");
+    const success = event === "thread.idle";
+    const spawn = host.bb.sdk.threads.spawn;
+    host.bb.sdk.threads.spawn = async (args) => {
+      const thread = await spawn(args);
+      await host.emitEvent("thread.idle", { thread: { id: "thr_other" }, lastAssistantText: "Unrelated." });
+      await host.emitEvent(event, {
+        thread: { id: thread.id },
+        ...(success ? { lastAssistantText: "Fast result." } : { error: "Fast failure." }),
+      });
+      return thread;
+    };
+
+    const result = await host.getRpc().confirmCopilotProposal(launch) as { ok: boolean; proposal: CopilotProposal };
+    assert.equal(result.ok, true);
+    assert.equal(result.proposal.status, success ? "completed" : "failed");
+    const thread = host.threads[result.proposal.targetThreadId!];
+    assert.ok(thread);
+    await host.emitEvent("thread.idle", { thread, lastAssistantText: "Duplicate." });
+    const { proposal, state } = await host.getRpc().getCopilotProposalStatus(launch) as {
+      proposal: CopilotProposal; state: CopilotState;
+    };
+    assert.equal(proposal.status, result.proposal.status);
+    assert.equal(state.leadCycle?.completedStages.includes("plan"), success);
+    assert.equal(host.sentCalls.length, 1);
+    assert.equal(host.sentCalls[0].threadId, "thr_comp");
+    const summary = (host.sentCalls[0].input as Array<{ text: string }>)[0].text;
+    assert.match(summary, success ? /Fast result/ : /Fast failure/);
+    assert.doesNotMatch(summary, /Unrelated|Duplicate/);
+  });
+}
+
+for (const previous of ["thread.idle", "thread.failed"] as const) {
+  test(`regression (verify-lead-sent-turn-attribution): ${previous} before direct send acceptance belongs to the previous task`, async (t) => {
+    const host = createLeadHost();
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    await enableLeadModeForTest(host);
+    const launch = await proposeForMain(host, "left-thread");
+    const thread = host.threads.thr_main;
+    const send = host.bb.sdk.threads.send;
+    host.bb.sdk.threads.send = async (args) => {
+      await send(args);
+      if (args.threadId === thread.id) {
+        await host.emitEvent(previous, { thread, lastAssistantText: "Previous task.", error: "Previous failure." });
+      }
+      return { ok: true, delivery: "sent", messageSequence: 42 };
+    };
+
+    const result = await host.getRpc().confirmCopilotProposal(launch) as {
+      proposal: CopilotProposal; state: CopilotState;
+    };
+    assert.equal(result.proposal.status, "running");
+    assert.equal(result.state.leadCycle?.currentStage, "plan");
+    assert.ok(!result.state.leadCycle?.completedStages.includes("plan"));
+    assert.equal(host.sentCalls.length, 1);
+    assert.equal(host.spawnCalls.length, 0);
+
+    await host.emitEvent("thread.active", { thread });
+    await host.emitEvent("thread.idle", { thread, lastAssistantText: "Own result." });
+    await waitForCondition(() => host.sentCalls.length === 2);
+    const { proposal } = await host.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+    assert.equal(proposal.status, "completed");
+    assert.equal(host.sentCalls[1].threadId, "thr_comp");
+    assert.match(proposal.summary!, /Own result/);
+    assert.doesNotMatch(proposal.summary!, /Previous/);
+  });
+}
+
+test("regression (verify-lead-sent-turn-attribution): a new active turn can finish before the send receipt", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const launch = await proposeForMain(host, "left-thread");
+  const thread = host.threads.thr_main;
+  const send = host.bb.sdk.threads.send;
+  host.bb.sdk.threads.send = async (args) => {
+    await send(args);
+    if (args.threadId === thread.id) {
+      await host.emitEvent("thread.idle", { thread, lastAssistantText: "Previous task." });
+      await host.emitEvent("thread.active", { thread });
+      await host.emitEvent("thread.idle", { thread, lastAssistantText: "Fast result." });
+    }
+    return { ok: true, delivery: "sent", messageSequence: null };
+  };
+  await host.getRpc().confirmCopilotProposal(launch);
+  await waitForCondition(() => host.sentCalls.length === 2);
+  const summary = (host.sentCalls[1].input as Array<{ text: string }>)[0].text;
+  assert.match(summary, /Fast result/);
+  assert.doesNotMatch(summary, /Previous/);
+});
+
+test("regression (verify-proposal-companion-role-boundary): scope and conflicting legacy markers cannot authorize workers", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const scopeKey = "thread:thr_main";
+  await enableLeadModeForTest(host, scopeKey);
+  const propose = () => host.getTool("profi_propose_launch")!.execute(
+    { route: "self", stage: "plan", reason: "Plan the change." },
+    { threadId: "thr_worker" },
+  ) as Promise<{ isError?: boolean }>;
+  for (const metadata of [
+    { scopeKey, role: "profi-copilot-watcher" },
+    { scopeKey, role: "profi-lead-executor", profiCompanion: true },
+    { scopeKey },
+    {},
+  ]) {
+    host.metadata.thr_worker = metadata;
+    assert.equal((await propose()).isError, true);
+  }
+  const state = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(state.proposals?.length ?? 0, 0);
+  assert.ok(![...host.kv.keys()].some((key) => key.startsWith("card:")));
+
+  host.metadata.thr_comp = { scopeKey, role: "profi-companion", mainThreadId: "thr_main" };
+  await proposeForMain(host, "left-thread");
+});
+
+const queuedEntry = { threadId: "thr_main", id: "queue_lead" };
+
+function queueLeadSend(host: ReturnType<typeof createLeadHost>, beforeResponse?: () => Promise<void>) {
+  const send = host.bb.sdk.threads.send;
+  host.bb.sdk.threads.send = async (args) => {
+    const result = await send(args);
+    if (args.threadId !== queuedEntry.threadId) return result;
+    await beforeResponse?.();
+    return { ok: true, delivery: "queued", queuedMessage: queuedEntry } as typeof result;
+  };
+}
+
+for (const reload of [false, true]) {
+  test(`regression (verify-lead-queued-turn-attribution): only the matching dispatch arms completion (reload=${reload})`, async (t) => {
+    const first = createLeadHost();
+    t.after(() => first.cleanup());
+    await plugin(first.bb);
+    await first.getRpc().setPrefs({ uiLocale: "en" });
+    const before = await enableLeadModeForTest(first, "thread:thr_main");
+    const launch = await proposeForMain(first, "left-thread");
+    queueLeadSend(first);
+    await first.getRpc().confirmCopilotProposal(launch);
+
+    const host = reload ? createWatchMockBb({ kv: first.kv, threads: first.threads }) : first;
+    if (reload) {
+      t.after(() => host.cleanup());
+      await plugin(host.bb);
+    }
+    const status = () => host.getRpc().getCopilotProposalStatus(launch) as Promise<{
+      proposal: CopilotProposal; state: CopilotState;
+    }>;
+    const thread = host.threads.thr_main;
+    const replies = () => host.sentCalls.filter((call) => call.threadId === "thr_comp");
+    await host.emitEvent("thread.idle", { thread, lastAssistantText: "Previous task." });
+    await host.emitEvent("message.dispatched", { entry: { ...queuedEntry, id: "queue_other" } });
+    await host.emitEvent("thread.failed", { thread, error: "Unrelated failure." });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const waiting = await status();
+    assert.equal(waiting.proposal.status, "running");
+    assert.deepEqual(waiting.state.leadCycle, before.leadCycle);
+    assert.equal(replies().length, 0);
+    assert.equal(host.spawnCalls.length, 0);
+
+    await host.emitEvent("message.dispatched", { entry: queuedEntry });
+    await host.emitEvent("thread.idle", { thread, lastAssistantText: "Own result." });
+    await waitForCondition(() => replies().length === 1);
+    const finished = await status();
+    assert.equal(finished.proposal.status, "completed");
+    assert.equal(finished.state.leadCycle?.currentStage, "improve");
+    assert.match(finished.proposal.summary!, /Own result/);
+    assert.doesNotMatch(finished.proposal.summary!, /Previous task|Unrelated failure/);
+  });
+}
+
+test("regression (verify-lead-queued-turn-attribution): events before the send receipt keep their order", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const launch = await proposeForMain(host, "left-thread");
+  const thread = host.threads.thr_main;
+  queueLeadSend(host, async () => {
+    // BB can publish these back-to-back without waiting for plugin handlers.
+    await Promise.all([
+      host.emitEvent("thread.idle", { thread, lastAssistantText: "Previous task." }),
+      host.emitEvent("message.dispatched", { entry: queuedEntry }),
+      host.emitEvent("thread.failed", { thread, error: "Own failure." }),
+    ]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  });
+  await host.getRpc().confirmCopilotProposal(launch);
+  await waitForCondition(() => host.sentCalls.length === 2);
+  const { proposal } = await host.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+  assert.equal(proposal.status, "failed");
+  assert.equal(proposal.error, "Own failure.");
+  assert.doesNotMatch(proposal.summary!, /Previous task/);
+});
+
+test("regression (verify-lead-queued-turn-attribution): cancellation releases the reserved target without completing the stage", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const launch = await proposeForMain(host, "left-thread");
+  queueLeadSend(host);
+  await host.getRpc().confirmCopilotProposal(launch);
+  await host.emitEvent("message.cancelled", { entry: queuedEntry });
+  await waitForCondition(() => host.sentCalls.length === 2);
+  const { proposal, state } = await host.getRpc().getCopilotProposalStatus(launch) as {
+    proposal: CopilotProposal; state: CopilotState;
+  };
+  assert.equal(proposal.status, "failed");
+  assert.ok(!state.leadCycle?.completedStages.includes("plan"));
+  const next = await host.getRpc().confirmCopilotProposal(await proposeForMain(host, "left-thread")) as { ok: boolean };
+  assert.equal(next.ok, true);
+});
+
+test("regression (verify-companion-worker-discovery): only real companions appear in history and auto-bind", async (t) => {
+  const scope = { scopeKey: "thread:thr_main", mainThreadId: "thr_main", projectId: "proj_1" };
+  const child = { originPluginId: "profi-engineer", lifecycleOwnerThreadId: scope.mainThreadId, visibility: "hidden" };
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: scope.projectId },
+      real: { ...child, id: "real", createdAt: 1, pluginMetadata: { role: "profi-companion" } },
+      watch: { ...child, id: "watch", createdAt: 4, pluginMetadata: { role: "profi-copilot-watcher" } },
+      summary: { ...child, id: "summary", createdAt: 3, pluginMetadata: { role: "profi-lead-summarizer" } },
+      // Some thread list responses omit pluginMetadata.
+      titleOnly: { ...child, id: "titleOnly", createdAt: 2, title: "👁️ Watch · thread:thr_main" },
+      report: { ...child, id: "report", createdAt: 2, title: "📋 Итог · plan" },
+    },
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const { items } = await host.getRpc().listCompanions(scope) as { items: { id: string }[] };
+  assert.deepEqual(items.map((item) => item.id), ["real"]);
+  assert.deepEqual(await host.getRpc().getCompanion(scope), { companionThreadId: "real" });
+});
+
+test("regression (verify-companion-worker-discovery): reject a stale binding when only separate metadata identifies the worker", async (t) => {
+  const scope = { scopeKey: "thread:thr_main", mainThreadId: "thr_main", projectId: "proj_1" };
+  const host = createWatchMockBb({
+    kv: new Map([["companion:" + scope.scopeKey, "worker"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: scope.projectId },
+      worker: { id: "worker", originPluginId: "profi-engineer", lifecycleOwnerThreadId: "thr_main" },
+    },
+    metadata: { worker: { role: "profi-copilot-watcher" } },
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  assert.deepEqual(await host.getRpc().getCompanion(scope), { companionThreadId: null });
+  assert.deepEqual(await host.getRpc().listCompanions(scope), { items: [] });
+});
+
+for (const role of ["profi-copilot-watcher", "profi-lead-summarizer"]) {
+  test(`regression (verify-companion-worker-discovery): reject direct selection of ${role}`, async (t) => {
+    const scopeKey = "thread:thr_main";
+    const host = createWatchMockBb({
+      threads: { worker: { id: "worker", lifecycleOwnerThreadId: "thr_main", originPluginId: "profi-engineer" } },
+      metadata: { worker: { role, scopeKey, profiCompanion: true } },
+    });
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    await assert.rejects(() => host.getRpc().selectCompanion({ scopeKey, companionThreadId: "worker" }));
+    assert.equal(host.kv.has("companion:" + scopeKey), false);
+    assert.equal(host.metadata.worker.mainThreadId, undefined);
+  });
+}
+
+test("regression (verify-active-proposal-eviction): running task survives 30 newer proposals and returns its result", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const scopeKey = "thread:thr_main";
+  await enableLeadModeForTest(host, scopeKey);
+  const launch = await proposeForMain(host, "left-thread");
+  await host.getRpc().confirmCopilotProposal(launch);
+  for (let i = 0; i < 30; i++) await proposeForMain(host, "self");
+  const state = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(state.proposals?.find((p) => p.id === launch.proposalId)?.status, "running");
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main, lastAssistantText: "Plan ready." });
+  await waitForCondition(() => host.sentCalls.some((call) => call.threadId === "thr_comp"));
+  const finished = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+  assert.ok(finished.leadCycle?.completedStages.includes("plan"));
+  assert.equal(finished.proposals?.find((p) => p.id === launch.proposalId)?.status, "completed");
+  assert.ok(finished.proposals!.length <= 30);
+});
+
+test("regression (verify-watch-reload-checking): reload releases an interrupted reply and retries it exactly once", async (t) => {
+  const scopeKey = "thread:thr_main";
+  const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
+  const opts = {
+    kv: new Map<string, unknown>(),
+    threads: { thr_main: thread },
+    eventsByThread: { thr_main: makeTurnEvents([{ user: "Build", assistant: "Done" }]) },
+  };
+  const first = createWatchMockBb(opts);
+  try {
+    await plugin(first.bb);
+    await first.getRpc().setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
+    await first.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+    await first.emitEvent("thread.idle", { thread });
+    await waitForCondition(() => first.spawnCalls.length === 1);
+    assert.equal((await first.getRpc().getCopilotState({ scopeKey }) as CopilotState).checking, true);
+  } finally {
+    first.cleanup();
+  }
+
+  const next = createWatchMockBb(opts);
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  const restored = await next.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(restored.checking, false);
+  assert.equal(restored.mode, "watch");
+  await next.emitEvent("thread.idle", { thread });
+  await next.emitEvent("thread.idle", { thread });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(next.spawnCalls.length, 1);
+  await next.emitEvent("thread.idle", { thread: next.threads.thr_watch_1, lastAssistantText: '{"action":"silent"}' });
+  await waitForCondition(() => next.deletedThreadIds.length === 1);
+
+  const again = createWatchMockBb(opts);
+  t.after(() => again.cleanup());
+  await plugin(again.bb);
+  await again.emitEvent("thread.idle", { thread });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(again.spawnCalls.length, 0, "a completed reply must remain deduplicated");
+});
+
+test("regression (verify-watch-reload-checking): an interrupted draft does not invalidate a completed reply", async (t) => {
+  const scopeKey = "thread:thr_main";
+  const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
+  const opts = {
+    kv: new Map<string, unknown>(),
+    threads: { thr_main: thread },
+    eventsByThread: { thr_main: makeTurnEvents([{ user: "Build", assistant: "Done" }]) },
+  };
+  const first = createWatchMockBb(opts);
+  try {
+    await plugin(first.bb);
+    await first.getRpc().setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
+    await first.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+    await first.emitEvent("thread.idle", { thread });
+    await waitForCondition(() => first.spawnCalls.length === 1);
+    await first.emitEvent("thread.idle", { thread: first.threads.thr_watch_1, lastAssistantText: '{"action":"silent"}' });
+    await waitForCondition(() => first.deletedThreadIds.length === 1);
+    void first.getRpc().checkCopilotDraft({ scopeKey, mainThreadId: thread.id, draftText: "Review" });
+    await waitForCondition(() => first.spawnCalls.length === 2);
+  } finally {
+    first.cleanup();
+  }
+
+  const next = createWatchMockBb(opts);
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  assert.equal((await next.getRpc().getCopilotState({ scopeKey }) as CopilotState).checking, false);
+  await next.emitEvent("thread.idle", { thread });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(next.spawnCalls.length, 0);
+});
+
+for (const outage of ["single", "repeated", "repeated with early completion"] as const) {
+  test(`regression (verify-lead-restore-transient-read-loss): ${outage} read failure preserves ownership through completion`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const first = createLeadHost();
+    let active, pending;
+    try {
+      await plugin(first.bb);
+      await enableLeadModeForTest(first);
+      active = await proposeForMain(first, "left-thread");
+      await first.getRpc().confirmCopilotProposal(active);
+      pending = await proposeForMain(first, "left-thread", "Review the plan.");
+    } finally {
+      first.cleanup();
+    }
+
+    let failures = 0;
+    let starting = true;
+    const next = createWatchMockBb({
+      kv: first.kv,
+      threads: first.threads,
+      onKvGet(key) {
+        if (starting && (outage !== "single" || failures === 0) && key === "copilot:state:thread:thr_main") {
+          failures++;
+          throw new Error("Temporary state read failure");
+        }
+      },
+    });
+    t.after(() => next.cleanup());
+    await plugin(next.bb);
+    starting = false;
+    assert.ok(failures > 0);
+    const rpc = next.getRpc();
+    const blocked = await rpc.confirmCopilotProposal(pending) as { ok: boolean; proposal: CopilotProposal };
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.proposal.status, "pending");
+    assert.equal(next.sentCalls.length, 0);
+
+    if (outage === "repeated") {
+      t.mock.timers.tick(30_000);
+      await flush();
+    }
+    await next.emitEvent("thread.idle", { thread: next.threads.thr_main, lastAssistantText: "Plan ready." });
+    if (outage === "repeated with early completion") {
+      await flush();
+      t.mock.timers.tick(30_000);
+    }
+    await flush();
+    assert.equal(next.sentCalls.length, 1);
+    assert.equal(next.sentCalls[0].threadId, "thr_comp");
+    const result = await rpc.getCopilotProposalStatus(active) as { proposal: CopilotProposal };
+    assert.equal(result.proposal.status, "completed");
+    assert.equal((await rpc.confirmCopilotProposal(pending) as { ok: boolean }).ok, true);
+    assert.deepEqual(next.sentCalls.map((call) => call.threadId), ["thr_comp", "thr_main"]);
+  });
+}
+
+test("regression (verify-lead-reload-tracking): reload keeps the left thread reserved", async (t) => {
+  const first = createLeadHost();
+  try {
+    await plugin(first.bb);
+    await enableLeadModeForTest(first);
+    await first.getRpc().confirmCopilotProposal(await proposeForMain(first, "left-thread"));
+  } finally {
+    first.cleanup();
+  }
+  const next = createWatchMockBb({ kv: first.kv, metadata: first.metadata, threads: first.threads });
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  const second = await proposeForMain(next, "left-thread");
+  const result = await next.getRpc().confirmCopilotProposal(second) as { ok: boolean; proposal: CopilotProposal };
+  assert.equal(result.ok, false);
+  assert.equal(result.proposal.status, "pending");
+  assert.equal(next.sentCalls.length, 0);
+});
+
+for (const first of ["confirm", "reject"] as const) {
+  test(`regression (verify-lead-confirm-reject-race): concurrent decisions with ${first} first have one winner`, async (t) => {
+    const host = createLeadHost();
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    await enableLeadModeForTest(host);
+    const launch = await proposeForMain(host, "left-thread");
+    const rpc = host.getRpc();
+    const confirm = () => rpc.confirmCopilotProposal(launch);
+    const reject = () => rpc.rejectCopilotProposal(launch);
+    const [winner, loser] = await Promise.all(
+      first === "confirm" ? [confirm(), reject()] : [reject(), confirm()],
+    ) as Array<{ ok: boolean; proposal: CopilotProposal; error?: string }>;
+
+    assert.equal(winner.ok, true);
+    assert.equal(loser.ok, false);
+    assert.ok(loser.error);
+    const { proposal } = await rpc.getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+    assert.equal(proposal.status, first === "confirm" ? "running" : "rejected");
+    assert.equal(winner.proposal.status, proposal.status);
+    assert.ok(first === "confirm"
+      ? ["launching", "running"].includes(loser.proposal.status)
+      : loser.proposal.status === "rejected");
+    assert.deepEqual(host.sentCalls.map((call) => call.threadId), first === "confirm" ? ["thr_main"] : []);
+  });
+}
+
+test("regression (verify-self-post-dispatch-persistence): a failed completion write recovers without resending, even after reload", async (t) => {
+  const host = createLeadHost();
+  let launch: Awaited<ReturnType<typeof proposeForMain>>;
+  try {
+    await plugin(host.bb);
+    await enableLeadModeForTest(host);
+    launch = await proposeForMain(host, "self");
+    const { kv } = host.bb.storage;
+    const set = kv.set;
+    let failed = false;
+    kv.set = async (key, value) => {
+      if (!failed && key === "copilot:state:" + launch.scopeKey && host.sentCalls.length > 0) {
+        failed = true;
+        throw new Error("Temporary state write failure");
+      }
+      return set(key, value);
+    };
+    const result = await host.getRpc().confirmCopilotProposal(launch) as {
+      ok: boolean; proposal: CopilotProposal; state: CopilotState;
+    };
+    assert.equal(failed, true);
+    assert.equal(result.ok, true);
+    assert.equal(result.proposal.status, "completed");
+    assert.equal(result.state.leadCycle?.currentStage, "plan");
+    assert.equal(host.sentCalls.length, 1);
+  } finally {
+    host.cleanup();
+  }
+
+  const next = createWatchMockBb({ kv: host.kv, threads: host.threads });
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  const saved = await next.getRpc().getCopilotProposalStatus(launch) as {
+    proposal: CopilotProposal; state: CopilotState;
+  };
+  assert.equal(saved.proposal.status, "completed");
+  assert.equal(saved.state.leadCycle?.currentStage, "plan");
+  const duplicate = await next.getRpc().confirmCopilotProposal(launch) as { alreadyLaunched: boolean };
+  assert.equal(duplicate.alreadyLaunched, true);
+  assert.equal(next.sentCalls.length, 0);
+});
+
+test("regression (verify-self-post-dispatch-persistence): a longer outage retries only storage and preserves newer progress", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const launch = await proposeForMain(host, "self");
+  const { kv } = host.bb.storage;
+  const set = kv.set;
+  kv.set = async (key, value) => {
+    if (key === "copilot:state:" + launch.scopeKey && host.sentCalls.length > 0) {
+      throw new Error("Storage unavailable");
+    }
+    return set(key, value);
+  };
+  const confirm = () => host.getRpc().confirmCopilotProposal(launch) as Promise<{
+    ok: boolean; proposal: CopilotProposal;
+  }>;
+  const result = await confirm();
+  assert.equal(result.ok, false);
+  assert.equal(result.proposal.status, "launching");
+  assert.equal((await confirm()).ok, false);
+  kv.set = set;
+  await host.getRpc().setLeadStage({ scopeKey: launch.scopeKey, stage: "verify" });
+  t.mock.timers.tick(30_000);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const saved = await host.getRpc().getCopilotProposalStatus(launch) as {
+    proposal: CopilotProposal; state: CopilotState;
+  };
+  assert.equal(saved.proposal.status, "completed");
+  assert.equal(saved.state.leadCycle?.currentStage, "verify");
+  assert.equal(host.sentCalls.length, 1);
+});
+
+for (const fault of ["missing companion", "send rejected"] as const) {
+  test(`regression (verify-self-dispatch-failure): ${fault} leaves confirmation retryable`, async (t) => {
+    const host = createLeadHost();
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    const scopeKey = "thread:thr_main";
+    const before = await enableLeadModeForTest(host, scopeKey);
+    const launch = await proposeForMain(host, "self");
+    const send = host.bb.sdk.threads.send;
+    let duringSend: CopilotState | undefined;
+    if (fault === "missing companion") {
+      host.kv.delete("companion:" + scopeKey);
+      const st = host.kv.get("copilot:state:" + scopeKey) as CopilotState;
+      for (const p of st.proposals ?? []) delete p.companionThreadId;
+    } else {
+      host.bb.sdk.threads.send = async () => {
+        duringSend = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+        throw new Error("Dispatch unavailable");
+      };
+    }
+    const [failed, duplicate] = await Promise.all([
+      host.getRpc().confirmCopilotProposal(launch),
+      host.getRpc().confirmCopilotProposal(launch),
+    ]) as Array<{ ok: boolean; error?: string; proposal: CopilotProposal; state: CopilotState }>;
+    assert.equal(failed.ok, false);
+    assert.deepEqual(duplicate, failed);
+    assert.ok(failed.error);
+    if (fault === "send rejected") {
+      assert.equal(duringSend?.proposals?.[0].status, "launching");
+      assert.deepEqual(duringSend.leadCycle, before.leadCycle);
+    }
+    assert.equal(failed.proposal.status, "pending");
+    assert.deepEqual(failed.state.leadCycle, before.leadCycle);
+
+    host.kv.set("companion:" + scopeKey, "thr_comp");
+    host.bb.sdk.threads.send = send;
+    const retry = await host.getRpc().confirmCopilotProposal(launch) as {
+      ok: boolean; proposal: CopilotProposal; state: CopilotState;
+    };
+    assert.equal(retry.ok, true);
+    assert.equal(retry.proposal.status, "completed");
+    assert.equal(retry.state.leadCycle?.currentStage, "plan");
+    await host.getRpc().confirmCopilotProposal(launch);
+    assert.equal(host.sentCalls.length, 1);
+    assert.equal(host.sentCalls[0].threadId, "thr_comp");
+  });
+}
+
 test("server.ts integration (Lead): profi_propose_launch creates pending proposal and route-proposal card without executing any launch", async () => {
   const host = createWatchMockBb({
     threads: {
@@ -1771,6 +2819,7 @@ test("server.ts integration (Lead): profi_propose_launch creates pending proposa
 
   try {
     await plugin(host.bb);
+    await enableLeadModeForTest(host);
     const proposeTool = host.getTool("profi_propose_launch");
     assert.ok(proposeTool);
 
@@ -1830,6 +2879,7 @@ test("server.ts integration (Lead): confirming dispatches self, left-thread, new
   try {
     await plugin(host.bb);
     await host.getRpc().setPrefs({ uiLocale: "en" });
+    await enableLeadModeForTest(host);
     const proposeTool = host.getTool("profi_propose_launch")!;
 
     // 1. route: "self" -> completes immediately and notifies right companion thread
@@ -1970,6 +3020,7 @@ test("server.ts integration (Lead): double-click confirm is idempotent both sequ
 
   try {
     await plugin(host.bb);
+    await enableLeadModeForTest(host);
     const proposeTool = host.getTool("profi_propose_launch")!;
 
     // 1. Sequential double-click on left-thread -> 1 send total
@@ -2062,6 +3113,7 @@ test("server.ts integration (Lead): double-click confirm is idempotent both sequ
 
 test("server.ts integration (Lead): aif-chat absent/disabled hides handoff from instructions and rejects handoff proposals while other routes work", async () => {
   const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
       thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
@@ -2079,7 +3131,7 @@ test("server.ts integration (Lead): aif-chat absent/disabled hides handoff from 
 
   try {
     await plugin(host.bb);
-    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+    await enableLeadModeForTest(host);
 
     const state = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
     assert.equal(state.mode, "lead");
@@ -2137,7 +3189,7 @@ test("server.ts integration (Lead): aif-chat absent/disabled hides handoff from 
       assert.equal(confirmRes.ok, true);
     }
 
-    assert.equal(host.sentCalls.length, 1);
+    assert.deepEqual(host.sentCalls.map((call) => call.threadId), ["thr_comp", "thr_main"]);
     assert.equal(host.spawnCalls.length, 1);
   } finally {
     host.cleanup();
@@ -2160,7 +3212,7 @@ test("server.ts integration (Lead): thread.idle on launched left-thread and new-
   try {
     await plugin(host.bb);
     await host.getRpc().setPrefs({ uiLocale: "en" });
-    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+    await enableLeadModeForTest(host);
     const proposeTool = host.getTool("profi_propose_launch")!;
 
     // 1. Launch left-thread (no fast model -> immediate fallback 3-part summary)
@@ -2285,6 +3337,7 @@ test("server.ts integration (Lead): busy checkout handoff error and thread.faile
   try {
     await plugin(host.bb);
     await host.getRpc().setPrefs({ uiLocale: "en" });
+    await enableLeadModeForTest(host);
     const proposeTool = host.getTool("profi_propose_launch")!;
 
     // 1. Busy checkout error from aif-chat handoffLaunchPlan
@@ -2313,9 +3366,10 @@ test("server.ts integration (Lead): busy checkout handoff error and thread.faile
     assert.ok(handoffConfirm.error?.includes("Checkout is busy"));
     assert.ok(
       host.logs.warn.some(
-        (line) => line.includes("[copilot.lead] confirm-failed") && line.includes("Checkout is busy"),
+        (line) => line.includes("[copilot.lead] confirm-failed") && line.includes("route=handoff"),
       ),
     );
+    assert.ok(!Object.values(host.logs).flat().some((line) => line.includes("Checkout is busy")));
 
     // 2. thread.failed on a launched new-thread settles proposal to "failed" and delivers failure summary
     const newCardId = extractCardIdFromToolResult(
@@ -2388,9 +3442,21 @@ test("server.ts integration (Lead): mode lead and LeadCycleState survive a fresh
   const host2 = createWatchMockBb({
     kv: sharedKv,
     pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onKvGet: async (key) => {
+      if (key.startsWith("copilot:")) await new Promise<void>((resolve) => setImmediate(resolve));
+    },
   });
   try {
     await plugin(host2.bb);
+    // BB configures the companion synchronously, even if the sidebar has never opened.
+    const configure = host2.getConfigure();
+    assert.ok(configure);
+    const { instructions = "" } = configure({
+      pluginMetadata: { role: "profi-companion", scopeKey: "thread:thr_lead_reload", mainThreadId: "thr_lead_reload" },
+    }) as { instructions?: string };
+    assert.ok(instructions.includes("COPILOT LEAD MODE (ACTIVE):"));
+    assert.ok(instructions.includes("Current stage: implement. Completed stages: explore, plan, improve."));
+
     const reloaded = (await host2.getRpc().getCopilotState({
       scopeKey: "thread:thr_lead_reload",
     })) as CopilotState;
@@ -2401,4 +3467,3145 @@ test("server.ts integration (Lead): mode lead and LeadCycleState survive a fresh
   } finally {
     host2.cleanup();
   }
+});
+
+// ==================== REGRESSION TESTS FOR VERIFICATION BLOCKERS ====================
+
+test("regression (verify-lead-cold-start-instructions): restore only active Lead scopes, even beyond the cache limit", async (t) => {
+  const kv = new Map<string, unknown>([
+    ["copilot:state:first", { mode: "lead" }],
+    ["copilot:mode:disabled", "off"],
+    ["copilot:state:disabled", { mode: "lead" }],
+    ["copilot:mode:mode-only", "lead"],
+    ["copilot:state:unreadable", { mode: "lead" }],
+  ]);
+  for (let i = 0; i < 201; i++) kv.set(`copilot:state:watch-${i}`, { mode: "watch" });
+  const host = createWatchMockBb({
+    kv,
+    onKvGet(key) {
+      if (key === "copilot:mode:unreadable") throw new Error("mode unavailable");
+    },
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const configure = host.getConfigure();
+  assert.ok(configure);
+  const hasLead = (scopeKey: string) => {
+    const config = configure({ pluginMetadata: { role: "profi-companion", scopeKey } }) as { instructions: string };
+    return config.instructions.includes("COPILOT LEAD MODE (ACTIVE):");
+  };
+  assert.equal(hasLead("first"), true);
+  assert.equal(hasLead("mode-only"), true);
+  assert.equal(hasLead("disabled"), false);
+  assert.equal(hasLead("watch-0"), false);
+  assert.equal(hasLead("unreadable"), false);
+});
+
+test("regression (verify-watch-invalidation): delayed idle never reverts mode off back to watch or spawns after cancelling activity", async () => {
+  let activeGate: Deferred<void> | null = null;
+  let readStarted: Deferred<void> | null = null;
+
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_main: makeTurnEvents([{ user: "Turn 1", assistant: "Assistant reply 1" }]),
+    },
+    onListEvents: async () => {
+      readStarted?.resolve();
+      if (activeGate) {
+        await activeGate.promise;
+      }
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({
+      copilotProviderId: "antigravity-pool",
+      copilotModel: "gemini-4-hydrogen",
+    });
+
+    // Case 1: Mode switched to "off" while thread.idle is reading main thread events
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+    activeGate = createDeferred<void>();
+    readStarted = createDeferred<void>();
+
+    void host.emitEvent("thread.idle", {
+      thread: host.threads.thr_main,
+      lastAssistantText: "Assistant reply 1",
+    });
+    await readStarted.promise;
+
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "off" });
+    activeGate.resolve();
+    await delay(30);
+
+    const stateAfterOff = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    assert.equal(stateAfterOff.mode, "off", "Delayed idle must not revert mode off back to watch");
+    assert.equal(stateAfterOff.checking, false);
+    assert.equal(host.spawnCalls.length, 0, "Delayed idle must not spawn after mode switched to off");
+
+    // Case 2: Cancelling message.dispatched arrives while thread.idle is reading main thread events
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+    host.eventsByThread.thr_main = makeTurnEvents([
+      { user: "Turn 1", assistant: "Assistant reply 1" },
+      { user: "Turn 2", assistant: "Assistant reply 2" },
+    ]);
+    activeGate = createDeferred<void>();
+    readStarted = createDeferred<void>();
+
+    void host.emitEvent("thread.idle", {
+      thread: host.threads.thr_main,
+      lastAssistantText: "Assistant reply 2",
+    });
+    await readStarted.promise;
+
+    await host.emitEvent("message.dispatched", { entry: { threadId: "thr_main" } });
+    activeGate.resolve();
+    await delay(30);
+
+    const stateAfterCancel = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    assert.equal(stateAfterCancel.mode, "watch");
+    assert.equal(stateAfterCancel.checking, false);
+    assert.equal(
+      host.spawnCalls.length,
+      0,
+      "Delayed idle must not spawn after a cancelling message.dispatched",
+    );
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("regression (verify-watch-turn-cursor): Watch checks each new reply once after the message window fills", async () => {
+  const thread = { id: "thr_main", projectId: "proj_1", visibility: "visible" };
+  const host = createWatchMockBb({ threads: { thr_main: thread } });
+  const turns = [
+    { user: "Start", assistant: "Ready" },
+    { user: "Build", assistant: "Built" },
+  ];
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ copilotProviderId: "antigravity-pool", copilotModel: "gemini-4-hydrogen" });
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+
+    const checkReply = async (user: string, assistant: string, withSeq = true) => {
+      turns.push({ user, assistant });
+      const events = makeTurnEvents(turns);
+      if (!withSeq) {
+        for (const event of events) delete event.seq;
+      }
+      host.eventsByThread.thr_main = events;
+      const expected = host.spawnCalls.length + 1;
+      await host.emitEvent("thread.idle", { thread, lastAssistantText: assistant });
+      // The server listener starts its async handler without returning its promise.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(host.spawnCalls.length, expected, "new reply must start a Watch check");
+
+      await host.emitEvent("thread.idle", {
+        thread: host.threads[`thr_watch_${expected}`],
+        lastAssistantText: '{"action":"silent"}',
+      });
+      await host.emitEvent("thread.idle", { thread, lastAssistantText: assistant });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(host.spawnCalls.length, expected, "replayed idle must not repeat a Watch check");
+    };
+
+    await checkReply("Check staging", "Done");
+    await checkReply("Check production", "Done");
+    await checkReply("Check production", "Done"); // Identical text, distinct completion event.
+    const prefix = "A".repeat(512);
+    await checkReply("Review A", prefix + "1", false);
+    await checkReply("Review B", prefix + "1", false);
+    await checkReply("Review B", prefix + "2", false);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("regression (verify-watch-idempotency): two simultaneous thread.idle events for the same reply spawn at most one Watch check", async () => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_main: makeTurnEvents([{ user: "Ship release", assistant: "Force pushed to main." }]),
+    },
+    onListEvents: async () => {
+      await delay(15);
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({
+      copilotProviderId: "antigravity-pool",
+      copilotModel: "gemini-4-hydrogen",
+    });
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+
+    // Trigger two concurrent idle events for the exact same reply
+    await Promise.all([
+      host.emitEvent("thread.idle", {
+        thread: host.threads.thr_main,
+        lastAssistantText: "Force pushed to main.",
+      }),
+      host.emitEvent("thread.idle", {
+        thread: host.threads.thr_main,
+        lastAssistantText: "Force pushed to main.",
+      }),
+    ]);
+    await waitForCondition(() => host.spawnCalls.length >= 1);
+    await delay(40);
+
+    assert.equal(
+      host.spawnCalls.length,
+      1,
+      `Expected exactly 1 Watch worker for concurrent duplicate idle, got ${host.spawnCalls.length}`,
+    );
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("regression (verify-lead-execution-role): new-thread executor does not receive Profi companion config or no-edit restrictions", async () => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_42", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+      },
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await enableLeadModeForTest(host);
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    const cardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "new-thread",
+          stage: "implement",
+          reason: "Implement feature in a dedicated execution thread.",
+          prompt: "Edit src/app.ts, run tests, and commit.",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const proposalId = ((await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const confirmRes = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId,
+    })) as { ok: boolean; proposal?: CopilotProposal };
+    assert.equal(confirmRes.ok, true);
+    const executorThreadId = confirmRes.proposal!.targetThreadId!;
+
+    // Simulate BB calling agents.configure for the newly spawned thread (which has origin.pluginId = "profi-engineer")
+    const configure = host.getConfigure();
+    assert.ok(configure);
+    const execConfig = (await configure({
+      origin: { pluginId: "profi-engineer" },
+      pluginMetadata: host.metadata[executorThreadId] ?? {},
+    })) as { instructions?: string; tools?: string[]; skills?: string[] };
+
+    assert.equal(
+      execConfig.instructions,
+      undefined,
+      "Lead new-thread executor must not receive Profi companion no-edit instructions",
+    );
+    assert.deepEqual(execConfig.skills, []);
+    assert.deepEqual(execConfig.tools, ["profi_save_prompt", "profi_list_prompts"]);
+  } finally {
+    host.cleanup();
+  }
+});
+
+function pendingHandoff(id: string) {
+  return {
+    id,
+    route: "handoff",
+    stage: "implement",
+    reason: "Run plan.",
+    status: "pending",
+    planPath: `.ai-factory/plans/${id}.md`,
+  };
+}
+
+test("regression (verify-lead-handoff-target-collision): block a second Handoff from the same chat before dispatch and allow retry after completion", async (t) => {
+  const scopeKey = "thread:thr_main";
+  const first = { scopeKey, proposalId: "one" };
+  const second = { scopeKey, proposalId: "two" };
+  let launches = 0;
+  let taskId = "task_1";
+  const host = createWatchMockBb({
+    kv: new Map<string, unknown>([
+      [`companion:${scopeKey}`, "thr_comp"],
+      [`copilot:state:${scopeKey}`, { mode: "lead", proposals: [pendingHandoff("one"), pendingHandoff("two")] }],
+    ]),
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ method, outputSchema }) => {
+      if (method === "handoffStatus") return { taskId, status: "done", summary: taskId };
+      assert.equal(method, "handoffLaunchPlan");
+      return (outputSchema as { parse(value: unknown): unknown }).parse({
+        threadId: "thr_shared", taskId: `task_${++launches}`, status: "running",
+      });
+    },
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  const confirm = async (input: typeof first) =>
+    await rpc.confirmCopilotProposal(input) as { ok: boolean; proposal: CopilotProposal };
+  const [launched, blocked] = await Promise.all([confirm(first), confirm(second)]);
+  assert.equal(launched.proposal.handoffTaskId, "task_1");
+  const state = await rpc.getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(state.proposals?.find((p) => p.id === "two")?.status, "pending");
+  assert.equal(blocked.ok, false);
+  assert.equal((await confirm(second)).ok, false);
+  assert.equal(launches, 1);
+  await rpc.getCopilotProposalStatus(first);
+  assert.equal(host.sentCalls.length, 1);
+  assert.equal((await confirm(second)).proposal.handoffTaskId, "task_2");
+  const stale = await rpc.getCopilotProposalStatus(second) as { proposal: CopilotProposal };
+  assert.equal(stale.proposal.status, "running", "Previous task's terminal status must not settle a new task");
+  taskId = "task_2";
+  await rpc.getCopilotProposalStatus(second);
+  assert.equal(host.sentCalls.length, 2);
+  assert.equal(launches, 2);
+});
+
+test("regression (verify-lead-handoff-target-collision): distinct origins sharing a returned thread retain both receipts and independent results across reload", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const kv = new Map<string, unknown>();
+  const inputs = ["one", "two"].map((id) => {
+    const scopeKey = `thread:${id}`;
+    kv.set(`companion:${scopeKey}`, `comp_${id}`);
+    kv.set(`copilot:state:${scopeKey}`, { mode: "lead", proposals: [pendingHandoff(id)] });
+    return { scopeKey, proposalId: id };
+  });
+  let status: { status: string; taskId?: string; summary?: string } = { status: "done" };
+  const createHost = () => createWatchMockBb({
+    kv,
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ method, input, outputSchema }) => {
+      if (method === "handoffStatus") return status;
+      assert.equal(method, "handoffLaunchPlan");
+      return (outputSchema as { parse(value: unknown): unknown }).parse({
+        threadId: "thr_shared", taskId: (input as { threadId: string }).threadId, status: "running",
+      });
+    },
+  });
+  const host = createHost();
+  try {
+    await plugin(host.bb);
+    for (const input of inputs) {
+      const result = await host.getRpc().confirmCopilotProposal(input) as { ok: boolean; proposal: CopilotProposal };
+      assert.equal(result.ok, true);
+      const state = await host.getRpc().getCopilotState({ scopeKey: input.scopeKey }) as CopilotState;
+      assert.equal(state.proposals?.[0].status, "running");
+      assert.equal(state.proposals?.[0].targetThreadId, "thr_shared");
+      assert.equal(state.proposals?.[0].handoffTaskId, input.proposalId);
+      assert.equal(result.proposal.handoffTaskId, input.proposalId);
+    }
+    await host.emitEvent("thread.idle", { thread: { id: "thr_shared" }, lastAssistantText: "Ambiguous" });
+    await flush();
+    assert.equal(host.pluginRpcCalls.filter((call) => call.method === "handoffStatus").length, 1);
+    await host.emitEvent("thread.failed", { thread: { id: "thr_shared" }, error: "Unattributed failure" });
+    await flush();
+    assert.equal(host.sentCalls.length, 0);
+  } finally {
+    host.cleanup();
+  }
+
+  const next = createHost();
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  await flush();
+  status = { taskId: "two", status: "failed", summary: "Second failed" };
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.deepEqual(next.sentCalls.map((call) => call.threadId), ["comp_two"]);
+  status = { taskId: "one", status: "done", summary: "First completed" };
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.deepEqual(next.sentCalls.map((call) => call.threadId), ["comp_two", "comp_one"]);
+  for (const input of inputs) {
+    const { proposal } = await next.getRpc().getCopilotProposalStatus(input) as { proposal: CopilotProposal };
+    assert.equal(proposal.status, input.proposalId === "one" ? "completed" : "failed");
+  }
+});
+
+test("regression (verify-handoff-terminal-observation, verify-handoff-failure-authority): Handoff stays active after thread.failed and delivers delayed completion once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const scopeKey = "thread:thr_main";
+  let status = "implementing";
+  let checks = 0;
+  const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: { thr_comp: { profiCompanion: true, scopeKey, mainThreadId: "thr_main" } },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ method }) => {
+      if (method === "handoffLaunchPlan") return { threadId: "thr_handoff", taskId: "task_1" };
+      assert.equal(method, "handoffStatus");
+      checks++;
+      if (status === "unavailable") throw new Error("Temporary outage");
+      return { status, summary: status === "done" ? "All checks passed." : undefined };
+    },
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "en" });
+  await enableLeadModeForTest(host, scopeKey);
+  const cardId = extractCardIdFromToolResult(await host.getTool("profi_propose_launch")!.execute(
+    { route: "handoff", stage: "implement", reason: "Run plan.", planPath: ".ai-factory/plans/feature.md" },
+    { threadId: "thr_comp" },
+  ));
+  const { card } = await host.getRpc().getCard({ cardId }) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+  const launch = await host.getRpc().confirmCopilotProposal({ scopeKey, proposalId }) as { proposal: CopilotProposal };
+  assert.equal(launch.proposal?.status, "running");
+  await host.emitEvent("thread.idle", { thread: { id: "thr_handoff" }, lastAssistantText: "Still checking." });
+  await flush();
+  assert.ok(checks > 0);
+
+  const checksBeforeFailure = checks;
+  await host.emitEvent("thread.failed", { thread: { id: "thr_handoff" }, error: "One turn failed." });
+  await flush();
+  assert.equal(checks, checksBeforeFailure + 1, "A failed turn must trigger a Handoff status check");
+  const active = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(active.proposals?.find((p) => p.id === proposalId)?.status, "running");
+  assert.equal(host.sentCalls.length, 0, "A failed turn is not a failed Handoff");
+
+  status = "unavailable";
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.equal(host.sentCalls.length, 0);
+
+  status = "done";
+  t.mock.timers.tick(30_000);
+  await flush();
+  assert.equal(host.sentCalls.length, 1, "Late terminal status must deliver a summary without a refresh");
+  assert.equal(host.sentCalls[0].threadId, "thr_comp");
+  assert.match((host.sentCalls[0].input as Array<{ text: string }>)[0].text, /All checks passed/);
+  const state = await host.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(state.proposals?.find((p) => p.id === proposalId)?.status, "completed");
+  const terminalChecks = checks;
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(checks, terminalChecks);
+  assert.equal(host.sentCalls.length, 1);
+});
+
+test("regression (verify-handoff-terminal-observation): recovery observes a late failure and ignores a disposed host's pending response", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const scopeKey = "thread:thr_main";
+  const proposal = {
+    id: "p1", scopeKey, route: "handoff", stage: "verify", reason: "Verify plan.",
+    targetThreadId: "thr_handoff", status: "running",
+  };
+  const kv = new Map<string, unknown>([
+    [`companion:${scopeKey}`, "thr_comp"],
+    [`copilot:state:${scopeKey}`, { mode: "lead", proposals: [proposal] }],
+  ]);
+  const pending = createDeferred<{ status: string }>();
+  const first = createWatchMockBb({ kv, onPluginCallRpc: () => pending.promise });
+  try {
+    await plugin(first.bb);
+    await flush();
+    t.mock.timers.tick(30_000);
+    await flush();
+    assert.equal(first.pluginRpcCalls[0]?.method, "handoffStatus");
+  } finally {
+    first.cleanup();
+  }
+  pending.resolve({ status: "done" });
+  await flush();
+  assert.equal(first.sentCalls.length, 0);
+
+  const next = createWatchMockBb({
+    kv,
+    onPluginCallRpc: async () => ({ status: "failed", summary: "Verification failed." }),
+  });
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  await flush();
+  t.mock.timers.tick(30_000);
+  await flush();
+  const state = await next.getRpc().getCopilotState({ scopeKey }) as CopilotState;
+  assert.equal(state.proposals?.[0].status, "failed");
+  assert.equal(next.sentCalls.length, 1);
+  assert.equal(next.sentCalls[0].threadId, "thr_comp");
+  assert.equal(first.pluginRpcCalls.length, 1);
+});
+
+test("regression (verify-handoff-completion): intermediate idle does not finalize Handoff, and terminal status delivers 3-part summary once", async () => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const handoffStatusByThread = new Map<string, { status: string; summary?: string }>();
+  let handoffSeq = 0;
+
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async (req) => {
+      if (req.pluginId === "aif-chat" && req.method === "handoffLaunchPlan") {
+        handoffSeq += 1;
+        const threadId = `thr_handoff_${handoffSeq}`;
+        host.threads[threadId] = { id: threadId, projectId: "proj_1", visibility: "visible" };
+        handoffStatusByThread.set(threadId, { status: "implementing" });
+        return { threadId, taskId: `task_${handoffSeq}`, status: "running" };
+      }
+      if (req.pluginId === "aif-chat" && req.method === "handoffStatus") {
+        const input = req.input as { threadId: string };
+        return handoffStatusByThread.get(input.threadId) ?? { status: "running" };
+      }
+      throw new Error(`Unexpected RPC: ${req.pluginId}.${req.method}`);
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    await enableLeadModeForTest(host);
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    // 1. Launch handoff #1
+    const card1Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "handoff",
+          stage: "implement",
+          reason: "Run plan via Handoff.",
+          planPath: ".ai-factory/plans/feature.md",
+          planTitle: "Feature Plan",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop1Id = ((await host.getRpc().getCard({ cardId: card1Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+    await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop1Id });
+
+    // Intermediate thread.idle while handoffStatus is still "implementing" -> must NOT finalize!
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_handoff_1,
+      lastAssistantText: "Step 1 done, starting verification next.",
+    });
+    await delay(25);
+
+    const midState = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    assert.equal(
+      midState.proposals?.find((p) => p.id === prop1Id)?.status,
+      "running",
+      "Intermediate idle while Handoff is still implementing must keep proposal running",
+    );
+    assert.equal(host.sentCalls.length, 0, "Intermediate idle must not deliver premature summary");
+
+    // Now Handoff transitions to terminal "done" and is observed via getCopilotProposalStatus
+    handoffStatusByThread.set("thr_handoff_1", {
+      status: "done",
+      summary: "Implemented feature and passed all checks.",
+    });
+    const statusRes = (await host.getRpc().getCopilotProposalStatus({
+      scopeKey: "thread:thr_main",
+      proposalId: prop1Id,
+    })) as { proposal: CopilotProposal | null; state: CopilotState };
+
+    assert.equal(statusRes.proposal?.status, "completed");
+    assert.equal(statusRes.state.leadCycle?.currentStage, "verify");
+    assert.equal(
+      host.sentCalls.length,
+      1,
+      "Terminal status from getCopilotProposalStatus must deliver 3-part summary to right chat",
+    );
+    assert.equal(host.sentCalls[0].threadId, "thr_comp");
+    const deliveredText = (host.sentCalls[0].input as Array<{ text: string }>)[0].text;
+    assert.ok(deliveredText.includes("What was done:"));
+    assert.ok(deliveredText.includes("Implemented feature and passed all checks."));
+    assert.ok(deliveredText.includes("What is unverified:"));
+    assert.ok(deliveredText.includes("Decision needed:"));
+
+    // Repeated polling and late idle must not duplicate delivery
+    await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId: prop1Id });
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_handoff_1,
+      lastAssistantText: "Final message",
+    });
+    await delay(20);
+    assert.equal(host.sentCalls.length, 1, "Terminal Handoff summary must be delivered at most once");
+
+    // 2. Launch handoff #2 and observe terminal "done" via thread.idle after intermediate idle
+    const card2Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "handoff",
+          stage: "verify",
+          reason: "Verify via Handoff.",
+          planPath: ".ai-factory/plans/verify.md",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop2Id = ((await host.getRpc().getCard({ cardId: card2Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+    await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop2Id });
+
+    handoffStatusByThread.set("thr_handoff_2", { status: "verifying" });
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_handoff_2,
+      lastAssistantText: "Still running tests...",
+    });
+    await delay(20);
+    assert.equal(host.sentCalls.length, 1);
+
+    handoffStatusByThread.set("thr_handoff_2", {
+      status: "done",
+      summary: "Verification passed cleanly.",
+    });
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_handoff_2,
+      lastAssistantText: "Done verifying.",
+    });
+    await waitForCondition(() => host.sentCalls.length === 2);
+    assert.equal(host.sentCalls[1].threadId, "thr_comp");
+    const deliveredText2 = (host.sentCalls[1].input as Array<{ text: string }>)[0].text;
+    assert.ok(deliveredText2.includes("Verification passed cleanly."));
+    assert.ok(deliveredText2.includes("What is unverified:"));
+    assert.ok(deliveredText2.includes("Decision needed:"));
+
+    // 3. Launch handoff #3 and observe terminal "failed" via getCopilotProposalStatus -> delivers failure 3-part summary once
+    const card3Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "handoff",
+          stage: "implement",
+          reason: "Run third plan via Handoff.",
+          planPath: ".ai-factory/plans/fail.md",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop3Id = ((await host.getRpc().getCard({ cardId: card3Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+    await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop3Id });
+
+    handoffStatusByThread.set("thr_handoff_3", {
+      status: "failed",
+      summary: "Lint check failed on src/index.ts",
+    });
+    const failedStatusRes = (await host.getRpc().getCopilotProposalStatus({
+      scopeKey: "thread:thr_main",
+      proposalId: prop3Id,
+    })) as { proposal: CopilotProposal | null; state: CopilotState };
+    assert.equal(failedStatusRes.proposal?.status, "failed");
+    assert.equal(host.sentCalls.length, 3);
+    assert.equal(host.sentCalls[2].threadId, "thr_comp");
+    const deliveredText3 = (host.sentCalls[2].input as Array<{ text: string }>)[0].text;
+    assert.ok(deliveredText3.includes("Lint check failed on src/index.ts"));
+    assert.ok(deliveredText3.includes("What is unverified:"));
+    assert.ok(deliveredText3.includes("Decision needed:"));
+
+    // 4. Launch handoff #4 with fast observer model configured -> getCopilotProposalStatus settles immediately and summarizer delivers 3-part summary once
+    await host.getRpc().setPrefs({
+      uiLocale: "ru",
+      copilotProviderId: "antigravity-pool",
+      copilotModel: "gemini-4-hydrogen",
+    });
+    const card4Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "handoff",
+          stage: "verify",
+          reason: "Проверить релиз через Handoff.",
+          planPath: ".ai-factory/plans/release.md",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop4Id = ((await host.getRpc().getCard({ cardId: card4Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+    await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop4Id });
+
+    handoffStatusByThread.set("thr_handoff_4", {
+      status: "done",
+      summary: "Release verified cleanly.",
+    });
+    const statusRes4 = (await host.getRpc().getCopilotProposalStatus({
+      scopeKey: "thread:thr_main",
+      proposalId: prop4Id,
+    })) as { proposal: CopilotProposal | null; state: CopilotState };
+    assert.equal(statusRes4.proposal?.status, "completed");
+    await waitForCondition(() => host.spawnCalls.length === 1);
+    const summarizerId = `thr_watch_1`;
+
+    await host.emitEvent("thread.idle", {
+      thread: host.threads[summarizerId],
+      lastAssistantText: JSON.stringify({
+        done: "Релиз полностью проверен через Handoff.",
+        unverified: "Нагрузочный тест не запускался.",
+        decisionNeeded: "Подтвердите публикацию.",
+      }),
+    });
+    await waitForCondition(() => host.sentCalls.length === 4);
+    assert.equal(host.sentCalls[3].threadId, "thr_comp");
+    const deliveredText4 = (host.sentCalls[3].input as Array<{ text: string }>)[0].text;
+    assert.ok(deliveredText4.includes("Что сделано: Релиз полностью проверен через Handoff."));
+    assert.ok(deliveredText4.includes("Что не проверено: Нагрузочный тест не запускался."));
+    assert.ok(deliveredText4.includes("Какое решение нужно: Подтвердите публикацию."));
+
+    // Extra poll after summarizer completed must not duplicate delivery
+    await host.getRpc().getCopilotProposalStatus({ scopeKey: "thread:thr_main", proposalId: prop4Id });
+    await delay(20);
+    assert.equal(host.sentCalls.length, 4);
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("regression (verify-watch-draft-preflight-invalidation): cancellation during initial state/prefs read aborts checkCopilotDraft without spawning", async () => {
+  let pauseNextStateRead = false;
+  let stateGate: Deferred<void> | null = null;
+  let stateReadStarted: Deferred<void> | null = null;
+
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_main: makeTurnEvents([{ user: "Ship migration", assistant: "Ready to run migration." }]),
+    },
+    onKvGet: async (key) => {
+      if (pauseNextStateRead && key === "copilot:state:thread:thr_main" && stateGate) {
+        pauseNextStateRead = false;
+        stateReadStarted?.resolve();
+        await stateGate.promise;
+      }
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({
+      copilotProviderId: "antigravity-pool",
+      copilotModel: "gemini-4-hydrogen",
+    });
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+
+    // Case 1: User activity + switching mode to "off" happen while checkCopilotDraft is awaiting preflight state read
+    stateGate = createDeferred<void>();
+    stateReadStarted = createDeferred<void>();
+    pauseNextStateRead = true;
+
+    const checkPromise1 = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Run DROP TABLE users on production",
+      locale: "en",
+    }) as Promise<{ ok: boolean; error?: string; state: CopilotState }>;
+
+    await stateReadStarted.promise;
+
+    await host.emitEvent("message.dispatched", { entry: { threadId: "thr_main" } });
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "off" });
+
+    stateGate.resolve();
+    stateGate = null;
+    const res1 = await checkPromise1;
+
+    assert.equal(res1.ok, false, "Cancelled draft check must not succeed");
+    assert.equal(res1.error, "cancelled");
+    assert.equal(
+      host.spawnCalls.length,
+      0,
+      `Expected 0 Watch worker spawns after preflight cancellation, got ${host.spawnCalls.length}`,
+    );
+    const state1 = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    assert.equal(state1.mode, "off");
+    assert.equal(state1.checking, false);
+
+    // Case 2: thread.active alone during preflight state read also aborts checkCopilotDraft without spawning
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+    stateGate = createDeferred<void>();
+    stateReadStarted = createDeferred<void>();
+    pauseNextStateRead = true;
+
+    const checkPromise2 = host.getRpc().checkCopilotDraft({
+      scopeKey: "thread:thr_main",
+      mainThreadId: "thr_main",
+      draftText: "Force push to main",
+      locale: "en",
+    }) as Promise<{ ok: boolean; error?: string; state: CopilotState }>;
+
+    await stateReadStarted.promise;
+    await host.emitEvent("thread.active", { thread: { id: "thr_main" } });
+
+    stateGate.resolve();
+    stateGate = null;
+    const res2 = await checkPromise2;
+
+    assert.equal(res2.ok, false);
+    assert.equal(res2.error, "cancelled");
+    assert.equal(
+      host.spawnCalls.length,
+      0,
+      `Expected 0 Watch worker spawns after thread.active during preflight, got ${host.spawnCalls.length}`,
+    );
+    const state2 = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    assert.equal(state2.checking, false);
+
+    // Case 3: Direct unit check — cancellation while async getPrefs() itself is pending aborts without spawning
+    const directPrefsGate = createDeferred<void>();
+    const directPrefsStarted = createDeferred<void>();
+    const directCopilotRepo = createCopilotRepository(host.bb);
+    const directWorkerRunner = createBackgroundWorkerRunner(host.bb);
+    const directMainReader = createMainThreadReader(host.bb);
+    const directWatch = createWatchObserverService({
+      bb: host.bb,
+      copilotRepo: directCopilotRepo,
+      workerRunner: directWorkerRunner,
+      mainThreadReader: directMainReader,
+      getPrefs: async () => {
+        directPrefsStarted.resolve();
+        await directPrefsGate.promise;
+        return normalizePrefs(
+          { copilotProviderId: "antigravity-pool", copilotModel: "gemini-4-hydrogen" },
+          false,
+        );
+      },
+    });
+    await directCopilotRepo.setMode("thread:thr_direct", "watch");
+    const directCheckPromise = directWatch.checkDraft({
+      scopeKey: "thread:thr_direct",
+      mainThreadId: "thr_direct",
+      draftText: "Run dangerous migration",
+      locale: "en",
+    });
+    await directPrefsStarted.promise;
+    await directWatch.cancelForScope("thread:thr_direct", "mode-changed");
+    await directCopilotRepo.setMode("thread:thr_direct", "off");
+    directPrefsGate.resolve();
+    const res3 = await directCheckPromise;
+    assert.equal(res3.ok, false);
+    assert.equal(res3.error, "cancelled");
+    assert.equal(host.spawnCalls.length, 0);
+    const state3 = await directCopilotRepo.getState("thread:thr_direct");
+    assert.equal(state3.mode, "off");
+    assert.equal(state3.checking, false);
+    directWorkerRunner.dispose();
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("regression (verify-lead-early-completion-loss): early thread.failed and thread.idle during post-spawn KV writes settle proposal and deliver summary", async () => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let pauseRunningWriteForProposalId: string | null = null;
+  let runningWriteEntered: Deferred<void> | null = null;
+  let runningWriteGate: Deferred<void> | null = null;
+  let spawnedThreadId = "";
+
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_42", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+    onSpawn: async (_args, seq) => {
+      spawnedThreadId = `thr_early_${seq}`;
+      return { id: spawnedThreadId };
+    },
+    onKvSet: async (key, value) => {
+      if (
+        pauseRunningWriteForProposalId &&
+        key === "copilot:state:thread:thr_main" &&
+        value &&
+        typeof value === "object"
+      ) {
+        const proposals = (value as { proposals?: CopilotProposal[] }).proposals ?? [];
+        const target = proposals.find((p) => p.id === pauseRunningWriteForProposalId);
+        if (target?.status === "running" && runningWriteGate) {
+          pauseRunningWriteForProposalId = null;
+          runningWriteEntered?.resolve();
+          await runningWriteGate.promise;
+        }
+      }
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    await enableLeadModeForTest(host);
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    // Case 1: thread.failed fires during post-spawn KV writes -> proposal must settle to "failed" and deliver summary
+    const failCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "new-thread",
+          stage: "implement",
+          reason: "Run implementation in a new thread.",
+          prompt: "Implement feature X",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const failPropId = ((await host.getRpc().getCard({ cardId: failCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    pauseRunningWriteForProposalId = failPropId;
+    runningWriteEntered = createDeferred<void>();
+    runningWriteGate = createDeferred<void>();
+
+    const confirmFailPromise = host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: failPropId,
+    }) as Promise<{ ok: boolean; proposal?: CopilotProposal; state: CopilotState }>;
+
+    await runningWriteEntered.promise;
+    const failedThreadId = spawnedThreadId;
+
+    // Emit thread.failed while confirmProposal is still inside its post-spawn async KV writes
+    await host.emitEvent("thread.failed", {
+      thread: host.threads[failedThreadId],
+      error: "Immediate provider failure right after spawn",
+    });
+
+    runningWriteGate.resolve();
+    runningWriteGate = null;
+    await confirmFailPromise;
+
+    await waitForCondition(() => host.sentCalls.length === 1);
+    const stateAfterFail = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    const failedProp = stateAfterFail.proposals?.find((p) => p.id === failPropId);
+    assert.equal(
+      failedProp?.status,
+      "failed",
+      `Proposal must settle to failed, got ${failedProp?.status}`,
+    );
+    assert.equal(failedProp?.error, "Immediate provider failure right after spawn");
+    assert.equal(host.sentCalls[0].threadId, "thr_comp");
+    const failSummaryText = (host.sentCalls[0].input as Array<{ text: string }>)[0].text;
+    assert.ok(failSummaryText.includes("Immediate provider failure right after spawn"));
+    assert.ok(failSummaryText.includes("What is unverified:"));
+    assert.ok(failSummaryText.includes("Decision needed:"));
+
+    // Case 2: thread.idle fires during post-spawn KV writes -> proposal must settle to "completed", advance leadCycle, and deliver summary
+    const okCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "new-thread",
+          stage: "implement",
+          reason: "Retry implementation in a new thread.",
+          prompt: "Implement feature X cleanly",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const okPropId = ((await host.getRpc().getCard({ cardId: okCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    pauseRunningWriteForProposalId = okPropId;
+    runningWriteEntered = createDeferred<void>();
+    runningWriteGate = createDeferred<void>();
+
+    const confirmOkPromise = host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: okPropId,
+    }) as Promise<{ ok: boolean; proposal?: CopilotProposal; state: CopilotState }>;
+
+    await runningWriteEntered.promise;
+    const okThreadId = spawnedThreadId;
+
+    await host.emitEvent("thread.idle", {
+      thread: host.threads[okThreadId],
+      lastAssistantText: "Implemented feature X and verified tests.",
+    });
+
+    runningWriteGate.resolve();
+    runningWriteGate = null;
+    await confirmOkPromise;
+
+    await waitForCondition(() => host.sentCalls.length === 2);
+    const stateAfterOk = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    const okProp = stateAfterOk.proposals?.find((p) => p.id === okPropId);
+    assert.equal(okProp?.status, "completed");
+    assert.equal(stateAfterOk.leadCycle?.currentStage, "verify");
+    assert.ok(stateAfterOk.leadCycle?.completedStages.includes("implement"));
+    assert.equal(host.sentCalls[1].threadId, "thr_comp");
+    const okSummaryText = (host.sentCalls[1].input as Array<{ text: string }>)[0].text;
+    assert.ok(okSummaryText.includes("Implemented feature X and verified tests."));
+
+    // Case 3: left-thread route — early thread.idle during post-send KV writes settles proposal and delivers summary
+    const leftCardId = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "verify",
+          reason: "Run verification in the left thread.",
+          prompt: "Run npm test and report results",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const leftPropId = ((await host.getRpc().getCard({ cardId: leftCardId })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    pauseRunningWriteForProposalId = leftPropId;
+    runningWriteEntered = createDeferred<void>();
+    runningWriteGate = createDeferred<void>();
+
+    const confirmLeftPromise = host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: leftPropId,
+    }) as Promise<{ ok: boolean; proposal?: CopilotProposal; state: CopilotState }>;
+
+    await runningWriteEntered.promise;
+
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_main,
+      lastAssistantText: "All 69 tests passed in left thread.",
+    });
+
+    runningWriteGate.resolve();
+    runningWriteGate = null;
+    await confirmLeftPromise;
+
+    await waitForCondition(() => host.sentCalls.length === 4);
+    const stateAfterLeft = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    const leftProp = stateAfterLeft.proposals?.find((p) => p.id === leftPropId);
+    assert.equal(leftProp?.status, "completed");
+    assert.equal(stateAfterLeft.leadCycle?.currentStage, "commit");
+    assert.ok(stateAfterLeft.leadCycle?.completedStages.includes("verify"));
+    assert.equal(host.sentCalls[3].threadId, "thr_comp");
+    const leftSummaryText = (host.sentCalls[3].input as Array<{ text: string }>)[0].text;
+    assert.ok(leftSummaryText.includes("All 69 tests passed in left thread."));
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("regression (verify-watch-draft-idle-overlap): automatic idle check replacing a draft check settles the pending draft request cleanly", async () => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_main: makeTurnEvents([{ user: "Ship migration", assistant: "Applied schema change to prod." }]),
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({
+      copilotProviderId: "antigravity-pool",
+      copilotModel: "gemini-4-hydrogen",
+    });
+    await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+
+    // 1. Start an explicit draft check -> spawns draft worker thr_watch_1
+    let draftSettled = false;
+    let draftResult: { ok: boolean; error?: string; state: CopilotState } | null = null;
+    const draftPromise = (
+      host.getRpc().checkCopilotDraft({
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+        draftText: "Run DROP TABLE users on production",
+        locale: "en",
+      }) as Promise<{ ok: boolean; error?: string; state: CopilotState }>
+    ).then((res) => {
+      draftSettled = true;
+      draftResult = res;
+      return res;
+    });
+
+    await waitForCondition(() => host.spawnCalls.length === 1);
+
+    // 2. While the draft worker is still active, an automatic thread.idle arrives on the left thread
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_main,
+      lastAssistantText: "Applied schema change to prod.",
+    });
+
+    // Wait for the automatic idle worker thr_watch_2 to spawn (replacing thr_watch_1)
+    await waitForCondition(() => host.spawnCalls.length === 2);
+
+    // Complete the idle worker so zero active workers remain
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_watch_2,
+      lastAssistantText: JSON.stringify({
+        action: "hint",
+        kind: "risk",
+        message: "Schema change ran directly on prod without a backup.",
+        suggestedPrompt: "Verify backup and rollback plan before continuing.",
+      }),
+    });
+    await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_2"));
+    await delay(25);
+
+    assert.equal(
+      draftSettled,
+      true,
+      "Pending checkCopilotDraft promise must settle when replaced by an automatic idle Watch check",
+    );
+    const settledDraft = await draftPromise;
+    assert.ok(draftResult);
+    assert.equal(settledDraft.ok, false);
+    assert.equal(settledDraft.error, "superseded");
+    assert.ok(host.deletedThreadIds.includes("thr_watch_1"));
+    assert.ok(host.deletedThreadIds.includes("thr_watch_2"));
+
+    const finalState = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    assert.equal(finalState.checking, false);
+    assert.equal(finalState.activeHint?.source, "idle");
+    assert.equal(finalState.activeHint?.kind, "risk");
+  } finally {
+    host.cleanup();
+  }
+});
+
+test("regression (verify-lead-overlapping-target-runs): second confirmed left-thread proposal does not overwrite first active run or steal its completion", async () => {
+  const kv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const host = createWatchMockBb({
+    kv,
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_42", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: { profiCompanion: true, scopeKey: "thread:thr_main", mainThreadId: "thr_main" },
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    await enableLeadModeForTest(host);
+    const proposeTool = host.getTool("profi_propose_launch")!;
+
+    // Create two pending proposals targeting the same left thread
+    const card1Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "explore",
+          reason: "Inspect authentication middleware in left chat.",
+          prompt: "Inspect src/auth.ts and summarize token validation.",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop1Id = ((await host.getRpc().getCard({ cardId: card1Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const card2Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "plan",
+          reason: "Draft migration plan in left chat.",
+          prompt: "Write a step-by-step migration plan for sessions.",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop2Id = ((await host.getRpc().getCard({ cardId: card2Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    // 1. Confirm proposal #1 -> starts running on thr_main
+    const confirm1 = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: prop1Id,
+    })) as { ok: boolean; proposal?: CopilotProposal; error?: string };
+    assert.equal(confirm1.ok, true);
+    assert.equal(confirm1.proposal?.status, "running");
+    assert.equal(host.sentCalls.length, 1);
+    assert.equal(host.sentCalls[0].threadId, "thr_main");
+
+    // 2. While proposal #1 is still running on thr_main, confirm proposal #2 -> must be rejected cleanly without overwriting #1
+    const confirm2Blocked = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: prop2Id,
+    })) as { ok: boolean; proposal?: CopilotProposal; error?: string };
+    assert.equal(
+      confirm2Blocked.ok,
+      false,
+      "Overlapping left-thread confirmation must be blocked while target thread already has an active run",
+    );
+    assert.ok(confirm2Blocked.error);
+    assert.equal(
+      confirm2Blocked.proposal?.status,
+      "pending",
+      "Blocked second proposal must stay pending so the owner can confirm it after the first finishes",
+    );
+    assert.equal(host.sentCalls.length, 1, "Blocked second proposal must not dispatch to busy thr_main");
+
+    // 3. First run completes -> result belongs strictly to proposal #1, not proposal #2
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_main,
+      lastAssistantText: "Auth inspection complete: tokens expire after 15m.",
+    });
+    await waitForCondition(() => host.sentCalls.length === 2);
+
+    const stateAfterFirst = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    const prop1AfterFirst = stateAfterFirst.proposals?.find((p) => p.id === prop1Id);
+    const prop2AfterFirst = stateAfterFirst.proposals?.find((p) => p.id === prop2Id);
+
+    assert.equal(
+      prop1AfterFirst?.status,
+      "completed",
+      `First proposal must complete cleanly, got ${prop1AfterFirst?.status}`,
+    );
+    assert.ok(prop1AfterFirst?.summary?.includes("Auth inspection complete: tokens expire after 15m."));
+    assert.equal(
+      prop2AfterFirst?.status,
+      "pending",
+      `Second proposal must still be pending after first finishes, got ${prop2AfterFirst?.status}`,
+    );
+    assert.equal(host.sentCalls[1].threadId, "thr_comp");
+    assert.ok(
+      (host.sentCalls[1].input as Array<{ text: string }>)[0].text.includes(
+        "Auth inspection complete: tokens expire after 15m.",
+      ),
+    );
+
+    // 4. Now proposal #2 can be confirmed and completes with its own output
+    const confirm2Now = (await host.getRpc().confirmCopilotProposal({
+      scopeKey: "thread:thr_main",
+      proposalId: prop2Id,
+    })) as { ok: boolean; proposal?: CopilotProposal };
+    assert.equal(confirm2Now.ok, true);
+    assert.equal(confirm2Now.proposal?.status, "running");
+    assert.equal(host.sentCalls.length, 3);
+    assert.equal(host.sentCalls[2].threadId, "thr_main");
+
+    await host.emitEvent("thread.idle", {
+      thread: host.threads.thr_main,
+      lastAssistantText: "Migration plan drafted in 4 phases.",
+    });
+    await waitForCondition(() => host.sentCalls.length === 4);
+
+    const stateAfterSecond = (await host.getRpc().getCopilotState({
+      scopeKey: "thread:thr_main",
+    })) as CopilotState;
+    const prop2AfterSecond = stateAfterSecond.proposals?.find((p) => p.id === prop2Id);
+    assert.equal(prop2AfterSecond?.status, "completed");
+    assert.ok(prop2AfterSecond?.summary?.includes("Migration plan drafted in 4 phases."));
+
+    // 5. Concurrent Promise.all confirmations targeting the same left thread -> at most one launches
+    const card3Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "implement",
+          reason: "Concurrent run A",
+          prompt: "Execute task A",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop3Id = ((await host.getRpc().getCard({ cardId: card3Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const card4Id = extractCardIdFromToolResult(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "verify",
+          reason: "Concurrent run B",
+          prompt: "Execute task B",
+        },
+        { threadId: "thr_comp" },
+      ),
+    );
+    const prop4Id = ((await host.getRpc().getCard({ cardId: card4Id })) as { card: ProfiCardPayload }).card
+      .proposal!.proposalId;
+
+    const sentBeforeConcurrent = host.sentCalls.length;
+    const [res3, res4] = (await Promise.all([
+      host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop3Id }),
+      host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId: prop4Id }),
+    ])) as Array<{ ok: boolean; proposal?: CopilotProposal; error?: string }>;
+
+    assert.equal([res3, res4].filter((r) => r.ok).length, 1, "Exactly one concurrent left-thread proposal may launch");
+    assert.equal(
+      [res3, res4].filter((r) => !r.ok && r.proposal?.status === "pending").length,
+      1,
+      "The blocked concurrent proposal must remain pending",
+    );
+    assert.equal(
+      host.sentCalls.length - sentBeforeConcurrent,
+      1,
+      "Only one prompt may be sent to thr_main during concurrent confirmations",
+    );
+  } finally {
+    host.cleanup();
+  }
+});
+
+// ==================== REWORK REGRESSION TESTS (AUTO REVIEW GATE) ====================
+
+test("regression (code-review 0180786e0eea): new-thread cancels launch without spawning when source project cannot be resolved", async (t) => {
+  const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_missing_main", "thr_comp"]]),
+    threads: {
+      // Deliberately omit thr_missing_main so bb.sdk.threads.get fails (cannot resolve projectId)
+      thr_comp: { id: "thr_comp", projectId: "proj_real", visibility: "visible" },
+    },
+    metadata: {
+      thr_comp: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_missing_main",
+        mainThreadId: "thr_missing_main",
+      },
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await enableLeadModeForTest(host, "thread:thr_missing_main");
+
+  const cardId = extractCardIdFromToolResult(
+    await host.getTool("profi_propose_launch")!.execute(
+      {
+        route: "new-thread",
+        stage: "implement",
+        reason: "Run work in a separate thread.",
+        prompt: "Implement feature safely.",
+      },
+      { threadId: "thr_comp" },
+    ),
+  );
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const confirmRes = (await host.getRpc().confirmCopilotProposal({
+    scopeKey: "thread:thr_missing_main",
+    proposalId: card.proposal!.proposalId,
+  })) as { ok: boolean; proposal?: CopilotProposal; error?: string };
+
+  assert.equal(confirmRes.ok, false, "new-thread must cancel when source project cannot be determined");
+  assert.equal(confirmRes.proposal?.status, "failed");
+  assert.match(confirmRes.error ?? "", /source project/i);
+  assert.equal(
+    host.spawnCalls.length,
+    0,
+    "new-thread must never fall back to personal or first available project",
+  );
+});
+
+test("regression (code-review 3aeccaeaded1): switching to off blocks old pending cards, blocks profi_propose_launch, and prevents profi-lead-summarizer on completion", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({
+    uiLocale: "en",
+    copilotProviderId: "openai",
+    copilotModel: "fast",
+  });
+  await enableLeadModeForTest(host);
+
+  // Create two pending proposals: launch #1, keep #2 pending
+  const runningLaunch = await proposeForMain(host, "new-thread");
+  const pendingLaunch = await proposeForMain(host, "left-thread");
+
+  const confirmRunning = (await host.getRpc().confirmCopilotProposal(runningLaunch)) as {
+    ok: boolean;
+    proposal?: CopilotProposal;
+  };
+  assert.equal(confirmRunning.ok, true);
+  const executorThreadId = confirmRunning.proposal!.targetThreadId!;
+  assert.equal(host.spawnCalls.length, 1);
+
+  // Turn Nearby mode OFF
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "off" });
+  const spawnsAfterOff = host.spawnCalls.length;
+  const sendsAfterOff = host.sentCalls.length;
+
+  // 1. Old pending card cannot be confirmed while Off
+  const blockedOldCard = (await host.getRpc().confirmCopilotProposal(pendingLaunch)) as {
+    ok: boolean;
+    proposal?: CopilotProposal;
+    error?: string;
+  };
+  assert.equal(blockedOldCard.ok, false);
+  assert.equal(blockedOldCard.proposal?.status, "pending");
+  assert.match(blockedOldCard.error ?? "", /off|lead/i);
+  assert.equal(host.sentCalls.length, sendsAfterOff);
+  assert.equal(host.spawnCalls.length, spawnsAfterOff);
+
+  // 2. profi_propose_launch is also blocked while Off
+  const blockedTool = (await host.getTool("profi_propose_launch")!.execute(
+    { route: "self", stage: "verify", reason: "Try proposing while off" },
+    { threadId: "thr_comp" },
+  )) as { isError?: boolean };
+  assert.equal(blockedTool.isError, true);
+
+  // 3. Previously launched task finishes while Off -> settles in KV with ZERO model calls (no summarizer, no companion send)
+  await host.emitEvent("thread.idle", {
+    thread: host.threads[executorThreadId],
+    lastAssistantText: "Work finished after user switched off.",
+  });
+  await delay(30);
+
+  assert.equal(
+    host.spawnCalls.length,
+    spawnsAfterOff,
+    "Off mode must never spawn profi-lead-summarizer when a previously launched task finishes",
+  );
+  assert.equal(
+    host.sentCalls.length,
+    sendsAfterOff,
+    "Off mode must never auto-send summary messages to the companion thread",
+  );
+  const finalStatus = (await host.getRpc().getCopilotProposalStatus(runningLaunch)) as {
+    proposal: CopilotProposal | null;
+  };
+  assert.equal(finalStatus.proposal?.status, "completed");
+  assert.equal(finalStatus.proposal?.summaryPending, undefined);
+});
+
+test("regression (code-review 5b0ba60f167e): switching to lead pushes live instructions to open companion without prompt-bridge conflict, and off releases idle runtime with zero model calls", async (t) => {
+  const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible", status: "idle" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "hidden", status: "idle" },
+    },
+    metadata: {
+      thr_comp: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+      },
+    },
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "en" });
+
+  // 1. Switch from off -> lead while companion thr_comp is already open
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+  assert.equal(host.sentCalls.length, 1, "Switching to Lead must deliver updated instructions to the open companion");
+  assert.equal(host.sentCalls[0].threadId, "thr_comp");
+  const pushedText = (host.sentCalls[0].input as Array<{ text: string }>)[0].text;
+  assert.ok(pushedText.includes("COPILOT LEAD MODE (ACTIVE):"));
+  assert.ok(pushedText.includes("profi_propose_launch"));
+  assert.ok(
+    pushedText.includes("prompt-bridge"),
+    "Lead instructions must explicitly state precedence over prompt-bridge",
+  );
+  assert.equal(host.metadata.thr_comp.deliveredCopilotMode, "lead");
+
+  // Calling setCopilotMode("lead") again when already in lead does not resend duplicate notice
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+  assert.equal(host.sentCalls.length, 1);
+
+  // 2. agents.configure base + Lead instructions have no prompt-bridge vs profi_propose_launch conflict
+  const configure = host.getConfigure()!;
+  const cfg = configure({
+    pluginMetadata: host.metadata.thr_comp,
+  }) as { instructions: string };
+  assert.ok(cfg.instructions.includes("(in Lead mode: profi_propose_launch)"));
+  assert.ok(cfg.instructions.includes("Precedence over `prompt-bridge`"));
+
+  // 3. Switch lead -> off: zero model calls (no threads.send, no spawns), releases idle companion runtime
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "off" });
+  assert.equal(host.sentCalls.length, 1, "Switching to off must not send any message to the companion");
+  assert.equal(host.spawnCalls.length, 0);
+  assert.deepEqual(host.stoppedThreadIds, ["thr_comp"]);
+});
+
+test("regression (code-review 8e4d66843f97): checkCopilotDraft distinguishes clean, invalid model output error, new hint, and repeated warning duplicate", async (t) => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_main: makeTurnEvents([{ user: "Migrate DB", assistant: "Ready." }]),
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({
+    copilotProviderId: "openai",
+    copilotModel: "fast",
+  });
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+
+  // 1. Malformed model output -> ok: false, outcome: "error", error: "malformed_json" (NEVER clean!)
+  const badCheck = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: "Drop prod tables now",
+    locale: "en",
+  }) as Promise<{ ok: boolean; outcome?: string; error?: string; state: CopilotState }>;
+  await waitForCondition(() => host.spawnCalls.length === 1);
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_watch_1,
+    lastAssistantText: "Not JSON at all — malformed output!",
+  });
+  const badRes = await badCheck;
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.outcome, "error");
+  assert.equal(badRes.error, "malformed_json");
+
+  // 2. First real warning -> ok: true, outcome: "hint", activeHint set
+  const hintCheck = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: "Drop prod tables without backup",
+    locale: "en",
+  }) as Promise<{ ok: boolean; outcome?: string; state: CopilotState }>;
+  await waitForCondition(() => host.spawnCalls.length === 2);
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_watch_2,
+    lastAssistantText: JSON.stringify({
+      action: "hint",
+      kind: "risk",
+      message: "You are dropping production tables without a backup.",
+      suggestedPrompt: "Take a backup first before dropping tables.",
+    }),
+  });
+  const hintRes = await hintCheck;
+  assert.equal(hintRes.ok, true);
+  assert.equal(hintRes.outcome, "hint");
+  assert.ok(hintRes.state.activeHint);
+
+  // Dismiss hint so activeHint becomes null while seenFingerprints retains it
+  await host.getRpc().dismissCopilotHint({
+    scopeKey: "thread:thr_main",
+    hintId: hintRes.state.activeHint!.id,
+  });
+
+  // 3. Repeated warning on next check -> ok: true, outcome: "duplicate" (NEVER "clean"!)
+  const dupCheck = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: "Drop prod tables without backup again",
+    locale: "en",
+  }) as Promise<{ ok: boolean; outcome?: string; state: CopilotState }>;
+  await waitForCondition(() => host.spawnCalls.length === 3);
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_watch_3,
+    lastAssistantText: JSON.stringify({
+      action: "hint",
+      kind: "risk",
+      message: "You are dropping production tables without a backup.",
+    }),
+  });
+  const dupRes = await dupCheck;
+  assert.equal(dupRes.ok, true);
+  assert.equal(dupRes.outcome, "duplicate");
+  assert.equal(dupRes.state.activeHint, null);
+
+  // 4. Genuine clean response -> ok: true, outcome: "clean"
+  const cleanCheck = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: "Run read-only status check",
+    locale: "en",
+  }) as Promise<{ ok: boolean; outcome?: string; state: CopilotState }>;
+  await waitForCondition(() => host.spawnCalls.length === 4);
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_watch_4,
+    lastAssistantText: JSON.stringify({ action: "silent", reason: "all_good" }),
+  });
+  const cleanRes = await cleanCheck;
+  assert.equal(cleanRes.ok, true);
+  assert.equal(cleanRes.outcome, "clean");
+  assert.equal(cleanRes.state.activeHint, null);
+});
+
+test("regression (code-review 7b66991b58a9): private draft echoed inside model error never leaks into worker or Watch logs", async (t) => {
+  const SECRET_DRAFT = "PRIVATE_DRAFT_SENTINEL_884422_SALARY_AND_KEYS";
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_main: makeTurnEvents([{ user: "Question", assistant: "Answer" }]),
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({
+    copilotProviderId: "openai",
+    copilotModel: "fast",
+  });
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+
+  const draftPromise = host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_main",
+    mainThreadId: "thr_main",
+    draftText: SECRET_DRAFT,
+    locale: "en",
+  }) as Promise<{ ok: boolean; outcome?: string; error?: string }>;
+
+  await waitForCondition(() => host.spawnCalls.length === 1);
+  await host.emitEvent("thread.failed", {
+    thread: host.threads.thr_watch_1,
+    error: `Upstream 503 failed while processing prompt: "${SECRET_DRAFT}"`,
+  });
+
+  const res = await draftPromise;
+  assert.equal(res.ok, false);
+  assert.equal(res.outcome, "error");
+  assert.equal(res.error, "upstream_5xx");
+
+  const allLogs = [...host.logs.info, ...host.logs.warn, ...host.logs.error, ...host.logs.debug].join("\n");
+  assert.equal(
+    allLogs.includes(SECRET_DRAFT),
+    false,
+    "Private draft text echoed by a model error must never appear in bb.log",
+  );
+  assert.ok(host.logs.warn.some((line) => line.includes("[background-workers] failed") && line.includes("code=upstream_5xx")));
+  assert.ok(host.logs.warn.some((line) => line.includes("[copilot.watch] worker-error") && line.includes("code=upstream_5xx")));
+});
+
+test("regression (advisory stale-hints): silent new turn clears previous hint and fast thread.idle + thread.active cancels Watch", async (t) => {
+  const host = createWatchMockBb({
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_main: makeTurnEvents([{ user: "Deploy", assistant: "Deployed without tests." }]),
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "watch" });
+
+  // Turn 1 produces a hint
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await waitForCondition(() => host.spawnCalls.length === 1);
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_watch_1,
+    lastAssistantText: JSON.stringify({
+      action: "hint",
+      kind: "risk",
+      message: "Tests were skipped before deploy.",
+    }),
+  });
+  await waitForCondition(async () =>
+    Boolean(((await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState).activeHint),
+  );
+
+  // Turn 2 finishes cleanly (silent) -> must clear stale Turn 1 hint
+  host.eventsByThread.thr_main = makeTurnEvents([
+    { user: "Deploy", assistant: "Deployed without tests." },
+    { user: "Run tests now", assistant: "All tests passed." },
+  ]);
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await waitForCondition(() => host.spawnCalls.length === 2);
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_watch_2,
+    lastAssistantText: JSON.stringify({ action: "silent", reason: "all_good" }),
+  });
+  await waitForCondition(() => host.deletedThreadIds.includes("thr_watch_2"));
+  const stateAfterTurn2 = (await host.getRpc().getCopilotState({
+    scopeKey: "thread:thr_main",
+  })) as CopilotState;
+  assert.equal(stateAfterTurn2.activeHint, null, "New silent reply must clear stale hint from previous turn");
+
+  // Fast back-to-back thread.idle + thread.active without awaiting must cancel the stale Watch check
+  host.eventsByThread.thr_main = makeTurnEvents([
+    { user: "Deploy", assistant: "Deployed without tests." },
+    { user: "Run tests now", assistant: "All tests passed." },
+    { user: "Next task", assistant: "Started next task." },
+  ]);
+  void host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  void host.emitEvent("thread.active", { thread: host.threads.thr_main });
+  await delay(30);
+  assert.equal(
+    host.spawnCalls.length,
+    2,
+    "Back-to-back thread.idle followed immediately by thread.active must not spawn a stale Watch worker",
+  );
+});
+
+test("regression (advisory companion-routing): Lead summary goes to original companionThreadId even after switching companion history", async (t) => {
+  const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp_old"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp_old: { id: "thr_comp_old", projectId: "proj_1", visibility: "hidden" },
+      thr_comp_new: { id: "thr_comp_new", projectId: "proj_1", visibility: "hidden" },
+    },
+    metadata: {
+      thr_comp_old: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+      },
+      thr_comp_new: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+      },
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "en" });
+  await enableLeadModeForTest(host);
+
+  const cardId = extractCardIdFromToolResult(
+    await host.getTool("profi_propose_launch")!.execute(
+      {
+        route: "left-thread",
+        stage: "explore",
+        reason: "Inspect files.",
+        prompt: "Inspect repo layout.",
+      },
+      { threadId: "thr_comp_old" },
+    ),
+  );
+  const { card } = (await host.getRpc().getCard({ cardId })) as { card: ProfiCardPayload };
+  const proposalId = card.proposal!.proposalId;
+
+  await host.getRpc().confirmCopilotProposal({ scopeKey: "thread:thr_main", proposalId });
+
+  // Switch active companion to thr_comp_new while the Lead task is running
+  await host.getRpc().selectCompanion({
+    scopeKey: "thread:thr_main",
+    companionThreadId: "thr_comp_new",
+  });
+
+  // Task finishes -> summary must go to thr_comp_old (the original dialog), not thr_comp_new
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_main,
+    lastAssistantText: "Repo layout inspected.",
+  });
+  await waitForCondition(() => host.sentCalls.some((c) => c.threadId === "thr_comp_old"));
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp_new").length, 0);
+  assert.equal(host.sentCalls.filter((c) => c.threadId === "thr_comp_old").length, 1);
+});
+
+test("regression (advisory launch-persist-retry): transient KV write failure after dispatch retries persistence without re-launching", async (t) => {
+  let failOnceOnRunning = true;
+  const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", environmentId: "env_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "hidden" },
+    },
+    metadata: {
+      thr_comp: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+      },
+    },
+    onKvSet: (key, value) => {
+      if (
+        failOnceOnRunning &&
+        key === "copilot:state:thread:thr_main" &&
+        value &&
+        typeof value === "object"
+      ) {
+        const proposals = (value as { proposals?: CopilotProposal[] }).proposals ?? [];
+        if (proposals.some((p) => p.status === "running")) {
+          failOnceOnRunning = false;
+          throw new Error("Simulated transient KV write failure");
+        }
+      }
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "en" });
+  await enableLeadModeForTest(host);
+
+  const launch = await proposeForMain(host, "new-thread");
+  const confirmRes = (await host.getRpc().confirmCopilotProposal(launch)) as {
+    ok: boolean;
+    proposal?: CopilotProposal;
+  };
+
+  assert.equal(confirmRes.ok, true, "Single transient KV write failure must recover on retry");
+  assert.equal(confirmRes.proposal?.status, "running");
+  assert.equal(host.spawnCalls.length, 1, "Must not re-launch the task while retrying state persistence");
+
+  // Task completion must still be tracked and delivered to thr_comp
+  await host.emitEvent("thread.idle", {
+    thread: host.threads[confirmRes.proposal!.targetThreadId!],
+    lastAssistantText: "Completed after transient KV retry.",
+  });
+  await waitForCondition(() => host.sentCalls.some((c) => c.threadId === "thr_comp"));
+  const finalStatus = (await host.getRpc().getCopilotProposalStatus(launch)) as {
+    proposal: CopilotProposal | null;
+  };
+  assert.equal(finalStatus.proposal?.status, "completed");
+});
+
+test("regression (advisory thread-archived-deleted): thread.archived and thread.deleted settle queued Lead runs and unblock subsequent launches", async (t) => {
+  for (const closeEvent of ["thread.archived", "thread.deleted"] as const) {
+    const host = createLeadHost();
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    await host.getRpc().setPrefs({ uiLocale: "en" });
+    await enableLeadModeForTest(host);
+
+    const launch1 = await proposeForMain(host, "left-thread");
+    queueLeadSend(host);
+    const res1 = (await host.getRpc().confirmCopilotProposal(launch1)) as {
+      ok: boolean;
+      proposal?: CopilotProposal;
+    };
+    assert.equal(res1.ok, true);
+    assert.equal(res1.proposal?.status, "running");
+
+    // Archiving or deleting the thread discards queued messages without message.cancelled
+    await host.emitEvent(closeEvent, { thread: host.threads.thr_main });
+    await waitForCondition(async () => {
+      const st = (await host.getRpc().getCopilotProposalStatus(launch1)) as {
+        proposal: CopilotProposal | null;
+      };
+      return st.proposal?.status === "failed";
+    });
+
+    const settled = (await host.getRpc().getCopilotProposalStatus(launch1)) as {
+      proposal: CopilotProposal | null;
+    };
+    assert.equal(settled.proposal?.status, "failed");
+    assert.equal(settled.proposal?.queuedMessageId, undefined);
+
+    // After unarchiving / restoring, a subsequent launch into the same left thread succeeds
+    const launch2 = await proposeForMain(host, "left-thread");
+    const res2 = (await host.getRpc().confirmCopilotProposal(launch2)) as {
+      ok: boolean;
+      proposal?: CopilotProposal;
+    };
+    assert.equal(res2.ok, true, `Subsequent launch after ${closeEvent} must not be blocked`);
+    assert.equal(res2.proposal?.status, "running");
+  }
+});
+
+// ==================== REWORK ITERATION 2 REGRESSION TESTS ====================
+
+test("regression (code-review fce12fc8ad51): checkCopilotDraft cancels when source project is unresolved and rejects mismatched scopeKey/mainThreadId without reading another thread", async (t) => {
+  const readThreads: string[] = [];
+  let projectsListed = 0;
+  const host = createWatchMockBb({
+    threads: {
+      thr_watched: { id: "thr_watched", projectId: "proj_watched", visibility: "visible" },
+      thr_off: { id: "thr_off", projectId: "proj_secret", visibility: "visible" },
+      thr_no_proj: { id: "thr_no_proj", visibility: "visible" },
+    },
+    eventsByThread: {
+      thr_off: makeTurnEvents([{ user: "Confidential", assistant: "Top secret reply" }]),
+      thr_no_proj: makeTurnEvents([{ user: "Draft context", assistant: "Reply" }]),
+    },
+    onListEvents: ({ threadId }) => {
+      readThreads.push(threadId);
+    },
+  });
+  t.after(() => host.cleanup());
+  t.mock.method(host.bb.sdk.projects, "list", async () => {
+    projectsListed += 1;
+    return [{ id: "proj_personal", name: "Personal", kind: "personal" }];
+  });
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({
+    copilotProviderId: "antigravity-pool",
+    copilotModel: "gemini-4-hydrogen",
+  });
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_watched", mode: "watch" });
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_no_proj", mode: "watch" });
+
+  // 1. Mismatched scopeKey ("thread:thr_watched") + mainThreadId ("thr_off" in Off mode)
+  const mismatch = (await host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_watched",
+    mainThreadId: "thr_off",
+    draftText: "Check draft against wrong thread",
+  })) as WatchDraftCheckResult;
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.outcome, "error");
+  assert.equal(mismatch.error, "scope-mismatch");
+  assert.equal(host.spawnCalls.length, 0);
+  assert.deepEqual(readThreads, [], "Mismatched scopeKey/mainThreadId must never read thr_off");
+
+  // 2. Unresolved projectId must cancel instead of falling back to personal project
+  const unresolved = (await host.getRpc().checkCopilotDraft({
+    scopeKey: "thread:thr_no_proj",
+    mainThreadId: "thr_no_proj",
+    draftText: "Sensitive draft must not reach personal project",
+  })) as WatchDraftCheckResult;
+  assert.equal(unresolved.ok, false);
+  assert.equal(unresolved.outcome, "error");
+  assert.equal(unresolved.error, "project-unresolved");
+  assert.equal(host.spawnCalls.length, 0, "Must never spawn Watch worker into fallback personal project");
+  assert.equal(projectsListed, 0, "Must not query personal fallback project for Watch draft check");
+  assert.equal(unresolved.state.checking, false);
+
+  // 3. Idle observation on thread without projectId also skips without fallback project
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_no_proj,
+    lastAssistantText: "Reply",
+  });
+  await delay(20);
+  assert.equal(host.spawnCalls.length, 0);
+  assert.equal(projectsListed, 0);
+});
+
+test("regression (code-review 3aeccaeaded1, 537c5f30b90f): switching to Off during project resolution aborts new-thread launch and cancels queued Lead activation instruction", async (t) => {
+  const projectLookupStarted = createDeferred<void>();
+  const projectLookupGate = createDeferred<void>();
+  let delayMainGet = false;
+
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+
+  const originalGet = host.bb.sdk.threads.get;
+  t.mock.method(host.bb.sdk.threads, "get", async (args: { threadId: string }) => {
+    if (delayMainGet && args.threadId === "thr_main") {
+      delayMainGet = false;
+      projectLookupStarted.resolve();
+      await projectLookupGate.promise;
+    }
+    return originalGet(args);
+  });
+
+  // Simulate busy companion queueing the Lead activation instruction
+  let sendSeq = 0;
+  t.mock.method(host.bb.sdk.threads, "send", async (args: Record<string, unknown>) => {
+    host.sentCalls.push(args);
+    sendSeq += 1;
+    if (args.threadId === "thr_comp") {
+      return {
+        ok: true,
+        delivery: "queued",
+        queuedMessage: { id: `qm_lead_act_${sendSeq}` },
+      };
+    }
+    return { ok: true, delivery: "sent", messageSequence: sendSeq };
+  });
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "en" });
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+  assert.equal(host.sentCalls.length, 1, "Lead activation instruction was queued on busy companion");
+
+  const launch = await proposeForMain(host, "new-thread");
+  delayMainGet = true;
+  const confirmPromise = host.getRpc().confirmCopilotProposal(launch) as Promise<{
+    ok: boolean;
+    proposal?: CopilotProposal;
+    error?: string;
+  }>;
+
+  await projectLookupStarted.promise;
+  // User turns Copilot mode Off while project resolution is still in flight
+  await host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "off" });
+
+  // Stale queued Lead activation instruction must be cancelled immediately
+  assert.deepEqual(
+    host.deletedQueuedMessages,
+    [{ threadId: "thr_comp", queuedMessageId: "qm_lead_act_1" }],
+    "Switching to Off must cancel queued Lead activation instruction on busy companion",
+  );
+
+  projectLookupGate.resolve();
+  const confirmRes = await confirmPromise;
+
+  assert.equal(confirmRes.ok, false, "In-flight launch must abort when mode switched to Off");
+  assert.equal(host.spawnCalls.length, 0, "Must never spawn new-thread after switching to Off");
+  assert.equal(confirmRes.proposal?.status, "pending", "Unlaunched proposal reverts to pending (blocked while Off)");
+});
+
+test("regression (code-review b8cc8c634860): draft-check results stay bound to the exact checked text and clear when edited", () => {
+  assert.equal(matchesCheckedDraft("draft A", "draft A"), true);
+  assert.equal(matchesCheckedDraft("  draft A  ", "draft A"), true);
+  assert.equal(matchesCheckedDraft("draft A", "draft B"), false);
+  assert.equal(matchesCheckedDraft("draft A", ""), false);
+
+  const okBadge = { draftText: "draft A", value: "All good" };
+  assert.equal(resolveDraftBoundValue(okBadge, "draft A"), "All good");
+  assert.equal(
+    resolveDraftBoundValue(okBadge, "draft B"),
+    null,
+    "Editing text A -> B must hide the 'All good' result produced for text A",
+  );
+  assert.equal(resolveDraftBoundValue(okBadge, "draft A with more text"), null);
+  assert.equal(resolveDraftBoundValue(null, "draft A"), null);
+});
+
+for (const outcome of ["dispatched", "pending-until-idle", "cancelled"] as const) {
+  test(`regression (verify-self-queued-reload-recovery): ${outcome} without a queue event`, async (t) => {
+    const first = createLeadHost();
+    await plugin(first.bb);
+    await first.getRpc().setPrefs({ uiLocale: outcome === "dispatched" ? "ru" : "en" });
+    await enableLeadModeForTest(first);
+    const launch = await proposeForMain(first, "self");
+    const entry = { threadId: "thr_comp", id: "queued-self" };
+    t.mock.method(first.bb.sdk.threads, "send", async (args: Record<string, unknown>) => {
+      first.sentCalls.push(args);
+      return { ok: true, delivery: "queued", queuedMessage: entry };
+    });
+    await first.getRpc().confirmCopilotProposal(launch);
+    const notice = (first.sentCalls[0].input as Array<{ text: string }>)[0].text;
+    first.cleanup();
+
+    const history = makeTurnEvents([{
+      user: outcome === "cancelled" ? notice.replace(launch.proposalId, "another-proposal") : notice,
+      assistant: "Already answered.",
+    }]);
+    const next = createWatchMockBb({
+      kv: first.kv, threads: first.threads, metadata: first.metadata, eventsByThread: { thr_comp: history },
+    });
+    t.after(() => next.cleanup());
+    let pending = outcome === "pending-until-idle";
+    Object.assign(next.bb.sdk.threads.queuedMessages, { list: async () => pending ? [entry] : [] });
+    const read = async () => await next.getRpc().getCopilotProposalStatus(launch) as {
+      proposal: CopilotProposal; state: CopilotState;
+    };
+    await plugin(next.bb);
+    if (pending) {
+      const queued = await read();
+      assert.equal(queued.proposal.status, "running");
+      assert.equal(queued.state.leadCycle?.currentStage, "explore");
+      pending = false;
+      await next.emitEvent("thread.idle", { thread: next.threads.thr_comp, lastAssistantText: "Already answered." });
+      await waitForCondition(async () => (await read()).proposal.status !== "running");
+    }
+    const { proposal, state } = await read();
+    assert.equal(proposal.status, outcome === "cancelled" ? "failed" : "completed");
+    assert.equal(proposal.queuedMessageId, undefined);
+    assert.equal(state.leadCycle?.currentStage, outcome === "cancelled" ? "explore" : "plan");
+    assert.equal(next.sentCalls.length, 0, "Never resend a self notice or deliver an external summary");
+  });
+}
+
+test("regression (code-review 825140b16d23): queued self route waits for dispatch/cancel instead of immediately marking completed", async (t) => {
+  const sharedKv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  let selfQueueSeq = 0;
+
+  const makeHost = () => {
+    const h = createWatchMockBb({
+      kv: sharedKv,
+      threads: {
+        thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+        thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "hidden", status: "working" },
+      },
+      metadata: {
+        thr_comp: {
+          profiCompanion: true,
+          role: "profi-companion",
+          scopeKey: "thread:thr_main",
+          mainThreadId: "thr_main",
+        },
+      },
+    });
+    t.mock.method(h.bb.sdk.threads, "send", async (args: Record<string, unknown>) => {
+      h.sentCalls.push(args);
+      selfQueueSeq += 1;
+      return {
+        ok: true,
+        delivery: "queued",
+        queuedMessage: { id: `qm_self_${selfQueueSeq}` },
+      };
+    });
+    return h;
+  };
+
+  const host1 = makeHost();
+  t.after(() => host1.cleanup());
+  await plugin(host1.bb);
+  await host1.getRpc().setPrefs({ uiLocale: "en" });
+  await host1.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+
+  // 1. Queued self proposal starts in running (NOT completed) and cancellation settles to failed
+  const self1 = await proposeForMain(host1, "self");
+  const res1 = (await host1.getRpc().confirmCopilotProposal(self1)) as {
+    ok: boolean;
+    proposal?: CopilotProposal;
+    state: CopilotState;
+  };
+  assert.equal(res1.ok, true);
+  assert.equal(res1.proposal?.status, "running", "Queued self route must remain running until dispatched");
+  assert.equal(res1.proposal?.queuedMessageId, "qm_self_2");
+  assert.equal(res1.state.leadCycle?.currentStage, "explore", "Queued self must not advance stage before dispatch");
+
+  // Unrelated thread.idle on companion must not prematurely complete queued self proposal
+  await host1.emitEvent("thread.idle", { thread: host1.threads.thr_comp, lastAssistantText: "Previous turn" });
+  await delay(15);
+  const stillRunning = (await host1.getRpc().getCopilotProposalStatus(self1)) as {
+    proposal: CopilotProposal | null;
+  };
+  assert.equal(stillRunning.proposal?.status, "running");
+
+  // Cancelling the queued message marks self proposal as failed and never advances stage
+  await host1.emitEvent("message.cancelled", {
+    entry: { id: "qm_self_2", threadId: "thr_comp" },
+  });
+  await waitForCondition(async () => {
+    const st = (await host1.getRpc().getCopilotProposalStatus(self1)) as {
+      proposal: CopilotProposal | null;
+    };
+    return st.proposal?.status === "failed";
+  });
+  const cancelledState = (await host1.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+  assert.equal(cancelledState.leadCycle?.currentStage, "explore");
+
+  // 2. Queued self proposal survives plugin reload and completes when message.dispatched fires
+  const self2 = await proposeForMain(host1, "self");
+  const res2 = (await host1.getRpc().confirmCopilotProposal(self2)) as {
+    ok: boolean;
+    proposal?: CopilotProposal;
+  };
+  assert.equal(res2.ok, true);
+  assert.equal(res2.proposal?.status, "running");
+  assert.equal(res2.proposal?.queuedMessageId, "qm_self_3");
+  host1.cleanup();
+
+  const host2 = makeHost();
+  t.after(() => host2.cleanup());
+  await plugin(host2.bb);
+  await host2.emitEvent("message.dispatched", {
+    entry: { id: "qm_self_3", threadId: "thr_comp" },
+  });
+  await waitForCondition(async () => {
+    const st = (await host2.getRpc().getCopilotProposalStatus(self2)) as {
+      proposal: CopilotProposal | null;
+    };
+    return st.proposal?.status === "completed";
+  });
+  const doneState = (await host2.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+  assert.equal(doneState.leadCycle?.currentStage, "plan");
+});
+
+test("regression (code-review f55f4d16d0a5): transient KV write error during early message.dispatched releases pendingSend, retries persistence, and unblocks subsequent launches", async (t) => {
+  let failOnceOnDispatchClear = false;
+  const host = createWatchMockBb({
+    kv: new Map([["companion:thread:thr_main", "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "hidden" },
+    },
+    metadata: {
+      thr_comp: {
+        profiCompanion: true,
+        role: "profi-companion",
+        scopeKey: "thread:thr_main",
+        mainThreadId: "thr_main",
+      },
+    },
+    onKvSet: (key, value) => {
+      if (
+        failOnceOnDispatchClear &&
+        key === "copilot:state:thread:thr_main" &&
+        value &&
+        typeof value === "object"
+      ) {
+        const proposals = (value as { proposals?: CopilotProposal[] }).proposals ?? [];
+        // Trigger one transient failure specifically when clearing queuedMessageId on a running proposal
+        if (proposals.some((p) => p.status === "running" && p.queuedMessageId === undefined)) {
+          failOnceOnDispatchClear = false;
+          throw new Error("Simulated transient KV write failure on early dispatch");
+        }
+      }
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "en" });
+  await enableLeadModeForTest(host);
+
+  const launch1 = await proposeForMain(host, "left-thread");
+
+  // Emit early message.dispatched before threads.send returns, then fail the dispatch persistence write once
+  t.mock.method(
+    host.bb.sdk.threads,
+    "send",
+    async (args: Record<string, unknown>) => {
+      host.sentCalls.push(args);
+      failOnceOnDispatchClear = true;
+      await host.emitEvent("message.dispatched", {
+        entry: { id: "qm_early_1", threadId: "thr_main" },
+      });
+      return { ok: true, delivery: "queued", queuedMessage: { id: "qm_early_1" } };
+    },
+    { times: 1 },
+  );
+
+  const confirm1 = (await host.getRpc().confirmCopilotProposal(launch1)) as {
+    ok: boolean;
+    proposal?: CopilotProposal;
+  };
+  assert.equal(confirm1.ok, true);
+
+  // Wait for the background dispatch persistence retry to clear queuedMessageId in KV
+  await waitForCondition(async () => {
+    const st = (await host.getRpc().getCopilotProposalStatus(launch1)) as {
+      proposal: CopilotProposal | null;
+    };
+    return st.proposal?.status === "running" && st.proposal.queuedMessageId === undefined &&
+      st.proposal.dispatchedMessageId === "qm_early_1";
+  });
+
+  // Subsequent thread.idle must NOT be swallowed by a stuck pendingSend — it must settle launch1
+  await host.emitEvent("thread.idle", {
+    thread: host.threads.thr_main,
+    lastAssistantText: "Plan step completed cleanly.",
+  });
+  await waitForCondition(async () => {
+    const st = (await host.getRpc().getCopilotProposalStatus(launch1)) as {
+      proposal: CopilotProposal | null;
+    };
+    return st.proposal?.status === "completed";
+  });
+
+  // Next launch into the same left thread must succeed (not blocked by stuck tracking)
+  const launch2 = await proposeForMain(host, "left-thread", "Implement step 2.");
+  const confirm2 = (await host.getRpc().confirmCopilotProposal(launch2)) as {
+    ok: boolean;
+    proposal?: CopilotProposal;
+  };
+  assert.equal(confirm2.ok, true, "Subsequent launch must succeed after early dispatch recovery");
+  assert.equal(confirm2.proposal?.status, "running");
+});
+
+test("regression (advisory activation-error): failed live Lead activation rejects, rolls back mode, and allows retry", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "en" });
+
+  let failFirstSend = true;
+  const origSend = host.bb.sdk.threads.send;
+  t.mock.method(host.bb.sdk.threads, "send", async (args: Parameters<typeof origSend>[0]) => {
+    if (failFirstSend && args.threadId === "thr_comp") {
+      failFirstSend = false;
+      throw new Error("Companion busy error");
+    }
+    return origSend(args);
+  });
+
+  await assert.rejects(
+    () => host.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" }),
+    /Could not activate Lead mode/,
+  );
+
+  // Mode must be rolled back to off so the switcher does not hide the failure
+  const afterFail = (await host.getRpc().getCopilotState({ scopeKey: "thread:thr_main" })) as CopilotState;
+  assert.equal(afterFail.mode, "off");
+
+  // Retrying setCopilotMode("lead") now delivers Lead instructions and activates Lead
+  const afterRetry = (await host.getRpc().setCopilotMode({
+    scopeKey: "thread:thr_main",
+    mode: "lead",
+  })) as CopilotState;
+  assert.equal(afterRetry.mode, "lead");
+  assert.equal(host.sentCalls.length, 1);
+  assert.equal(host.metadata.thr_comp.deliveredCopilotMode, "lead");
+});
+
+test("regression (advisory stage-regression): completing or advancing an older stage never rewinds a later active stage", () => {
+  const inVerify: LeadCycleState = {
+    currentStage: "verify",
+    completedStages: ["explore", "improve", "implement"],
+    updatedAt: 1000,
+  };
+
+  // Old "plan" task finishing while "verify" is already active must NOT rewind to "improve"
+  const afterOldComplete = completeLeadStage(inVerify, "plan", 2000);
+  assert.equal(afterOldComplete.currentStage, "verify");
+  assert.deepEqual(afterOldComplete.completedStages, ["explore", "plan", "improve", "implement"]);
+
+  // Automatic progressLeadStage for an older stage also preserves "verify"
+  const afterOldProgress = progressLeadStage(inVerify, "plan", 3000);
+  assert.equal(afterOldProgress.currentStage, "verify");
+
+  // Completing the active "verify" stage still moves forward to "commit"
+  const afterVerifyComplete = completeLeadStage(afterOldComplete, "verify", 4000);
+  assert.equal(afterVerifyComplete.currentStage, "commit");
+  assert.ok(afterVerifyComplete.completedStages.includes("verify"));
+});
+
+test("regression (advisory cancelled-summary-reload): turning off Lead during summary preparation clears summaryPending so re-enable + reload does not replay old summary", async (t) => {
+  const sharedKv = new Map<string, unknown>([["companion:thread:thr_main", "thr_comp"]]);
+  const makeHost = () =>
+    createWatchMockBb({
+      kv: sharedKv,
+      threads: {
+        thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+        thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "hidden" },
+      },
+      metadata: {
+        thr_comp: {
+          profiCompanion: true,
+          role: "profi-companion",
+          scopeKey: "thread:thr_main",
+          mainThreadId: "thr_main",
+        },
+      },
+    });
+
+  const host1 = makeHost();
+  t.after(() => host1.cleanup());
+  await plugin(host1.bb);
+  await host1.getRpc().setPrefs({
+    uiLocale: "en",
+    copilotProviderId: "antigravity-pool",
+    copilotModel: "gemini-4-hydrogen",
+  });
+  await enableLeadModeForTest(host1);
+  const sendsBeforeLaunch = host1.sentCalls.length;
+
+  const launch = await proposeForMain(host1, "left-thread", "Implement feature X.");
+  await host1.getRpc().confirmCopilotProposal(launch);
+
+  // Task completes -> spawns summarizer worker and sets summaryPending: true
+  await host1.emitEvent("thread.idle", {
+    thread: host1.threads.thr_main,
+    lastAssistantText: "Implemented feature X.",
+  });
+  await waitForCondition(() => host1.spawnCalls.length === 1);
+
+  // User turns Lead off while summarizer worker is still running -> cancels worker and clears summaryPending
+  await host1.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "off" });
+  const afterOff = (await host1.getRpc().getCopilotProposalStatus(launch)) as {
+    proposal: CopilotProposal | null;
+  };
+  assert.equal(afterOff.proposal?.summaryPending, undefined, "Cancelling summary preparation must clear summaryPending");
+
+  // User later turns Lead back on and reloads plugin
+  await host1.getRpc().setCopilotMode({ scopeKey: "thread:thr_main", mode: "lead" });
+  host1.cleanup();
+
+  const host2 = makeHost();
+  t.after(() => host2.cleanup());
+  await plugin(host2.bb);
+  await delay(30);
+
+  assert.equal(
+    host2.sentCalls.length,
+    0,
+    "Reload after re-enabling Lead must NOT replay previously cancelled summary",
+  );
+  assert.ok(sendsBeforeLaunch >= 0);
+});
+
+test("review 1da9ce426afb: a clean draft retires an earlier warning across reopen", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const scopeKey = "thread:thr_main";
+  const rpc = host.getRpc();
+  await rpc.setPrefs({ copilotProviderId: "openai", copilotModel: "fast" });
+  await rpc.setCopilotMode({ scopeKey, mode: "watch" });
+  const check = async (draftText: string, answer: object) => {
+    const n = host.spawnCalls.length + 1;
+    const pending = rpc.checkCopilotDraft({ scopeKey, mainThreadId: "thr_main", draftText });
+    await waitForCondition(() => host.spawnCalls.length === n);
+    await host.emitEvent("thread.idle", {
+      thread: host.threads[`thr_watch_${n}`], lastAssistantText: JSON.stringify(answer),
+    });
+    return await pending as WatchDraftCheckResult;
+  };
+  const a = await check("draft A", { action: "hint", kind: "risk", message: "Warning A", suggestedPrompt: "Fix A" });
+  const hint = a.state.activeHint;
+  assert.ok(hint && hint.source === "draft-check");
+  const binding = { draftText: "draft A", value: hint.id };
+  assert.equal(visibleWatchHint(hint, binding, "draft A"), hint);
+  assert.equal(visibleWatchHint(hint, null, "draft A"), null);
+  assert.equal(visibleWatchHint(hint, binding, "draft B"), null);
+  assert.equal(visibleWatchHint(hint, { ...binding, value: "different" }, "draft A"), null);
+  assert.equal(visibleWatchHint({ ...hint, source: "idle" }, null, "draft B")?.id, hint.id);
+  const b = await check("draft B", { action: "silent" });
+  assert.equal(b.outcome, "clean");
+  const reopened = createWatchMockBb({ kv: host.kv });
+  t.after(() => reopened.cleanup());
+  await plugin(reopened.bb);
+  assert.equal((await reopened.getRpc().getCopilotState({ scopeKey }) as CopilotState).activeHint, null);
+});
+
+test("review bb4a5faabf68 / 537c5f30b90f: Off waits for send and confirmed removal, failure is retryable", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  const scopeKey = "thread:thr_main";
+  const sending = createDeferred<void>();
+  const sent = createDeferred<void>();
+  const removing = createDeferred<void>();
+  const removed = createDeferred<void>();
+  t.mock.method(host.bb.sdk.threads, "send", async () => {
+    sending.resolve();
+    await sent.promise;
+    return { ok: true, delivery: "queued", queuedMessage: { id: "late" } };
+  });
+  const queue = host.bb.sdk.threads.queuedMessages;
+  const remove = queue.delete;
+  queue.delete = async () => {
+    removing.resolve();
+    await removed.promise;
+    throw new Error("still queued");
+  };
+  await plugin(host.bb);
+  const lead = enableLeadModeForTest(host);
+  await sending.promise;
+  const off = () => host.getRpc().setCopilotMode({ scopeKey, mode: "off" });
+  let settled = false;
+  const attempt = off().finally(() => { settled = true; });
+  await delay(0);
+  assert.equal(settled, false);
+  sent.resolve();
+  await removing.promise;
+  assert.equal(settled, false);
+  removed.resolve();
+  await assert.rejects(attempt);
+  await lead;
+  assert.equal((await host.getRpc().getCopilotState({ scopeKey }) as CopilotState).mode, "lead");
+  queue.delete = remove;
+  assert.equal((await off() as CopilotState).mode, "off");
+  assert.deepEqual(host.deletedQueuedMessages, [{ threadId: "thr_comp", queuedMessageId: "late" }]);
+});
+
+for (const failingKey of ["state", "mode"]) {
+  test(`review de2e38d5f2e1: Watch agrees with the RPC and notifications on ${failingKey} write failure`, async (t) => {
+    const scopeKey = "thread:thr_main";
+    const host = createWatchMockBb({
+      kv: new Map([[`copilot:mode:${scopeKey}`, "off"]]),
+      onKvSet(key) {
+        if (key === `copilot:${failingKey}:${scopeKey}`) throw new Error("storage offline");
+      },
+    });
+    t.after(() => host.cleanup());
+    await plugin(host.bb);
+    const before = host.realtimePublished.length;
+    const change = host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+    if (failingKey === "state") await assert.rejects(change);
+    else assert.equal((await change as CopilotState).mode, "watch");
+    const expected = failingKey === "state" ? "off" : "watch";
+    assert.equal(host.realtimePublished.length - before, expected === "watch" ? 1 : 0);
+    const next = createWatchMockBb({ kv: host.kv });
+    t.after(() => next.cleanup());
+    await plugin(next.bb);
+    assert.equal((await next.getRpc().getCopilotState({ scopeKey }) as CopilotState).mode, expected);
+  });
+}
+
+function reviewHandoffHost(status: () => Promise<string> = async () => "queued") {
+  const scopeKey = "thread:thr_main";
+  const host = createWatchMockBb({
+    kv: new Map<string, unknown>([
+      [`copilot:mode:${scopeKey}`, "lead"],
+      [`copilot:state:${scopeKey}`, { mode: "lead", proposals: [pendingHandoff("one"), pendingHandoff("two")] }],
+    ]),
+    pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ method }) => method === "handoffLaunchPlan"
+      ? { threadId: "thr_run", taskId: "task_1", status: "running" }
+      : { taskId: "task_1", status: await status() },
+  });
+  return { host, launch: { scopeKey, proposalId: "one" } };
+}
+
+test("regression (verify-lead-confirmation-errors-i18n): a busy Handoff explains the wait in the UI language", async (t) => {
+  const { host, launch } = reviewHandoffHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  await rpc.setPrefs({ uiLocale: "ru" });
+  assert.equal((await rpc.confirmCopilotProposal(launch) as { ok: boolean }).ok, true);
+
+  const blocked = async (locale?: "en" | "ru") => {
+    const result = await rpc.confirmCopilotProposal({ ...launch, proposalId: "two", locale }) as {
+      ok: boolean; error?: string; proposal: CopilotProposal;
+    };
+    assert.equal(result.ok, false);
+    assert.equal(result.proposal.status, "pending");
+    return result.error ?? "";
+  };
+  assert.match(await blocked(), /план.*дождитесь/i);
+  await rpc.setPrefs({ uiLocale: "en" });
+  assert.match(await blocked(), /already running.*wait/i);
+  await rpc.setPrefs({ uiLocale: "auto" });
+  assert.match(await blocked("ru"), /план.*дождитесь/i);
+  assert.equal(host.pluginRpcCalls.filter(c => c.method === "handoffLaunchPlan").length, 1);
+});
+
+test("review 25e0c4be2359 / b05fed28ded4: a failed launch is saved despite a write outage and releases the origin", async (t) => {
+  const { host, launch } = reviewHandoffHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  const plugins = host.bb.sdk.plugins;
+  const call = plugins.callRpc;
+  let attempts = 0;
+  plugins.callRpc = async (args) => {
+    if (args.method === "handoffLaunchPlan" && ++attempts === 1) throw new Error("launch refused");
+    return call(args);
+  };
+  const kv = host.bb.storage.kv;
+  const write = kv.set;
+  let fail = true;
+  kv.set = async (key, value) => {
+    if (fail && (value as CopilotState).proposals?.[0]?.status === "failed") {
+      fail = false;
+      throw new Error("temporary outage");
+    }
+    return write(key, value);
+  };
+  assert.equal((await rpc.confirmCopilotProposal(launch) as { ok: boolean }).ok, false);
+  assert.equal((await rpc.getCopilotState(launch) as CopilotState).proposals?.[0].status, "failed");
+  assert.equal(attempts, 1);
+  assert.equal((await rpc.confirmCopilotProposal({ ...launch, proposalId: "two" }) as { ok: boolean }).ok, true);
+  assert.equal(attempts, 2);
+});
+
+test("review b05fed28ded4: a poll during a prolonged write outage never cancels receipt recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const { host, launch } = reviewHandoffHost(async () => "done");
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  const kv = host.bb.storage.kv;
+  const write = kv.set;
+  kv.set = async (key, value) => {
+    if ((value as CopilotState).proposals?.[0]?.status === "running") throw new Error("offline");
+    return write(key, value);
+  };
+  const pending = rpc.confirmCopilotProposal(launch);
+  await flush();
+  for (const ms of [50, 100, 200, 500, 1000, 500]) {
+    t.mock.timers.tick(ms);
+    await flush();
+  }
+  await pending;
+  assert.equal((await rpc.getCopilotState(launch) as CopilotState).proposals?.[0].status, "launching");
+  kv.set = write;
+  t.mock.timers.tick(1500);
+  await flush();
+  const receipt = (await rpc.getCopilotState(launch) as CopilotState).proposals?.[0];
+  assert.equal(receipt?.status, "running");
+  assert.equal(receipt.handoffTaskId, "task_1");
+  t.mock.timers.tick(15_000);
+  await flush();
+  assert.equal((await rpc.getCopilotState(launch) as CopilotState).proposals?.[0].status, "completed");
+  assert.equal(host.pluginRpcCalls.filter(c => c.method === "handoffLaunchPlan").length, 1);
+  assert.equal((await rpc.confirmCopilotProposal({ ...launch, proposalId: "two" }) as { ok: boolean }).ok, true);
+});
+
+for (const finished of ["one", "two"]) {
+  test(`review f5cd85b7bac5: a shared target still requires task identity after ${finished} finishes and BB reloads`, async (t) => {
+    const kv = new Map<string, unknown>();
+    let status: { status: string; taskId?: string; summary: string } = { status: "done", taskId: finished, summary: "Old result" };
+    const open = () => createWatchMockBb({
+      kv, pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+      onPluginCallRpc: async ({ method, input }) => method === "handoffLaunchPlan"
+        ? { threadId: "shared", taskId: (input as { threadId: string }).threadId, status: "running" }
+        : status,
+    });
+    const launches = ["one", "two"].map(id => {
+      const scopeKey = `thread:${id}`;
+      kv.set(`copilot:state:${scopeKey}`, { mode: "lead", proposals: [pendingHandoff(id)] });
+      return { scopeKey, proposalId: id };
+    });
+    const first = open();
+    try {
+      await plugin(first.bb);
+      for (const launch of launches) await first.getRpc().confirmCopilotProposal(launch);
+      await first.getRpc().getCopilotProposalStatus(launches.find(x => x.proposalId === finished)!);
+    } finally { first.cleanup(); }
+    const next = open();
+    t.after(() => next.cleanup());
+    const remaining = launches.find(x => x.proposalId !== finished)!;
+    status = { status: "done", summary: "Old result" };
+    await plugin(next.bb);
+    const read = async () => (await next.getRpc().getCopilotProposalStatus(remaining) as { proposal: CopilotProposal }).proposal;
+    assert.equal((await read()).status, "running");
+    status = { status: "done", taskId: remaining.proposalId, summary: "New result" };
+    assert.match((await read()).summary!, /New result/);
+  });
+}
+
+test("review 25e0c4be2359: Handoff claim writes one key, a failed write leaves a retryable proposal", async (t) => {
+  const { host, launch } = reviewHandoffHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  const writes: string[] = [];
+  const kv = host.bb.storage.kv;
+  const set = kv.set;
+  kv.set = async (key, value) => {
+    writes.push(key);
+    if (writes.length === 1) throw new Error("failed first write");
+    return set(key, value);
+  };
+  await assert.rejects(rpc.confirmCopilotProposal(launch), /failed first write/);
+  assert.deepEqual(writes, [`copilot:state:${launch.scopeKey}`]);
+  const launches = () => host.pluginRpcCalls.filter(c => c.method === "handoffLaunchPlan").length;
+  assert.equal(launches(), 0);
+  assert.equal((await rpc.getCopilotState(launch) as CopilotState).proposals?.[0]?.status, "pending");
+  const result = await rpc.confirmCopilotProposal(launch) as { ok: boolean; alreadyLaunched?: boolean };
+  assert.ok(result.ok && !result.alreadyLaunched);
+  assert.equal(launches(), 1);
+});
+
+test("review 98a3a40c6283: queued polls do not write or notify, delayed verification cannot rewind commit", async (t) => {
+  const started = createDeferred<void>();
+  const delayed = createDeferred<string>();
+  let pause = false;
+  const { host, launch } = reviewHandoffHost(async () => {
+    if (!pause) return "queued";
+    started.resolve();
+    return delayed.promise;
+  });
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  await rpc.confirmCopilotProposal(launch);
+  const poll = () => rpc.getCopilotProposalStatus(launch) as Promise<{ state: CopilotState }>;
+  const notices = () => [host.invalidatedTags.length, host.realtimePublished.length];
+  const before = notices();
+  for (let i = 0; i < 12; i++) assert.equal((await poll()).state.leadCycle?.currentStage, "implement");
+  const after = notices();
+  pause = true;
+  const stale = poll();
+  await started.promise;
+  await rpc.setLeadStage({ scopeKey: launch.scopeKey, stage: "commit" });
+  const commit = notices();
+  delayed.resolve("verifying");
+  assert.equal((await stale).state.leadCycle?.currentStage, "commit");
+  assert.equal((await rpc.getCopilotState(launch) as CopilotState).leadCycle?.currentStage, "commit");
+  assert.deepEqual(after, before);
+  assert.deepEqual(notices(), commit);
+});
+
+for (const status of ["completed", "failed"] as const) {
+  test(`regression (verify-new-thread-missed-completion-recovery): restore the ${status} spawn before another idle`, async (t) => {
+    const first = createLeadHost();
+    await plugin(first.bb);
+    await enableLeadModeForTest(first);
+    const prompt = "Prepare the plan.";
+    const launch = await proposeForMain(first, "new-thread", prompt);
+    const { proposal } = await first.getRpc().confirmCopilotProposal(launch) as { proposal: CopilotProposal };
+    assert.equal(proposal.status, "running");
+    const id = proposal.targetThreadId!;
+    first.cleanup();
+
+    const scope = { kind: "turn", turnId: "original" };
+    const history = [
+      { seq: 6, type: "item/completed", data: { item: { type: "agentMessage", text: "Other result" } } },
+      { seq: 5, type: "client/turn/requested", data: { source: "tell", originPluginId: first.bb.pluginId,
+        requestId: "repeat", input: [{ type: "text", text: prompt }] } },
+      { seq: 4, type: "turn/completed", scope, data: { status,
+        ...(status === "failed" ? { error: { message: "Original failure" } } : {}) } },
+      { seq: 3, type: "item/completed", scope, data: { item: { type: "agentMessage", text: "Original result" } } },
+      { seq: 2, type: "turn/input/accepted", scope, data: { clientRequestId: "initial" } },
+      { seq: 1, type: "client/turn/requested", data: { source: "spawn", requestId: "initial",
+        input: [{ type: "text", text: prompt }] } },
+    ];
+    const next = createWatchMockBb({
+      kv: first.kv, threads: first.threads, eventsByThread: { [id]: history },
+    });
+    t.after(() => next.cleanup());
+    await plugin(next.bb);
+    const read = async () => (await next.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal }).proposal;
+    const restored = await read();
+    assert.equal(restored.status, status);
+    assert.match(restored.summary!, status === "failed" ? /Original failure/ : /Original result/);
+    assert.equal(next.sentCalls.length, 1);
+    assert.equal(next.sentCalls[0].threadId, "thr_comp");
+
+    await next.emitEvent("thread.idle", { thread: next.threads[id], lastAssistantText: "Other result" });
+    assert.equal((await read()).summary, restored.summary);
+    assert.equal(next.sentCalls.length, 1);
+    assert.doesNotMatch(JSON.stringify(next.sentCalls), /Other result/);
+  });
+}
+
+for (const queued of [false, true]) {
+  test(`review f92fa224d2fc: recover only the missed left reply, not the next idle (queued=${queued})`, async (t) => {
+    const first = createLeadHost();
+    const prompt = "Prepare the plan.";
+    const old = { user: prompt, assistant: "Previous result" };
+    first.eventsByThread.thr_main = makeTurnEvents([old]);
+    await plugin(first.bb);
+    await enableLeadModeForTest(first);
+    const launch = await proposeForMain(first, "left-thread", prompt);
+    if (queued) queueLeadSend(first);
+    else t.mock.method(first.bb.sdk.threads, "send", async () => ({ ok: true, delivery: "sent", messageSequence: 50 }));
+    await first.getRpc().confirmCopilotProposal(launch);
+    first.cleanup();
+    const turns = queued ? [old] : [old, old];
+    const history = makeTurnEvents([...turns, { user: prompt, assistant: "Own result" },
+      { user: "Different task", assistant: "Other result" }]);
+    // The queued request has no sequence receipt; its plugin origin identifies it.
+    if (queued) Object.assign(history[3].data as object, { originPluginId: first.bb.pluginId, source: "tell" });
+    const next = createWatchMockBb({
+      kv: first.kv, threads: first.threads, eventsByThread: { thr_main: history },
+    });
+    t.after(() => next.cleanup());
+    Object.assign(next.bb.sdk.threads.queuedMessages, { list: async () => [] });
+    await plugin(next.bb);
+    await next.emitEvent("thread.idle", { thread: next.threads.thr_main, lastAssistantText: "Other result" });
+    await waitForCondition(() => next.sentCalls.length === 1);
+    const { proposal } = await next.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+    assert.equal(proposal.status, "completed");
+    assert.match(proposal.summary!, /Own result/);
+    assert.doesNotMatch(JSON.stringify(next.sentCalls), /Other result|Previous result/);
+  });
+}
+
+test("review f92fa224d2fc: a pending row outranks identical input and a different plugin's turn", async (t) => {
+  const first = createLeadHost();
+  await plugin(first.bb);
+  await enableLeadModeForTest(first);
+  const launch = await proposeForMain(first, "left-thread");
+  queueLeadSend(first);
+  await first.getRpc().confirmCopilotProposal(launch);
+  first.cleanup();
+
+  const history = makeTurnEvents([{ user: "Prepare the plan.", assistant: "Other result" }]);
+  Object.assign(history[1].data as object, { originPluginId: "another-plugin" });
+  const next = createWatchMockBb({ kv: first.kv, threads: first.threads, eventsByThread: { thr_main: history } });
+  t.after(() => next.cleanup());
+  let pending = true;
+  Object.assign(next.bb.sdk.threads.queuedMessages, { list: async () => pending ? [queuedEntry] : [] });
+  await plugin(next.bb);
+  const read = async () => (await next.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal }).proposal;
+  assert.equal((await read()).queuedMessageId, queuedEntry.id);
+  assert.equal(next.sentCalls.length, 0);
+  pending = false;
+  await next.emitEvent("thread.idle", { thread: next.threads.thr_main, lastAssistantText: "Other result" });
+  await waitForCondition(() => next.sentCalls.length === 1);
+  assert.equal((await read()).status, "failed");
+  assert.doesNotMatch(JSON.stringify(next.sentCalls), /Other result/);
+});
+
+test("review f92fa224d2fc: a missing queue row without a matching turn releases the target", async (t) => {
+  const first = createLeadHost();
+  const history = makeTurnEvents([{ user: "Prepare the plan.", assistant: "Earlier result" }]);
+  first.eventsByThread.thr_main = history;
+  await plugin(first.bb);
+  await enableLeadModeForTest(first);
+  const launch = await proposeForMain(first, "left-thread");
+  queueLeadSend(first);
+  await first.getRpc().confirmCopilotProposal(launch);
+  first.cleanup();
+  const next = createWatchMockBb({
+    kv: first.kv, threads: first.threads, metadata: first.metadata, eventsByThread: { thr_main: history },
+  });
+  t.after(() => next.cleanup());
+  Object.assign(next.bb.sdk.threads.queuedMessages, { list: async () => [{ id: "other" }] });
+  await plugin(next.bb);
+  const { proposal } = await next.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+  assert.equal(proposal.status, "failed");
+  assert.doesNotMatch(proposal.summary!, /Earlier result/);
+  const second = await proposeForMain(next, "left-thread");
+  assert.equal((await next.getRpc().confirmCopilotProposal(second) as { ok: boolean }).ok, true);
+  assert.equal(next.sentCalls.filter(call => call.threadId === "thr_main").length, 1);
+});
+
+test("review f92fa224d2fc: recover dispatch and bind a still-active left turn by request and turn ID", async (t) => {
+  const first = createLeadHost();
+  await plugin(first.bb);
+  await enableLeadModeForTest(first);
+  const launch = await proposeForMain(first, "left-thread");
+  queueLeadSend(first);
+  await first.getRpc().confirmCopilotProposal(launch);
+  first.cleanup();
+  const history: Record<string, unknown>[] = [
+    { seq: 4, type: "turn/input/accepted", scope: { kind: "turn", turnId: "ours" }, data: { clientRequestId: "r1" } },
+    { seq: 3, type: "client/turn/requested", data: { requestId: "r1", originPluginId: first.bb.pluginId,
+      source: "tell", input: [{ type: "text", text: "Prepare the plan." }] } },
+  ];
+  const next = createWatchMockBb({ kv: first.kv, threads: first.threads, eventsByThread: { thr_main: history } });
+  t.after(() => next.cleanup());
+  Object.assign(next.bb.sdk.threads.queuedMessages, { list: async () => [] });
+  await plugin(next.bb);
+  const read = async () => (await next.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal }).proposal;
+  assert.equal((await read()).queuedMessageId, undefined);
+  assert.equal((await read()).status, "running");
+  history.unshift(
+    { seq: 7, type: "turn/completed", scope: { kind: "turn", turnId: "ours" }, data: { status: "completed" } },
+    { seq: 6, type: "item/completed", scope: { kind: "turn", turnId: "ours" }, data: { item: { type: "agentMessage", text: "Own result" } } },
+    { seq: 5, type: "turn/completed", scope: { kind: "turn", turnId: "old" }, data: { status: "failed" } },
+  );
+  await next.emitEvent("thread.idle", { thread: next.threads.thr_main, lastAssistantText: "Other result" });
+  await waitForCondition(() => next.sentCalls.length === 1);
+  assert.match((await read()).summary!, /Own result/);
+});
+
+test("review 8cbce685a72b: queue cancellation beats simultaneous idle from the previous turn", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const launch = await proposeForMain(host, "left-thread");
+  queueLeadSend(host);
+  await host.getRpc().confirmCopilotProposal(launch);
+  await Promise.all([
+    host.emitEvent("message.cancelled", { entry: queuedEntry }),
+    host.emitEvent("thread.idle", { thread: host.threads.thr_main, lastAssistantText: "previous result" }),
+  ]);
+  await waitForCondition(() => host.sentCalls.length === 2);
+  const { proposal, state } = await host.getRpc().getCopilotProposalStatus(launch) as {
+    proposal: CopilotProposal; state: CopilotState;
+  };
+  assert.equal(proposal.status, "failed");
+  assert.ok(!state.leadCycle?.completedStages.includes("plan"));
+  assert.doesNotMatch(JSON.stringify(host.sentCalls[1]), /previous result/);
+});
+
+test("review 537c5f30b90f: Off follows the queued activation to the original companion across reload", async (t) => {
+  const first = createLeadHost();
+  const scopeKey = "thread:thr_main";
+  t.mock.method(first.bb.sdk.threads, "send", async () => ({
+    ok: true, delivery: "queued", queuedMessage: { id: "activation" },
+  }));
+  await plugin(first.bb);
+  await enableLeadModeForTest(first);
+  first.kv.set(`companion:${scopeKey}`, "other");
+  first.cleanup();
+  const next = createWatchMockBb({ kv: first.kv, metadata: first.metadata, threads: first.threads });
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  await next.getRpc().setCopilotMode({ scopeKey, mode: "off" });
+  assert.deepEqual(next.deletedQueuedMessages, [{ threadId: "thr_comp", queuedMessageId: "activation" }]);
+  assert.equal(next.sentCalls.length, 0);
+});
+
+test("review f926c9c41e5b: a failed activation deletion keeps its receipt and allows retry", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  const scopeKey = "thread:thr_main";
+  t.mock.method(host.bb.sdk.threads, "send", async () => ({
+    ok: true, delivery: "queued", queuedMessage: { id: "activation" },
+  }));
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  const queue = host.bb.sdk.threads.queuedMessages;
+  const remove = queue.delete;
+  queue.delete = async () => { throw new Error("temporary error"); };
+  const off = () => host.getRpc().setCopilotMode({ scopeKey, mode: "off" });
+  await assert.rejects(off());
+  assert.equal(host.metadata.thr_comp.pendingLeadActivationQueuedId, "activation");
+  assert.ok(!host.logs.info.some(line => line.includes("activation-queue-cancelled")));
+  queue.delete = remove;
+  host.kv.set(`companion:${scopeKey}`, "other");
+  await off();
+  assert.deepEqual(host.deletedQueuedMessages, [{ threadId: "thr_comp", queuedMessageId: "activation" }]);
+  assert.equal(host.metadata.thr_comp.pendingLeadActivationQueuedId, null);
+});
+
+test("review self: two confirmations at the same stage identify their own tasks", async (t) => {
+  const host = createLeadHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  await enableLeadModeForTest(host);
+  for (const prompt of ["Compare options", "Assess costs"]) {
+    const launch = await proposeForMain(host, "self", prompt);
+    await host.getRpc().confirmCopilotProposal(launch);
+    const input = JSON.stringify(host.sentCalls.at(-1)?.input);
+    assert.ok(input.includes(prompt) && input.includes(launch.proposalId));
+  }
+});
+
+test("review f926c9c41e5b: a dispatch after reload retires only the matching activation", async (t) => {
+  const first = createLeadHost();
+  const scopeKey = "thread:thr_main";
+  t.mock.method(first.bb.sdk.threads, "send", async () => ({
+    ok: true, delivery: "queued", queuedMessage: { id: "activation" },
+  }));
+  await plugin(first.bb);
+  await enableLeadModeForTest(first);
+  first.cleanup();
+  const next = createWatchMockBb({ kv: first.kv, metadata: first.metadata, threads: first.threads });
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  await next.emitEvent("message.dispatched", { entry: { threadId: "thr_comp", id: "other" } });
+  await next.emitEvent("message.dispatched", { entry: { threadId: "thr_comp", id: "activation" } });
+  await waitForCondition(() => next.metadata.thr_comp.pendingLeadActivationQueuedId === null);
+  await next.getRpc().setCopilotMode({ scopeKey, mode: "off" });
+  assert.deepEqual(next.deletedQueuedMessages, []);
+});
+
+test("review 21a9f860d5ec: mode change retries the aborted claim without dispatching Handoff", async (t) => {
+  const { host, launch } = reviewHandoffHost();
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  const gate = createDeferred<void>();
+  const checking = createDeferred<void>();
+  const plugins = host.bb.sdk.plugins;
+  const list = plugins.list;
+  plugins.list = async (...args) => {
+    checking.resolve();
+    await gate.promise;
+    return list(...args);
+  };
+  const confirmation = rpc.confirmCopilotProposal(launch);
+  await checking.promise;
+  plugins.list = list;
+  await rpc.setCopilotMode({ ...launch, mode: "off" });
+  const kv = host.bb.storage.kv;
+  const write = kv.set;
+  let rollbacks = 0;
+  kv.set = async (key, value) => {
+    if ((value as CopilotState).proposals?.[0]?.status === "pending" && ++rollbacks === 1) {
+      throw new Error("rollback write unavailable");
+    }
+    return write(key, value);
+  };
+  gate.resolve();
+  assert.equal((await confirmation as { ok: boolean }).ok, false);
+  assert.equal(rollbacks, 2);
+  assert.equal(host.pluginRpcCalls.filter(c => c.method === "handoffLaunchPlan").length, 0);
+  assert.equal((await rpc.getCopilotState(launch) as CopilotState).proposals?.[0].status, "pending");
+  await enableLeadModeForTest(host);
+  assert.equal((await rpc.confirmCopilotProposal({ ...launch, proposalId: "two" }) as { ok: boolean }).ok, true);
+});
+
+for (const accepted of [true, false]) {
+  test(`review 25e0c4be2359 / 21a9f860d5ec: reload during Handoff write backoff (accepted=${accepted})`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { host, launch } = reviewHandoffHost();
+    const kv = host.kv;
+    let launches = 0;
+    const run = async ({ method }: { method: string }) => {
+      if (method === "handoffLaunchPlan") {
+        if (++launches === 1 && !accepted) throw new Error("launch refused");
+        return { threadId: "target", taskId: `task_${launches}`, status: "running" };
+      }
+      return { status: "done", taskId: "task_1", summary: "Recovered result" };
+    };
+    try {
+      await plugin(host.bb);
+      t.mock.method(host.bb.sdk.plugins, "callRpc", run);
+      const write = host.bb.storage.kv.set;
+      host.bb.storage.kv.set = async (key, value) => {
+        if ((value as CopilotState).proposals?.[0]?.status === (accepted ? "running" : "failed")) {
+          throw new Error("scope unavailable");
+        }
+        return write(key, value);
+      };
+      const pending = host.getRpc().confirmCopilotProposal(launch);
+      for (const ms of [0, 50, 100, 200]) {
+        t.mock.timers.tick(ms);
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      assert.equal((await pending as { ok: boolean }).ok, accepted);
+      assert.equal((kv.get(`copilot:state:${launch.scopeKey}`) as CopilotState).proposals?.[0].status, "launching");
+    } finally { host.cleanup(); }
+
+    const next = createWatchMockBb({
+      kv, pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }], onPluginCallRpc: run,
+    });
+    t.after(() => next.cleanup());
+    await plugin(next.bb);
+    const rpc = next.getRpc();
+    const restored = (await rpc.getCopilotState(launch) as CopilotState).proposals![0];
+    assert.equal(restored.status, accepted ? "running" : "failed");
+    if (accepted) {
+      assert.equal(restored.handoffTaskId, "task_1");
+      assert.equal(restored.targetThreadId, "target");
+      t.mock.timers.tick(15_000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const done = (await rpc.getCopilotState(launch) as CopilotState).proposals![0];
+      assert.equal(done.status, "completed");
+      assert.match(done.summary!, /Recovered result/);
+    }
+    await rpc.confirmCopilotProposal(launch);
+    assert.equal(launches, 1, "recovery must never repeat an external launch");
+    assert.equal((await rpc.confirmCopilotProposal({ ...launch, proposalId: "two" }) as { ok: boolean }).ok, true);
+    assert.equal(launches, 2);
+  });
+}
+
+test("review c9c1dbc2585f: upgrade infers target reuse from a completed card without a marker", async (t) => {
+  const { host, launch } = reviewHandoffHost();
+  t.after(() => host.cleanup());
+  const targetThreadId = "shared";
+  host.kv.set(`copilot:state:${launch.scopeKey}`, { mode: "lead", proposals: [
+    { ...pendingHandoff("old"), targetThreadId, status: "completed", handoffTaskId: "old" },
+    { ...pendingHandoff("one"), targetThreadId, status: "running", handoffTaskId: "new" },
+  ] });
+  t.mock.method(host.bb.sdk.plugins, "callRpc", async () => ({ status: "done", summary: "Old result" }));
+  await plugin(host.bb);
+  const poll = await host.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+  assert.equal(poll.proposal.status, "running");
+  assert.equal(poll.proposal.summary, undefined);
+});
+
+test("review f5cd85b7bac5 / c9c1dbc2585f: sequential reuse rejects untagged results before and after reload", async (t) => {
+  const kv = new Map<string, unknown>();
+  const launches = ["one", "two"].map(id => {
+    const scopeKey = `thread:${id}`;
+    kv.set(`copilot:state:${scopeKey}`, { mode: "lead", proposals: [pendingHandoff(id)] });
+    kv.set(`companion:${scopeKey}`, "thr_comp");
+    return { scopeKey, proposalId: id };
+  });
+  let result: { status: string; summary: string; taskId?: string } = { status: "done", summary: "Old result" };
+  const open = () => createWatchMockBb({
+    kv, pluginsList: [{ id: "aif-chat", enabled: true, status: "running" }],
+    onPluginCallRpc: async ({ method, input }) => method === "handoffLaunchPlan"
+      ? { threadId: "shared", taskId: (input as { threadId: string }).threadId, status: "running" }
+      : result,
+  });
+  const first = open();
+  try {
+    await plugin(first.bb);
+    const rpc = first.getRpc();
+    await rpc.confirmCopilotProposal(launches[0]);
+    const old = await rpc.getCopilotProposalStatus(launches[0]) as { proposal: CopilotProposal };
+    assert.equal(old.proposal.status, "completed", "legacy replies work for the first owner");
+    await rpc.confirmCopilotProposal(launches[1]);
+    const stale = await rpc.getCopilotProposalStatus(launches[1]) as { proposal: CopilotProposal };
+    assert.equal(stale.proposal.status, "running");
+  } finally { first.cleanup(); }
+  kv.delete("copilot:state:thread:one"); // cannot rely on the old card remaining in history
+  const next = open();
+  t.after(() => next.cleanup());
+  await plugin(next.bb);
+  await next.emitEvent("thread.idle", { thread: { id: "shared" }, lastAssistantText: "Old result" });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const read = async () => (await next.getRpc().getCopilotProposalStatus(launches[1]) as { proposal: CopilotProposal }).proposal;
+  assert.equal((await read()).status, "running");
+  assert.equal(next.sentCalls.length, 0);
+  result = { status: "done", summary: "New result", taskId: "two" };
+  assert.match((await read()).summary!, /New result/);
+  assert.equal(next.sentCalls.length, 1);
+});
+
+for (const { scenario, dispatched, grouped, pluginOrigin, completed } of [
+  { scenario: "grouped dispatch", dispatched: true, grouped: true, pluginOrigin: true, completed: true },
+  { scenario: "missed grouped dispatch", dispatched: false, grouped: true, pluginOrigin: true, completed: true },
+  { scenario: "cancelled then repeated manually", dispatched: false, grouped: false, pluginOrigin: false, completed: false },
+  { scenario: "mixed grouped dispatch", dispatched: true, grouped: true, pluginOrigin: false, completed: true },
+  { scenario: "unconfirmed grouped repeat", dispatched: false, grouped: true, pluginOrigin: false, completed: false },
+]) {
+  test(`review f92fa224d2fc / f06feec5ad76 / 1f8c557641c2: reload after ${scenario}`, async (t) => {
+    const first = createLeadHost();
+    await plugin(first.bb);
+    await enableLeadModeForTest(first);
+    const prompt = "Prepare the plan.";
+    const launch = await proposeForMain(first, "left-thread", prompt);
+    queueLeadSend(first);
+    await first.getRpc().confirmCopilotProposal(launch);
+    if (dispatched) {
+      await first.emitEvent("message.dispatched", { entry: queuedEntry });
+      await waitForCondition(() => {
+        const state = first.kv.get(`copilot:state:${launch.scopeKey}`) as CopilotState;
+        return state.proposals?.[0]?.queuedMessageId === undefined;
+      });
+    } else if (grouped && !pluginOrigin) {
+      await first.emitEvent("message.dispatched", { entry: { ...queuedEntry, id: "another-row" } });
+    }
+    first.cleanup();
+
+    const groups = [[{ type: "text", text: "Another message" }], [{ type: "text", text: prompt }]];
+    const history = makeTurnEvents([{ user: prompt, assistant: completed ? "Group result" : "Manual result" }]);
+    Object.assign(history[1].data as object, {
+      requestId: "request", source: "tell",
+      ...(grouped ? { inputGroups: groups, input: groups.flat() } : {}),
+      ...(pluginOrigin ? { originPluginId: first.bb.pluginId } : {}),
+    });
+    const finishedOffline = dispatched && !pluginOrigin;
+    if (finishedOffline) {
+      // The mixed turn finished while the plugin was offline. No new idle is required.
+      history.unshift({ seq: 30, type: "turn/completed", data: { status: "completed" } });
+    }
+    const next = createWatchMockBb({
+      kv: first.kv, threads: first.threads, metadata: first.metadata, eventsByThread: { thr_main: history },
+    });
+    t.after(() => next.cleanup());
+    Object.assign(next.bb.sdk.threads.queuedMessages, { list: async () => [] });
+    await plugin(next.bb);
+    if (!finishedOffline) {
+      await next.emitEvent("thread.idle", { thread: next.threads.thr_main, lastAssistantText: "Manual result" });
+    }
+    await waitForCondition(() => next.sentCalls.length === 1);
+    assert.equal(next.sentCalls[0].threadId, "thr_comp");
+    const { proposal } = await next.getRpc().getCopilotProposalStatus(launch) as { proposal: CopilotProposal };
+    assert.equal(proposal.status, completed ? "completed" : "failed");
+    if (dispatched) assert.equal(proposal.dispatchedMessageId, queuedEntry.id);
+    if (completed) assert.match(proposal.summary!, /Group result/);
+    assert.doesNotMatch(JSON.stringify(next.sentCalls), /Manual result/);
+    const second = await proposeForMain(next, "left-thread");
+    assert.equal((await next.getRpc().confirmCopilotProposal(second) as { ok: boolean }).ok, true);
+    assert.equal(next.sentCalls.filter(call => call.threadId === "thr_main").length, 1);
+  });
+}
+
+test("review 98a3a40c6283: thread events publish only forward Handoff progress", async (t) => {
+  let status = "verifying";
+  const { host, launch } = reviewHandoffHost(async () => status);
+  t.after(() => host.cleanup());
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+  await rpc.confirmCopilotProposal(launch);
+  const before = host.realtimePublished.length;
+  const event = { thread: { id: "thr_run" } };
+  await host.emitEvent("thread.idle", event);
+  await waitForCondition(() => host.realtimePublished.length > before);
+  status = "queued";
+  await host.emitEvent("thread.idle", event);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal((await rpc.getCopilotState(launch) as CopilotState).leadCycle?.currentStage, "verify");
+  assert.equal(host.realtimePublished.length, before + 1);
 });

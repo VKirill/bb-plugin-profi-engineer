@@ -39,7 +39,7 @@ const STATUS_LABEL_KEYS: Record<CopilotProposalStatus, I18nKey> = {
 
 export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
   const rpc = useRpc<typeof rpcContract>();
-  const { tr } = useProfiLocale();
+  const { locale, tr } = useProfiLocale();
 
   const statusQuery = experimental_useRpcQuery({
     contract: clientReadContract,
@@ -74,6 +74,7 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
   const planTitle = liveProposal?.planTitle ?? proposal.planTitle;
   const aifChatAvailable = liveState?.aifChatAvailable ?? proposal.aifChatAvailable;
   const handoffBlocked = route === "handoff" && aifChatAvailable === false;
+  const leadModeInactive = liveState !== null && liveState.mode !== "lead";
 
   const status: CopilotProposalStatus =
     liveProposal && liveProposal.status !== "pending"
@@ -84,13 +85,14 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
   const displayError = errorMsg || (status === "failed" ? liveProposal?.error : undefined);
 
   const handleConfirm = useCallback(async () => {
-    if (submittingRef.current || status !== "pending" || handoffBlocked) return;
+    if (submittingRef.current || status !== "pending" || handoffBlocked || leadModeInactive) return;
     submittingRef.current = true;
     setSubmitting("confirm");
     setErrorMsg(null);
     let settledOutOfPending = false;
     try {
       const res = await rpc.call("confirmCopilotProposal", {
+        locale,
         scopeKey: proposal.scopeKey,
         proposalId: proposal.proposalId,
       });
@@ -113,7 +115,7 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
         submittingRef.current = false;
       }
     }
-  }, [handoffBlocked, proposal.proposalId, proposal.scopeKey, rpc, status, statusQuery, tr]);
+  }, [handoffBlocked, leadModeInactive, locale, proposal.proposalId, proposal.scopeKey, rpc, status, statusQuery, tr]);
 
   const handleReject = useCallback(async () => {
     if (submittingRef.current || status !== "pending") return;
@@ -148,7 +150,7 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
   }, [proposal.proposalId, proposal.scopeKey, rpc, status, statusQuery, tr]);
 
   const isPending = status === "pending";
-  const confirmDisabled = Boolean(submitting) || !isPending || handoffBlocked;
+  const confirmDisabled = Boolean(submitting) || !isPending || handoffBlocked || leadModeInactive;
   const cancelDisabled = Boolean(submitting) || !isPending;
 
   return (
@@ -194,6 +196,12 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
       {handoffBlocked && (
         <div className="pe-proposal-notice pe-proposal-notice-warn" role="status">
           {tr("copilot.lead.handoffUnavailable")}
+        </div>
+      )}
+
+      {isPending && leadModeInactive && (
+        <div className="pe-proposal-notice pe-proposal-notice-warn" role="status">
+          {tr("copilot.lead.modeInactive")}
         </div>
       )}
 

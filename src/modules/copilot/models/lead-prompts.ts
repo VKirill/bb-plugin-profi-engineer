@@ -1,6 +1,6 @@
 import { escapeBoundaryTag } from "../../../event-parser.ts";
 import { LEAD_STAGES } from "./lead-state.ts";
-import type { CopilotRoute, LeadStage } from "./types.ts";
+import type { CopilotProposal, CopilotRoute, LeadStage } from "./types.ts";
 
 export interface LeadModeInstructionsInput {
   currentStage: LeadStage;
@@ -33,10 +33,38 @@ export function buildLeadModeInstructions({
     "- The owner talks ONLY with you in this right chat.",
     `- Lead the 6-step cycle: ${cycleLine}. Current stage: ${currentStage}. Completed stages: ${completedLine}.`,
     `- NEVER edit code or files yourself. For any work step, call \`profi_propose_launch\` with: \`route\` (${routesList}), target \`stage\`, a plain-language \`reason\`, and ${promptFieldHint}.`,
+    "- Precedence over `prompt-bridge`: in Lead mode, ALWAYS use `profi_propose_launch` instead of `profi_emit_card` with `kind=\"prompt-bridge\"` for executable steps so the owner confirms and tracks execution here. Only use `profi_emit_card` for non-execution helpers (`term-picker`, `style-gallery`, `visual-card`, `before-after`, `critic`) when genuinely needed before proposing a launch.",
     "- Every launch waits for the owner to click the confirmation button on the proposal card — never claim a step has already started before confirmation.",
     "- When a launched run returns, explain the outcome in plain words with 3 parts: what was done, what is unverified, and what decision is needed.",
     `- ${langRule}`,
   ].join("\n");
+}
+
+export function buildLiveLeadActivationMessage(input: LeadModeInstructionsInput): string {
+  const instructions = buildLeadModeInstructions(input);
+  if (input.locale === "ru") {
+    return [
+      "Смена режима «Рядом»: включён режим «Веду». С этого момента работай строго по инструкциям режима «Веду» ниже (для запуска рабочих шагов используй `profi_propose_launch` вместо `profi_emit_card` с `kind=\"prompt-bridge\"`).",
+      "Не вызывай инструменты и не создавай карточку сейчас — просто кратко подтверди переход одной строкой.",
+      "",
+      instructions,
+    ].join("\n");
+  }
+  return [
+    "Nearby mode update: Lead mode is now ACTIVE. From this turn onward, strictly follow the Lead mode instructions below (use `profi_propose_launch` instead of `profi_emit_card` with `kind=\"prompt-bridge\"` for executable steps).",
+    "Do not call tools or emit a card right now — simply confirm the switch in one short line.",
+    "",
+    instructions,
+  ].join("\n");
+}
+
+export function buildSelfNotice(proposal: CopilotProposal, locale: "en" | "ru"): string {
+  const confirmation =
+    locale === "ru"
+      ? `Владелец подтвердил шаг «${proposal.stage}» (ответить напрямую в этом чате). Продолжай.`
+      : `Owner confirmed the "${proposal.stage}" step (answer directly in this chat). Please proceed.`;
+  const task = escapeBoundaryTag(proposal.prompt || proposal.reason, "confirmed_task");
+  return `${confirmation}\n${proposal.id}\n<confirmed_task>\n${task}\n</confirmed_task>`;
 }
 
 export interface LeadSummaryPromptInput {

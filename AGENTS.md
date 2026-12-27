@@ -12,9 +12,9 @@ BB plugin («Профи Инженер», v1.3.5) providing a personal dialog, C
 - **Framework:** BB Plugin SDK (`@get-bb/plugin-sdk` 0.6.255; engines `bb >=0.51.0`, `bbPluginSdk >=0.6.216`), React 19 (`react-jsx`)
 - **Architecture:** Structured Modules — Technical Layers (gradual migration; see [`.ai-factory/ARCHITECTURE.md`](.ai-factory/ARCHITECTURE.md))
 - **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 39 RPC methods: 31 original + 8 Copilot); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 12 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`)
-- **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `glossary:v1`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`) + `0600` local fallback secret file
+- **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `glossary:v1`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*`, `copilot:shared-handoff:*`) + `0600` local fallback secret file
 - **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` & `aif-chat` (`handoffLaunchPlan`) plugin RPC
-- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test src/*.test.ts`, 63 tests: 30 in `src/profi.test.ts` + 33 in `src/copilot.test.ts`)
+- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test src/*.test.ts`, 161 tests: 30 in `src/profi.test.ts` + 131 in `src/copilot.test.ts`)
 
 ## Project Structure
 
@@ -44,7 +44,7 @@ bb-plugin-profi-engineer/
 │   ├── glossary.tsx                # ProfiGlossaryTab UI (mastery toggles & search)
 │   ├── settings.tsx                # Lazy-loaded ProfiSettingsSection UI
 │   ├── profi.test.ts               # 30 unit & server.ts integration tests
-│   ├── copilot.test.ts             # 33 unit & integration tests (background-workers, companion, Copilot Watch/Lead)
+│   ├── copilot.test.ts             # 131 unit & integration tests (background-workers, companion, Copilot Watch/Lead)
 │   └── modules/                    # Target Structured Modules feature directories
 │       ├── background-workers/     # Shared hidden worker runner (timeout, cancellation, token invalidation, guaranteed thread cleanup)
 │       ├── companion/              # Main-thread reader, companion repository & lifecycle, bb.agents.configure routing, SidebarHeaderBar UI
@@ -64,7 +64,7 @@ bb-plugin-profi-engineer/
 | `app.tsx` | Registers BB slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`) and hosts the 4-tab sidebar (`Chat`, `Prompts`, `Roles`, `Glossary`), Copilot mode/progress UI, and live voice call UI |
 | `src/contract.ts` & `src/client-contract.ts` | Server Zod RPC contract (39 methods) and zero-Zod browser read contract (12 queries) with matching BB cache tags |
 | `src/modules/` | Feature modules (`background-workers`, `companion`, `composer-bridge`, `copilot`, `i18n`, `prompts`, `session-brief`) exposing public APIs via `index.ts` |
-| `src/profi.test.ts` & `src/copilot.test.ts` | 63 unit and `server.ts` integration tests covering contracts, safety guards, live draft state, composer bridge, i18n, role similarity, prompts, ownership, background workers, companion lifecycle, and Copilot Watch/Lead |
+| `src/profi.test.ts` & `src/copilot.test.ts` | 161 unit and `server.ts` integration tests covering contracts, safety guards, live draft state, composer bridge, i18n, role similarity, prompts, ownership, background workers, companion lifecycle, and Copilot Watch/Lead |
 | `package.json` | Manifest (`bb.server`, `bb.app`, `bb.skills`), marketplace metadata, engines, dependencies, and verification scripts |
 
 ## Documentation
