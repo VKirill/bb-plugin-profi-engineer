@@ -15,6 +15,7 @@ export const BRIEF_SCOUT_TITLE_PREFIX = "🧭 Бриф · ";
 export const RUBRIC_SCOUT_TITLE_PREFIX = "📐 Рубрика · ";
 export const WATCH_WORKER_TITLE_PREFIX = "👁️ Watch · ";
 export const LEAD_SUMMARY_WORKER_TITLE_PREFIX = "📋 Итог · ";
+export const PROMPT_AUTOFILL_WORKER_TITLE_PREFIX = "✨ Промпт · ";
 
 export interface StoredHistoryEntry {
   id: string;
@@ -134,6 +135,7 @@ export function isProfiWorkerRow(row: Record<string, unknown>, metadata?: Record
     title.startsWith(RUBRIC_SCOUT_TITLE_PREFIX) ||
     title.startsWith(WATCH_WORKER_TITLE_PREFIX) ||
     title.startsWith(LEAD_SUMMARY_WORKER_TITLE_PREFIX) ||
+    title.startsWith(PROMPT_AUTOFILL_WORKER_TITLE_PREFIX) ||
     title.startsWith("Lead · ")
   );
 }

@@ -4,10 +4,14 @@ export const PROMPTS_KEY = "prompts:v1";
 export const MAX_PROMPTS_ITEMS = 300;
 export const DEFAULT_PROMPT_CATEGORY = "Общее";
 
-const MAX_TITLE_LEN = 120;
-const MAX_CATEGORY_LEN = 48;
-const MAX_NOTE_LEN = 240;
-const MAX_PROMPT_LEN = 16_000;
+export const MAX_TITLE_LEN = 120;
+export const MAX_CATEGORY_LEN = 48;
+export const MAX_NOTE_LEN = 240;
+export const MAX_PROMPT_LEN = 16_000;
+
+const TEMP_TITLE_MAX_WORDS = 6;
+const TEMP_TITLE_MAX_LEN = 56;
+const DEFAULT_CATEGORY_KEYS = new Set(["общее", "general"]);
 
 export function normalizePromptKey(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
@@ -20,6 +24,58 @@ export function clampText(value: string | undefined | null, maxLen: number): str
 
 export function normalizePromptSource(raw: unknown): PromptSource {
   return raw === "agent" ? "agent" : "user";
+}
+
+export function isDefaultPromptCategory(category: string | undefined | null): boolean {
+  const key = normalizePromptKey(category ?? "");
+  return !key || DEFAULT_CATEGORY_KEYS.has(key);
+}
+
+/**
+ * Derives a short readable temporary title from the first words of the prompt text.
+ */
+export function deriveTemporaryPromptTitle(prompt: string): string {
+  const cleaned = prompt
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/^[#>*\-\s]+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "Промпт";
+
+  const words = cleaned.split(" ").filter(Boolean);
+  let candidate = "";
+  let truncated = false;
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (i >= TEMP_TITLE_MAX_WORDS) {
+      truncated = true;
+      break;
+    }
+    const next = candidate ? `${candidate} ${word}` : word;
+    if (next.length > TEMP_TITLE_MAX_LEN) {
+      if (!candidate) {
+        candidate = word.slice(0, TEMP_TITLE_MAX_LEN).trimEnd();
+      }
+      truncated = true;
+      break;
+    }
+    candidate = next;
+  }
+
+  candidate = candidate.replace(/[,:;.\-–—!?]+$/, "").trim() || cleaned.slice(0, TEMP_TITLE_MAX_LEN).trim();
+  const withEllipsis = truncated ? `${candidate}…` : candidate;
+  return clampText(withEllipsis, MAX_TITLE_LEN) || "Промпт";
+}
+
+export function canAutofillPrompt(
+  item: Pick<StoredPromptItem, "titleIsTemporary" | "categoryIsDefault" | "category" | "note">,
+): boolean {
+  return Boolean(
+    item.titleIsTemporary ||
+      item.categoryIsDefault ||
+      isDefaultPromptCategory(item.category) ||
+      !item.note?.trim(),
+  );
 }
 
 export function normalizeStoredPrompt(raw: unknown): StoredPromptItem | null {
@@ -40,6 +96,10 @@ export function normalizeStoredPrompt(raw: unknown): StoredPromptItem | null {
     typeof obj.usedCount === "number" && Number.isFinite(obj.usedCount) && obj.usedCount >= 0
       ? Math.floor(obj.usedCount)
       : 0;
+  const titleIsTemporary = obj.titleIsTemporary === true;
+  const categoryIsDefault = obj.categoryIsDefault === true && isDefaultPromptCategory(category);
+  // Never restore stale "pending" from disk so plugin reload cannot leave permanent "Filling…" spinners.
+  const autofillStatus = obj.autofillStatus === "failed" ? "failed" : undefined;
   const now = Date.now();
   const createdAt =
     typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : now;
@@ -55,6 +115,9 @@ export function normalizeStoredPrompt(raw: unknown): StoredPromptItem | null {
     pinned,
     source,
     usedCount,
+    ...(titleIsTemporary ? { titleIsTemporary: true } : {}),
+    ...(categoryIsDefault ? { categoryIsDefault: true } : {}),
+    ...(autofillStatus ? { autofillStatus } : {}),
     createdAt,
     updatedAt,
   };
@@ -86,12 +149,11 @@ export function upsertPromptInList(
   input: SavePromptInput,
   opts: { now: number; createId: () => string },
 ): { items: StoredPromptItem[]; saved: StoredPromptItem; created: boolean } {
-  const title = clampText(input.title, MAX_TITLE_LEN);
   const prompt = clampText(input.prompt, MAX_PROMPT_LEN);
-  if (!title) throw new Error("Prompt title is required.");
   if (!prompt) throw new Error("Prompt text is required.");
 
-  const category = clampText(input.category, MAX_CATEGORY_LEN) || DEFAULT_PROMPT_CATEGORY;
+  const rawTitle = clampText(input.title, MAX_TITLE_LEN);
+  const rawCategory = clampText(input.category, MAX_CATEGORY_LEN);
   const note = clampText(input.note, MAX_NOTE_LEN);
   const list = [...existing];
 
@@ -100,26 +162,60 @@ export function upsertPromptInList(
 
   // When agent saves without explicit ID, update existing prompt with the exact same normalized title
   // so repeated agent suggestions stay deduplicated.
-  if (idx < 0 && !targetId && input.source === "agent") {
-    const key = normalizePromptKey(title);
+  if (idx < 0 && !targetId && input.source === "agent" && rawTitle) {
+    const key = normalizePromptKey(rawTitle);
     idx = list.findIndex((it) => normalizePromptKey(it.title) === key);
   }
 
   if (idx >= 0) {
-    const prev = list[idx];
+    const prev = list[idx]!;
+    let nextTitle: string;
+    let nextTitleIsTemporary: boolean;
+    if (input.title === undefined) {
+      nextTitle = prev.title;
+      nextTitleIsTemporary = Boolean(prev.titleIsTemporary);
+    } else if (!rawTitle) {
+      nextTitle = deriveTemporaryPromptTitle(prompt);
+      nextTitleIsTemporary = true;
+    } else if (prev.titleIsTemporary && rawTitle === prev.title) {
+      nextTitle = rawTitle;
+      nextTitleIsTemporary = true;
+    } else {
+      nextTitle = rawTitle;
+      nextTitleIsTemporary = false;
+    }
+
+    let nextCategory: string;
+    let nextCategoryIsDefault: boolean;
+    if (input.category === undefined) {
+      nextCategory = prev.category;
+      nextCategoryIsDefault = Boolean(prev.categoryIsDefault);
+    } else if (!rawCategory) {
+      nextCategory = DEFAULT_PROMPT_CATEGORY;
+      nextCategoryIsDefault = true;
+    } else if (prev.categoryIsDefault && rawCategory === prev.category && isDefaultPromptCategory(rawCategory)) {
+      nextCategory = rawCategory;
+      nextCategoryIsDefault = true;
+    } else {
+      nextCategory = rawCategory;
+      nextCategoryIsDefault = false;
+    }
+
+    const nextNote = input.note !== undefined ? note : prev.note ?? "";
     const updated: StoredPromptItem = {
-      ...prev,
-      title,
+      id: prev.id,
+      title: nextTitle,
       prompt,
-      category: input.category !== undefined ? category : prev.category,
-      ...(input.note !== undefined ? (note ? { note } : {}) : prev.note ? { note: prev.note } : {}),
+      category: nextCategory,
+      ...(nextNote ? { note: nextNote } : {}),
       pinned: input.pinned !== undefined ? input.pinned : prev.pinned,
       source: input.source ?? prev.source,
+      usedCount: prev.usedCount,
+      ...(nextTitleIsTemporary ? { titleIsTemporary: true } : {}),
+      ...(nextCategoryIsDefault ? { categoryIsDefault: true } : {}),
+      createdAt: prev.createdAt,
       updatedAt: opts.now,
     };
-    if (input.note !== undefined && !note) {
-      delete updated.note;
-    }
     list[idx] = updated;
     return {
       items: sortPrompts(list).slice(0, MAX_PROMPTS_ITEMS),
@@ -127,6 +223,11 @@ export function upsertPromptInList(
       created: false,
     };
   }
+
+  const titleIsTemporary = !rawTitle;
+  const title = rawTitle || deriveTemporaryPromptTitle(prompt);
+  const categoryIsDefault = !rawCategory;
+  const category = rawCategory || DEFAULT_PROMPT_CATEGORY;
 
   const createdItem: StoredPromptItem = {
     id: targetId || opts.createId(),
@@ -137,6 +238,8 @@ export function upsertPromptInList(
     pinned: input.pinned === true,
     source: normalizePromptSource(input.source),
     usedCount: 0,
+    ...(titleIsTemporary ? { titleIsTemporary: true } : {}),
+    ...(categoryIsDefault ? { categoryIsDefault: true } : {}),
     createdAt: opts.now,
     updatedAt: opts.now,
   };

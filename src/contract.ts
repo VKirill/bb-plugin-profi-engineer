@@ -77,6 +77,9 @@ const storedPromptItemSchema = z.object({
   pinned: z.boolean(),
   source: z.enum(["user", "agent"]),
   usedCount: z.number(),
+  titleIsTemporary: z.boolean().optional(),
+  categoryIsDefault: z.boolean().optional(),
+  autofillStatus: z.enum(["pending", "failed"]).optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -562,16 +565,30 @@ export const rpcContract = defineRpcContract({
   savePrompt: {
     input: z.object({
       id: z.string().min(1).optional(),
-      title: z.string().min(1),
+      title: z.string().optional(),
       prompt: z.string().min(1),
       category: z.string().optional(),
       note: z.string().optional(),
       pinned: z.boolean().optional(),
       source: z.enum(["user", "agent"]).optional(),
+      autoFill: z.boolean().optional(),
+      projectId: z.string().optional(),
     }),
     output: z.object({
       item: storedPromptItemSchema,
       created: z.boolean(),
+    }),
+  },
+  autofillPrompt: {
+    input: z.object({
+      id: z.string().min(1),
+      projectId: z.string().optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      started: z.boolean(),
+      reason: z.enum(["not-found", "nothing-to-fill", "no-fast-model", "no-project"]).optional(),
+      item: storedPromptItemSchema.optional(),
     }),
   },
   deletePrompt: {

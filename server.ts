@@ -53,8 +53,13 @@ import { createAifChatGateway } from "./src/modules/copilot/server/repositories/
 import { createCopilotRepository } from "./src/modules/copilot/server/repositories/copilot-repository.ts";
 import { createLeadOrchestratorService } from "./src/modules/copilot/server/services/lead-orchestrator-service.ts";
 import { createWatchObserverService } from "./src/modules/copilot/server/services/watch-observer-service.ts";
-import { filterPrompts } from "./src/modules/prompts/index.ts";
-import { createPromptsRepository } from "./src/modules/prompts/server/repositories/prompts-repository.ts";
+import {
+  PROMPT_AUTOFILL_ROLE,
+  buildPromptAutofillInstructions,
+  createPromptAutofillService,
+  createPromptsRepository,
+  filterPrompts,
+} from "./src/modules/prompts/index.ts";
 import {
   buildClassifierPrompt,
   buildRubricEnrichmentPrompt,
@@ -186,6 +191,13 @@ export default async function plugin(bb: BbPluginApi) {
     mainThreadReader,
     getPrefs: () => readPrefs(),
   });
+  const promptAutofill = createPromptAutofillService({
+    bb,
+    promptsRepo,
+    workerRunner,
+    mainThreadReader,
+    getPrefs: () => readPrefs(),
+  });
   const leadOrchestrator = createLeadOrchestratorService({
     bb,
     copilotRepo,
@@ -209,6 +221,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.onDispose(() => {
     bb.log.debug("[server] Disposing unified background worker runner");
+    promptAutofill.dispose();
     workerRunner.dispose();
     inFlightBriefScopes.clear();
   });
@@ -2069,6 +2082,11 @@ export default async function plugin(bb: BbPluginApi) {
           tools: [],
           skills: [],
         }),
+        [PROMPT_AUTOFILL_ROLE]: () => ({
+          instructions: buildPromptAutofillInstructions(),
+          tools: [],
+          skills: [],
+        }),
       },
     }),
   );
@@ -2571,14 +2589,71 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     listPrompts: async () => ({
-      items: await promptsRepo.list(),
+      items: promptAutofill.decorateList(await promptsRepo.list()),
     }),
 
-    savePrompt: async (input) => promptsRepo.save(input),
+    savePrompt: async (input) => {
+      const { item, created, prev } = await promptsRepo.save(input);
+      const isAgent = input.source === "agent";
+      const allowAutoFill = !isAgent && input.autoFill !== false;
+      const needsAutoFillOnCreate = Boolean(
+        item.titleIsTemporary || item.categoryIsDefault || !item.note?.trim(),
+      );
 
-    deletePrompt: async ({ id }) => ({
-      ok: await promptsRepo.remove(id),
-    }),
+      if (created) {
+        if (allowAutoFill && needsAutoFillOnCreate) {
+          const trigger = await promptAutofill.triggerAutofill(item.id, {
+            mode: "create",
+            projectId: input.projectId,
+          });
+          return {
+            item: trigger.item ?? promptAutofill.decorateItem(item),
+            created,
+          };
+        }
+      } else {
+        const promptChanged = Boolean(prev && prev.prompt !== item.prompt);
+        const wasPending = promptAutofill.isPending(item.id);
+        const clearedTitle =
+          input.title !== undefined && !input.title.trim() && item.titleIsTemporary === true;
+        const explicitManualAutofill = input.autoFill === true;
+
+        if (!needsAutoFillOnCreate && !explicitManualAutofill) {
+          if (wasPending) {
+            promptAutofill.cancel(item.id, "manual-filled");
+          }
+        } else if (explicitManualAutofill || clearedTitle || (wasPending && promptChanged)) {
+          if (wasPending) {
+            promptAutofill.cancel(item.id, promptChanged ? "prompt-changed" : "retriggered");
+          }
+          if (allowAutoFill) {
+            const trigger = await promptAutofill.triggerAutofill(item.id, {
+              mode: explicitManualAutofill ? "manual" : "create",
+              projectId: input.projectId,
+            });
+            return {
+              item: trigger.item ?? promptAutofill.decorateItem(item),
+              created,
+            };
+          }
+        }
+      }
+
+      return {
+        item: promptAutofill.decorateItem(item),
+        created,
+      };
+    },
+
+    autofillPrompt: async ({ id, projectId }) =>
+      promptAutofill.triggerAutofill(id, { mode: "manual", projectId }),
+
+    deletePrompt: async ({ id }) => {
+      promptAutofill.cancel(id, "deleted");
+      return {
+        ok: await promptsRepo.remove(id),
+      };
+    },
 
     togglePromptPinned: async ({ id, pinned }) => ({
       ok: await promptsRepo.togglePinned(id, pinned),

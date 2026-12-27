@@ -2535,6 +2535,21 @@
   background: rgba(56, 189, 248, 0.14);
 }
 
+.pe-prompt-filling-chip {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.16);
+  color: rgb(165, 180, 252);
+  white-space: nowrap;
+}
+
+.pe-prompt-autofill-btn {
+  min-height: 30px;
+  font-size: 11.5px;
+  padding: 4px 9px;
+}
+
 .pe-prompt-preview {
   font-size: 12.5px;
   line-height: 1.45;

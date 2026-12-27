@@ -3,11 +3,17 @@ import { experimental_useRpcQuery, useRpc, type PluginComposerApi } from "@get-b
 import { clientReadContract } from "../../../client-contract";
 import type { rpcContract } from "../../../contract";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
-import { DEFAULT_PROMPT_CATEGORY, filterPrompts } from "../models/normalize";
+import {
+  DEFAULT_PROMPT_CATEGORY,
+  canAutofillPrompt,
+  filterPrompts,
+  isDefaultPromptCategory,
+} from "../models/normalize";
 import type { StoredPromptItem } from "../models/types";
 
 interface PromptsLibraryTabProps {
   mainComposer: PluginComposerApi | null;
+  projectId?: string | null;
   hasActiveCompanion: boolean;
   onSendToProfi: (promptText: string, opts: { fresh: boolean }) => Promise<void>;
   onError?: (msg: string) => void;
@@ -20,6 +26,10 @@ interface PromptDraftForm {
   prompt: string;
   note: string;
   pinned: boolean;
+  titleIsTemporary?: boolean;
+  categoryIsDefault?: boolean;
+  initialTitle?: string;
+  initialCategory?: string;
 }
 
 const EMPTY_FORM: PromptDraftForm = {
@@ -381,42 +391,132 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
     setForm({
       id: item.id,
       title: item.title,
-      category: item.category,
+      category: item.categoryIsDefault ? "" : item.category,
       prompt: item.prompt,
       note: item.note ?? "",
       pinned: item.pinned,
+      titleIsTemporary: item.titleIsTemporary,
+      categoryIsDefault: item.categoryIsDefault,
+      initialTitle: item.title,
+      initialCategory: item.categoryIsDefault ? "" : item.category,
     });
     setFormOpen(true);
   }, []);
 
+  const buildSavePayload = useCallback(
+    (autoFillOverride?: boolean) => {
+      const prompt = form.prompt.trim();
+      const title = form.title.trim();
+      const category = form.category.trim();
+      const note = form.note.trim();
+      const payload: Parameters<typeof rpc.call<"savePrompt">>[1] = {
+        ...(form.id ? { id: form.id } : {}),
+        prompt,
+        pinned: form.pinned,
+        source: "user",
+        ...(props.projectId ? { projectId: props.projectId } : {}),
+        ...(autoFillOverride !== undefined ? { autoFill: autoFillOverride } : {}),
+      };
+      if (form.id) {
+        // On edit, pass title/category/note explicitly; cleared fields become temporary/default again.
+        payload.title = title;
+        payload.category = category;
+        payload.note = note;
+      } else {
+        if (title) payload.title = title;
+        if (category) payload.category = category;
+        if (note) payload.note = note;
+      }
+      return payload;
+    },
+    [form, props.projectId, rpc],
+  );
+
   const handleSaveForm = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      const title = form.title.trim();
       const prompt = form.prompt.trim();
-      if (!title || !prompt || saving) return;
+      if (!prompt || saving) return;
       setSaving(true);
       try {
-        await rpc.call("savePrompt", {
-          ...(form.id ? { id: form.id } : {}),
-          title,
-          prompt,
-          category: form.category.trim() || defaultCategory,
-          note: form.note.trim(),
-          pinned: form.pinned,
-          source: "user",
-        });
+        const res = await rpc.call("savePrompt", buildSavePayload());
         setForm(EMPTY_FORM);
         setFormOpen(false);
-        showToast(form.id ? tr("promptsUpdatedToast", { title }) : tr("promptsSavedToast", { title }));
+        const savedTitle = res.item.title;
+        showToast(
+          form.id
+            ? tr("promptsUpdatedToast", { title: savedTitle })
+            : tr("promptsSavedToast", { title: savedTitle }),
+        );
       } catch (err) {
         props.onError?.(err instanceof Error ? err.message : String(err));
       } finally {
         setSaving(false);
       }
     },
-    [defaultCategory, form, props, rpc, saving, showToast, tr],
+    [buildSavePayload, form.id, form.prompt, props, rpc, saving, showToast, tr],
   );
+
+  const handleAutofillCard = useCallback(
+    async (item: StoredPromptItem) => {
+      if (item.autofillStatus === "pending") return;
+      try {
+        const res = await rpc.call("autofillPrompt", {
+          id: item.id,
+          ...(props.projectId ? { projectId: props.projectId } : {}),
+        });
+        if (!res.started) {
+          if (res.reason === "no-fast-model") {
+            showToast(tr("promptsAutofillNoModelToast"));
+          } else if (res.reason === "nothing-to-fill") {
+            showToast(tr("promptsAutofillNothingToast"));
+          }
+        }
+      } catch (err) {
+        props.onError?.(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [props, rpc, showToast, tr],
+  );
+
+  const handleAutofillInEditForm = useCallback(async () => {
+    const prompt = form.prompt.trim();
+    if (!form.id || !prompt || saving) return;
+    setSaving(true);
+    try {
+      const saved = await rpc.call("savePrompt", buildSavePayload(false));
+      const res = await rpc.call("autofillPrompt", {
+        id: saved.item.id,
+        ...(props.projectId ? { projectId: props.projectId } : {}),
+      });
+      setForm(EMPTY_FORM);
+      setFormOpen(false);
+      if (!res.started) {
+        if (res.reason === "no-fast-model") {
+          showToast(tr("promptsAutofillNoModelToast"));
+        } else if (res.reason === "nothing-to-fill") {
+          showToast(tr("promptsAutofillNothingToast"));
+        }
+      }
+    } catch (err) {
+      props.onError?.(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  }, [buildSavePayload, form.id, form.prompt, props, rpc, saving, showToast, tr]);
+
+  const canAutofillEditForm = useMemo(() => {
+    if (!form.id || !form.prompt.trim()) return false;
+    const titleBlankOrTemp =
+      !form.title.trim() ||
+      (Boolean(form.titleIsTemporary) && form.title.trim() === (form.initialTitle ?? ""));
+    const catBlankOrDefault =
+      !form.category.trim() ||
+      Boolean(form.categoryIsDefault) ||
+      isDefaultPromptCategory(form.category);
+    const noteBlank = !form.note.trim();
+    return titleBlankOrTemp || catBlankOrDefault || noteBlank;
+  }, [form]);
 
   const handleInsertLeft = useCallback(
     async (item: StoredPromptItem) => {
@@ -519,6 +619,14 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
 
         {formOpen && (
           <form className="pe-prompts-form" onSubmit={(e) => void handleSaveForm(e)}>
+            <textarea
+              className="pe-textarea pe-prompts-textarea"
+              rows={4}
+              placeholder={tr("promptsBodyPlaceholder")}
+              value={form.prompt}
+              onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
+              required
+            />
             <div className="pe-prompts-form-row">
               <input
                 type="text"
@@ -526,7 +634,6 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                 placeholder={tr("promptsTitlePlaceholder")}
                 value={form.title}
                 onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
-                required
               />
               <input
                 type="text"
@@ -536,14 +643,6 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                 onChange={(e) => setForm((f) => ({ ...f, category: e.target.value }))}
               />
             </div>
-            <textarea
-              className="pe-textarea pe-prompts-textarea"
-              rows={4}
-              placeholder={tr("promptsBodyPlaceholder")}
-              value={form.prompt}
-              onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
-              required
-            />
             <input
               type="text"
               className="pe-input"
@@ -561,6 +660,17 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                 <span>{tr("promptsPinLabel")}</span>
               </label>
               <div className="pe-prompts-form-btns">
+                {form.id && canAutofillEditForm && (
+                  <button
+                    type="button"
+                    className="pe-btn-secondary pe-prompt-autofill-btn"
+                    disabled={saving}
+                    title={tr("promptsAutofillBtnTitle")}
+                    onClick={() => void handleAutofillInEditForm()}
+                  >
+                    ✨ {tr("promptsAutofillBtn")}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="pe-btn-secondary"
@@ -574,7 +684,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                 <button
                   type="submit"
                   className="pe-btn-primary"
-                  disabled={saving || !form.title.trim() || !form.prompt.trim()}
+                  disabled={saving || !form.prompt.trim()}
                 >
                   {saving ? tr("rolesAddBusy") : form.id ? tr("promptsUpdateSubmit") : tr("promptsSaveSubmit")}
                 </button>
@@ -651,6 +761,9 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                     <span className="pe-glossary-term">{item.title}</span>
                   </div>
                   <div className="pe-glossary-meta">
+                    {item.autofillStatus === "pending" && (
+                      <span className="pe-prompt-filling-chip">{tr("promptsFillingBadge")}</span>
+                    )}
                     <span className="pe-domain-chip">{item.category}</span>
                     {item.source === "agent" && (
                       <span className="pe-prompt-agent-chip" title={tr("promptsAgentBadgeTitle")}>
@@ -712,6 +825,17 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                     onSendFresh={() => void handleSendProfi(item, true)}
                     onCopy={() => void handleCopyPrompt(item)}
                   />
+                  {item.autofillStatus !== "pending" &&
+                    (item.autofillStatus === "failed" || canAutofillPrompt(item)) && (
+                      <button
+                        type="button"
+                        className="pe-btn-secondary pe-prompt-autofill-btn"
+                        title={tr("promptsAutofillBtnTitle")}
+                        onClick={() => void handleAutofillCard(item)}
+                      >
+                        ✨ {tr("promptsAutofillBtn")}
+                      </button>
+                    )}
                 </div>
               </div>
             );

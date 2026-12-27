@@ -755,6 +755,7 @@ function ProfiEngineerSidebar(props: {
         <div className="pe-chat-body">
           <PromptsLibraryTab
             mainComposer={mainComposer}
+            projectId={props.projectId}
             hasActiveCompanion={Boolean(companionId)}
             onSendToProfi={async (promptText, opts) => {
               await launchCompanionFromChip(promptText, opts);
