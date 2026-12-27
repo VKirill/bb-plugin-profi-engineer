@@ -71,16 +71,6 @@
 .pe-seg-tab-label {
   order: 1;
 }
-.pe-seg-tab-count {
-  order: 2;
-  font-size: 11px;
-  font-weight: 700;
-  opacity: 0.78;
-}
-.pe-seg-tab-count::before {
-  content: "· ";
-  opacity: 0.65;
-}
 .pe-seg-tab:hover {
   opacity: 1;
 }
@@ -2407,19 +2397,6 @@
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  .pe-seg-tab-count {
-    font-size: 10px;
-    line-height: 1.25;
-    padding: 0 4px;
-    border-radius: 999px;
-    background: rgba(128, 128, 128, 0.22);
-    opacity: 0.9;
-  }
-
-  .pe-seg-tab-count::before {
-    content: none;
   }
 
   .pe-quick-bar {

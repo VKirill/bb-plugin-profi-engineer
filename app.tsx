@@ -135,21 +135,6 @@ function ProfiEngineerSidebar(props: {
     method: "getPrefs",
     input: {},
   });
-  const glossaryQuery = experimental_useRpcQuery({
-    contract: clientReadContract,
-    method: "listGlossary",
-    input: {},
-  });
-  const rolesQuery = experimental_useRpcQuery({
-    contract: clientReadContract,
-    method: "listRoles",
-    input: {},
-  });
-  const promptsQuery = experimental_useRpcQuery({
-    contract: clientReadContract,
-    method: "listPrompts",
-    input: {},
-  });
 
   // Optimistic local override + synchronous sessionStorage fallback for 0ms first frame (zero spinner).
   const [localOverride, setLocalOverride] = useState<{ scopeKey: string; threadId: string | null } | null>(null);
@@ -164,9 +149,6 @@ function ProfiEngineerSidebar(props: {
   const [historyOpen, setHistoryOpen] = useState(false);
 
   const historyItems = historyQuery.data?.items ?? [];
-  const glossaryCount = glossaryQuery.data?.items?.length ?? 0;
-  const rolesCount = rolesQuery.data?.items?.length ?? 0;
-  const promptsCount = promptsQuery.data?.items?.length ?? 0;
 
   const companionId = useMemo(() => {
     if (localOverride && localOverride.scopeKey === scopeKey) {
@@ -639,9 +621,6 @@ function ProfiEngineerSidebar(props: {
         icon={<ProfiEngineerIcon className="pe-topbar-icon" />}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
-        promptsCount={promptsCount}
-        rolesCount={rolesCount}
-        glossaryCount={glossaryCount}
         isCallOpen={isCallOpen}
         onToggleCall={() => void toggleCall()}
         historyOpen={historyOpen}

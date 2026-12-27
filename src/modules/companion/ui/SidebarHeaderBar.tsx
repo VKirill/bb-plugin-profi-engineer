@@ -8,9 +8,6 @@ export interface SidebarHeaderBarProps {
   icon: ReactNode;
   activeTab: SidebarTabId;
   onSelectTab: (tab: SidebarTabId) => void;
-  promptsCount: number;
-  rolesCount: number;
-  glossaryCount: number;
   isCallOpen: boolean;
   onToggleCall: () => void;
   historyOpen: boolean;
@@ -46,9 +43,6 @@ export function SidebarHeaderBar({
   icon,
   activeTab,
   onSelectTab,
-  promptsCount,
-  rolesCount,
-  glossaryCount,
   isCallOpen,
   onToggleCall,
   historyOpen,
@@ -91,7 +85,6 @@ export function SidebarHeaderBar({
             >
               <span className="pe-seg-tab-head">
                 <span className="pe-seg-tab-icon" aria-hidden="true">⭐</span>
-                {promptsCount > 0 && <span className="pe-seg-tab-count">{promptsCount}</span>}
               </span>
               <span className="pe-seg-tab-label">{tr("tabPrompts")}</span>
             </button>
@@ -104,7 +97,6 @@ export function SidebarHeaderBar({
             >
               <span className="pe-seg-tab-head">
                 <span className="pe-seg-tab-icon" aria-hidden="true">🎭</span>
-                {rolesCount > 0 && <span className="pe-seg-tab-count">{rolesCount}</span>}
               </span>
               <span className="pe-seg-tab-label">{tr("tabRoles")}</span>
             </button>
@@ -117,7 +109,6 @@ export function SidebarHeaderBar({
             >
               <span className="pe-seg-tab-head">
                 <span className="pe-seg-tab-icon" aria-hidden="true">📚</span>
-                {glossaryCount > 0 && <span className="pe-seg-tab-count">{glossaryCount}</span>}
               </span>
               <span className="pe-seg-tab-label">{tr("tabGlossary")}</span>
             </button>

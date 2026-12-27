@@ -2,6 +2,11 @@
 
 All notable changes to `bb-plugin-profi-engineer` are documented in this file.
 
+## [1.4.1] - 2026-12-27
+
+### Changed
+- Removed numeric count badges from the top sidebar tabs (`Prompts`, `Roles`, `Glossary`) and dropped the three eager background count queries from the header shell.
+
 ## [1.4.0] - 2026-12-27
 
 ### Added
