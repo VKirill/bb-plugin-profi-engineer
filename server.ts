@@ -48,6 +48,7 @@ import {
   buildLeadModeInstructions,
   buildWatchWorkerInstructions,
   createCopilotModeService,
+  stripPrivateWatchState,
 } from "./src/modules/copilot/index.ts";
 import { createAifChatGateway } from "./src/modules/copilot/server/repositories/aif-chat-gateway.ts";
 import { createCopilotRepository } from "./src/modules/copilot/server/repositories/copilot-repository.ts";
@@ -2174,11 +2175,23 @@ export default async function plugin(bb: BbPluginApi) {
 
     listCompanions: (input) => companionLifecycle.listCompanions(input),
 
-    selectCompanion: (input) => companionLifecycle.selectCompanion(input),
+    selectCompanion: async (input) => {
+      const res = await companionLifecycle.selectCompanion(input);
+      void watchObserver.onCompanionChanged(input.scopeKey);
+      return res;
+    },
 
-    startCompanion: (input) => companionLifecycle.startCompanion(input),
+    startCompanion: async (input) => {
+      const res = await companionLifecycle.startCompanion(input);
+      void watchObserver.onCompanionChanged(input.scopeKey);
+      return res;
+    },
 
-    resetCompanion: (input) => companionLifecycle.resetCompanion(input),
+    resetCompanion: async (input) => {
+      const res = await companionLifecycle.resetCompanion(input);
+      void watchObserver.onCompanionChanged(input.scopeKey);
+      return res;
+    },
 
     syncMainDraft: async ({ companionThreadId, mainDraftText }) => {
       try {
@@ -2673,21 +2686,27 @@ export default async function plugin(bb: BbPluginApi) {
       ok: await promptsRepo.recordUse(id),
     }),
 
-    getCopilotState: ({ scopeKey }) => leadOrchestrator.getStateWithAvailability(scopeKey),
+    getCopilotState: async ({ scopeKey }) =>
+      stripPrivateWatchState(await leadOrchestrator.getStateWithAvailability(scopeKey)),
 
-    setCopilotMode: copilotModeService.setMode,
+    setCopilotMode: async (input) =>
+      stripPrivateWatchState(await copilotModeService.setMode(input)),
 
-    dismissCopilotHint: ({ scopeKey, hintId }) => copilotRepo.dismissHint(scopeKey, hintId),
+    dismissCopilotHint: async ({ scopeKey, hintId }) =>
+      stripPrivateWatchState(await copilotRepo.dismissHint(scopeKey, hintId)),
 
-    checkCopilotDraft: ({ scopeKey, mainThreadId, draftText, locale }) =>
-      watchObserver.checkDraft({ scopeKey, mainThreadId, draftText, locale }),
+    checkCopilotDraft: async ({ scopeKey, mainThreadId, draftText, locale }) => {
+      const res = await watchObserver.checkDraft({ scopeKey, mainThreadId, draftText, locale });
+      return { ...res, state: stripPrivateWatchState(res.state) };
+    },
 
     confirmCopilotProposal: leadOrchestrator.confirmProposal,
 
     rejectCopilotProposal: ({ scopeKey, proposalId }) =>
       leadOrchestrator.rejectProposal({ scopeKey, proposalId }),
 
-    setLeadStage: ({ scopeKey, stage }) => leadOrchestrator.setLeadStage({ scopeKey, stage }),
+    setLeadStage: async ({ scopeKey, stage }) =>
+      stripPrivateWatchState(await leadOrchestrator.setLeadStage({ scopeKey, stage })),
 
     getCopilotProposalStatus: ({ scopeKey, proposalId }) =>
       leadOrchestrator.getProposalStatus({ scopeKey, proposalId }),

@@ -65,13 +65,17 @@ export interface LeadCycleState {
   updatedAt: number;
 }
 
+export type WatchMessageSource = "owner" | "agent" | "system";
+
 export interface WatchPendingTurn {
   turnKey: string;
   ownerMessage: string;
+  messageSource?: WatchMessageSource;
+  ownerTruncated?: boolean;
   agentReply: string;
   replyTruncated?: boolean;
   turnStartedAt?: number;
-  replyCreatedAt?: number;
+  turnEndedAt?: number;
   capturedAt: number;
 }
 
@@ -84,6 +88,7 @@ export interface CopilotState {
   checking?: boolean;
   checkingSource?: CopilotHint["source"];
   watchPendingTurns?: WatchPendingTurn[];
+  watchPendingCount?: number;
   watchRelayedTurnKeys?: string[];
   watchEnabledAt?: number;
   leadCycle?: LeadCycleState;
@@ -118,4 +123,6 @@ export const COPILOT_MODE_PREFIX = "copilot:mode:";
 export const COPILOT_STATE_PREFIX = "copilot:state:";
 export const MAX_SEEN_HINT_FINGERPRINTS = 30;
 export const MAX_WATCH_PENDING_TURNS = 20;
+/** Keep pending queue well inside BB's 256 KB per-key KV value cap alongside proposals & metadata. */
+export const MAX_WATCH_PENDING_BYTES = 96 * 1024;
 export const MAX_WATCH_RELAYED_TURN_KEYS = 30;

@@ -1,5 +1,6 @@
 import {
   MAX_SEEN_HINT_FINGERPRINTS,
+  MAX_WATCH_PENDING_BYTES,
   MAX_WATCH_PENDING_TURNS,
   MAX_WATCH_RELAYED_TURN_KEYS,
   type CopilotHint,
@@ -12,6 +13,7 @@ import {
   type LeadCycleState,
   type LeadStage,
   type ObserverModelTriple,
+  type WatchMessageSource,
   type WatchPendingTurn,
   type WatchSilentReason,
   type WatchWorkerDecision,
@@ -210,6 +212,15 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
   };
 }
 
+const VALID_WATCH_SOURCES = new Set<WatchMessageSource>(["owner", "agent", "system"]);
+
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).length;
+  }
+  return text.length * 2;
+}
+
 function normalizeWatchPendingTurn(raw: unknown): WatchPendingTurn | null {
   const rec = asRecord(raw);
   if (!rec) return null;
@@ -217,16 +228,73 @@ function normalizeWatchPendingTurn(raw: unknown): WatchPendingTurn | null {
   const agentReply = typeof rec.agentReply === "string" ? rec.agentReply.trim() : "";
   const ownerMessage = typeof rec.ownerMessage === "string" ? rec.ownerMessage.trim() : "";
   if (!turnKey || !agentReply) return null;
+  const messageSource =
+    typeof rec.messageSource === "string" && VALID_WATCH_SOURCES.has(rec.messageSource as WatchMessageSource)
+      ? (rec.messageSource as WatchMessageSource)
+      : undefined;
   const turnStartedAt = asFiniteNumber(rec.turnStartedAt, 0);
-  const replyCreatedAt = asFiniteNumber(rec.replyCreatedAt, 0);
+  const turnEndedAt = asFiniteNumber(rec.turnEndedAt ?? rec.replyCreatedAt, 0);
   return {
     turnKey,
     ownerMessage,
+    ...(messageSource ? { messageSource } : {}),
+    ...(rec.ownerTruncated === true ? { ownerTruncated: true } : {}),
     agentReply,
     ...(rec.replyTruncated === true ? { replyTruncated: true } : {}),
     ...(turnStartedAt > 0 ? { turnStartedAt } : {}),
-    ...(replyCreatedAt > 0 ? { replyCreatedAt } : {}),
+    ...(turnEndedAt > 0 ? { turnEndedAt } : {}),
     capturedAt: asFiniteNumber(rec.capturedAt, 0),
+  };
+}
+
+/**
+ * Bounds accumulated pending Watch turns by BOTH item count (`MAX_WATCH_PENDING_TURNS`)
+ * and UTF-8 byte budget (`MAX_WATCH_PENDING_BYTES`, keeping KV entries safely below BB's 256 KB cap).
+ * Drops oldest turns first when the byte budget would be exceeded.
+ */
+export function boundWatchPendingTurns(
+  turns: readonly WatchPendingTurn[],
+  maxBytes = MAX_WATCH_PENDING_BYTES,
+): WatchPendingTurn[] {
+  const capped =
+    turns.length > MAX_WATCH_PENDING_TURNS
+      ? turns.slice(-MAX_WATCH_PENDING_TURNS)
+      : [...turns];
+  while (capped.length > 1 && utf8ByteLength(JSON.stringify(capped)) > maxBytes) {
+    capped.shift();
+  }
+  if (capped.length === 1 && utf8ByteLength(JSON.stringify(capped)) > maxBytes) {
+    const only = capped[0]!;
+    const budgetChars = Math.max(256, Math.floor((maxBytes - 512) / 4));
+    const replyBudget = Math.floor(budgetChars * 0.75);
+    const ownerBudget = Math.max(128, budgetChars - replyBudget);
+    capped[0] = {
+      ...only,
+      ownerMessage:
+        only.ownerMessage.length > ownerBudget
+          ? `${only.ownerMessage.slice(0, ownerBudget).trimEnd()}…`
+          : only.ownerMessage,
+      ...(only.ownerMessage.length > ownerBudget ? { ownerTruncated: true } : {}),
+      agentReply:
+        only.agentReply.length > replyBudget
+          ? `${only.agentReply.slice(0, replyBudget).trimEnd()}…`
+          : only.agentReply,
+      ...(only.agentReply.length > replyBudget ? { replyTruncated: true } : {}),
+    };
+  }
+  return capped;
+}
+
+/**
+ * Removes private queued turn texts before returning CopilotState over RPC to the UI,
+ * exposing only the safe `watchPendingCount` number when turns are queued.
+ */
+export function stripPrivateWatchState(state: CopilotState): CopilotState {
+  const pendingCount = state.watchPendingTurns?.length ?? 0;
+  const { watchPendingTurns: _drop, watchPendingCount: _oldCount, ...rest } = state;
+  return {
+    ...rest,
+    ...(pendingCount > 0 ? { watchPendingCount: pendingCount } : {}),
   };
 }
 
@@ -263,10 +331,7 @@ export function normalizeCopilotState(
       watchPendingTurns.push(norm);
     }
   }
-  const cappedPendingTurns =
-    watchPendingTurns.length > MAX_WATCH_PENDING_TURNS
-      ? watchPendingTurns.slice(-MAX_WATCH_PENDING_TURNS)
-      : watchPendingTurns;
+  const cappedPendingTurns = boundWatchPendingTurns(watchPendingTurns);
 
   const watchRelayedTurnKeys: string[] = [];
   if (Array.isArray(rec.watchRelayedTurnKeys)) {

@@ -2574,8 +2574,10 @@ test("regression (verify-watch-reload-checking): reload flushes a queued Watch r
     first.eventsByThread.thr_main = turn1Events;
     await first.emitEvent("thread.idle", { thread });
     await waitForCondition(async () =>
-      (((await first.getRpc().getCopilotState({ scopeKey })) as CopilotState).watchPendingTurns?.length ?? 0) === 1,
+      (((await first.getRpc().getCopilotState({ scopeKey })) as CopilotState).watchPendingCount ?? 0) === 1,
     );
+    const firstState = (await first.getRpc().getCopilotState({ scopeKey })) as CopilotState;
+    assert.equal(firstState.watchPendingTurns, undefined, "RPC state must never expose queued turn texts");
     assert.equal(first.sentCalls.length, 0, "busy companion must defer send");
   } finally {
     first.cleanup();
@@ -2595,6 +2597,7 @@ test("regression (verify-watch-reload-checking): reload flushes a queued Watch r
   await waitForCondition(() => next.sentCalls.length === 1);
   const restored = (await next.getRpc().getCopilotState({ scopeKey })) as CopilotState;
   assert.equal(restored.mode, "watch");
+  assert.equal(restored.watchPendingCount, undefined);
   assert.equal(restored.watchPendingTurns, undefined);
 
   await next.emitEvent("thread.idle", { thread });
