@@ -818,17 +818,18 @@ test("Watch mandate: max 1 message per left reply, signed prefix, loop-guard rel
       const stateAfterReload = (await reloadedRpc.getCopilotState({
         scopeKey: "thread:thr_left",
       })) as CopilotState;
-      assert.equal(stateAfterReload.watchMandate?.status, "active");
+      assert.equal(stateAfterReload.watchMandate?.status, "paused");
+      assert.equal(stateAfterReload.watchMandate?.pauseReason, "send_failed");
       assert.equal(stateAfterReload.watchMandate?.sentCount, 2);
 
-      // Retrying send for the SAME relayed left turn after reload MUST be rejected (zero duplicate!)
+      // Retrying send after send_failed + reload MUST be rejected (zero duplicate!)
       const retryAfterReload = await reloaded.callTool(
         "profi_send_to_left_thread",
         { message: "Повтор второй секции после перезагрузки" },
         compId,
       );
       assert.equal(retryAfterReload.isError, true);
-      assert.equal(retryAfterReload.data.error, "already_sent_for_turn");
+      assert.equal(retryAfterReload.data.error, "no_active_mandate");
       assert.equal(reloaded.sends.filter((s) => s.threadId === "thr_left").length, 0);
     } finally {
       reloaded.cleanup();
@@ -1758,5 +1759,394 @@ test("Watch mandate verify regressions: Stop-first race, fail-closed queue delet
     } finally {
       host.cleanup();
     }
+  }
+});
+
+// ── Test 10: Stall fix #1 — left thread.failed & manual stop (interrupted) ───
+
+test("Watch mandate stall #1: left thread.failed and manual stop (turn/completed interrupted) pause mandate and notify right chat once", async () => {
+  const host = createMandateHost();
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    const { companionThreadId: compId } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_left",
+      mainThreadId: "thr_left",
+      projectId: "proj_1",
+      prompt: "Init",
+    })) as { companionThreadId: string };
+    await rpc.setCopilotMode({
+      scopeKey: "thread:thr_left",
+      mode: "watch",
+      mainThreadId: "thr_left",
+    });
+
+    const startFresh = async () => {
+      await host.dispatch({
+        thread: host.threads[compId],
+        attempt: "start-turn",
+        initiator: "user",
+        senderThreadId: null,
+        origin: null,
+        originPluginId: null,
+        input: { blocks: [{ type: "text", text: "Доведи перевод до конца" }] },
+        queuedMessages: [],
+        experimental_submission: null,
+      });
+      const res = await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Перевести все ключи", doneCriteria: "Готово" },
+        compId,
+      );
+      assert.equal(res.isError, false);
+    };
+
+    // A. thread.failed pauses mandate and notifies right chat ONCE (duplicate failed sends nothing extra)
+    await startFresh();
+    const compSendsBeforeFail = host.sends.filter((s) => s.threadId === compId).length;
+    host.emit("thread.failed", {
+      thread: host.threads.thr_left,
+      error: "Provider rate limit exceeded",
+    });
+    await waitFor(
+      () => host.sends.filter((s) => s.threadId === compId).length === compSendsBeforeFail + 1,
+    );
+    host.emit("thread.failed", {
+      thread: host.threads.thr_left,
+      error: "Provider rate limit exceeded",
+    });
+    await delay(40);
+    assert.equal(host.sends.filter((s) => s.threadId === compId).length, compSendsBeforeFail + 1);
+    const failNotice = (
+      host.sends.filter((s) => s.threadId === compId).at(-1)!.input[0] as { text: string }
+    ).text;
+    assert.ok(failNotice.includes("Provider rate limit exceeded"));
+    const stateFailed = (await rpc.getCopilotState({
+      scopeKey: "thread:thr_left",
+    })) as CopilotState;
+    assert.equal(stateFailed.watchMandate?.status, "paused");
+    assert.equal(stateFailed.watchMandate?.pauseReason, "left_failed");
+    assert.equal(stateFailed.watchMandate?.pauseDetail, "Provider rate limit exceeded");
+
+    // B. Manual stop of left turn (turn/completed status=interrupted + thread.idle) pauses mandate and notifies once
+    await startFresh();
+    const compSendsBeforeStop = host.sends.filter((s) => s.threadId === compId).length;
+    host.eventsByThread.thr_left = [
+      {
+        id: "ev_tc_int",
+        sequence: 901,
+        type: "turn/completed",
+        createdAt: Date.now() + 100,
+        data: { status: "interrupted" },
+      },
+      ...makeLeftTurnEvents({
+        seq: 899,
+        userText: "Шаг 1",
+        assistantText: "Частичный текст перед остановкой",
+        originPluginId: "profi-engineer",
+        createdAt: Date.now() + 50,
+      }),
+    ];
+    host.emit("thread.idle", {
+      thread: host.threads.thr_left,
+      lastAssistantText: "Частичный текст перед остановкой",
+    });
+    await waitFor(
+      () => host.sends.filter((s) => s.threadId === compId).length === compSendsBeforeStop + 1,
+    );
+    await delay(40);
+    assert.equal(host.sends.filter((s) => s.threadId === compId).length, compSendsBeforeStop + 1);
+    const intNotice = (
+      host.sends.filter((s) => s.threadId === compId).at(-1)!.input[0] as { text: string }
+    ).text;
+    assert.ok(intNotice.includes("остановлен") || intNotice.includes("interrupted"));
+    const stateInterrupted = (await rpc.getCopilotState({
+      scopeKey: "thread:thr_left",
+    })) as CopilotState;
+    assert.equal(stateInterrupted.watchMandate?.status, "paused");
+    assert.equal(stateInterrupted.watchMandate?.pauseReason, "left_interrupted");
+  } finally {
+    host.cleanup();
+  }
+});
+
+// ── Test 11: Stall fix #2 — interaction.pending notifies once without pausing ─
+
+test("Watch mandate stall #2: interaction.pending notifies right chat once without pausing, and work continues automatically after owner responds", async () => {
+  const host = createMandateHost();
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    const { companionThreadId: compId } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_left",
+      mainThreadId: "thr_left",
+      projectId: "proj_1",
+      prompt: "Init",
+    })) as { companionThreadId: string };
+    await rpc.setCopilotMode({
+      scopeKey: "thread:thr_left",
+      mode: "watch",
+      mainThreadId: "thr_left",
+    });
+
+    await host.dispatch({
+      thread: host.threads[compId],
+      attempt: "start-turn",
+      initiator: "user",
+      senderThreadId: null,
+      origin: null,
+      originPluginId: null,
+      input: { blocks: [{ type: "text", text: "Доведи перевод до конца" }] },
+      queuedMessages: [],
+      experimental_submission: null,
+    });
+    await host.callTool(
+      "profi_manage_watch_mandate",
+      { action: "start", goal: "Перевести настройки", doneCriteria: "Готово" },
+      compId,
+    );
+    const s1 = await host.callTool("profi_send_to_left_thread", { message: "Шаг 1" }, compId);
+    assert.equal(s1.isError, false);
+
+    // Left agent hits pending approval/question -> notifies right chat ONCE, does NOT pause, does NOT send to left
+    const compSendsBefore = host.sends.filter((s) => s.threadId === compId).length;
+    const leftSendsBefore = host.sends.filter((s) => s.threadId === "thr_left").length;
+    const interaction = {
+      id: "pint_123",
+      payload: {
+        kind: "user-question",
+        questions: [{ question: "Оставить английские термины в скобках?" }],
+      },
+    };
+    host.emit("interaction.pending", { thread: host.threads.thr_left, interaction });
+    await waitFor(() => host.sends.filter((s) => s.threadId === compId).length === compSendsBefore + 1);
+    // Duplicate event for same interaction ID MUST NOT send again
+    host.emit("interaction.pending", { thread: host.threads.thr_left, interaction });
+    await delay(40);
+    assert.equal(host.sends.filter((s) => s.threadId === compId).length, compSendsBefore + 1);
+    assert.equal(host.sends.filter((s) => s.threadId === "thr_left").length, leftSendsBefore);
+
+    const noticeText = (
+      host.sends.filter((s) => s.threadId === compId).at(-1)!.input[0] as { text: string }
+    ).text;
+    assert.ok(noticeText.includes("Оставить английские термины в скобках?"));
+    assert.ok(noticeText.includes("НЕ отвечай за владельца автоматически"));
+
+    // Mandate MUST remain active (not paused!)
+    const stateDuringForm = (await rpc.getCopilotState({
+      scopeKey: "thread:thr_left",
+    })) as CopilotState;
+    assert.equal(stateDuringForm.watchMandate?.status, "active");
+
+    // Owner answers the form in left chat -> left finishes turn -> Watch relays -> Profi sends next step!
+    const compSendsAfterForm = host.sends.filter((s) => s.threadId === compId).length;
+    host.eventsByThread.thr_left = makeLeftTurnEvents({
+      seq: 951,
+      userText: `${WATCH_MANDATE_SIGNATURE_RU}\n\nШаг 1`,
+      assistantText: "Сделал шаг 1 с учётом ответа в форме.",
+      originPluginId: "profi-engineer",
+      createdAt: Date.now() + 200,
+    });
+    host.emit("thread.idle", {
+      thread: host.threads.thr_left,
+      lastAssistantText: "Сделал шаг 1 с учётом ответа в форме.",
+    });
+    await waitFor(
+      () => host.sends.filter((s) => s.threadId === compId).length > compSendsAfterForm,
+    );
+    const s2 = await host.callTool("profi_send_to_left_thread", { message: "Шаг 2" }, compId);
+    assert.equal(s2.isError, false);
+    assert.equal(s2.data.sentCount, 2);
+  } finally {
+    host.cleanup();
+  }
+});
+
+// ── Test 12: Stall fix #3 — direct bb thread tell unlocks exactly 1 next send ─
+
+test("Watch mandate stall #3: direct bb thread tell from left chat updates trigger key so Profi can send exactly 1 follow-up", async () => {
+  const host = createMandateHost();
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    const { companionThreadId: compId } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_left",
+      mainThreadId: "thr_left",
+      projectId: "proj_1",
+      prompt: "Init",
+    })) as { companionThreadId: string };
+    await rpc.setCopilotMode({
+      scopeKey: "thread:thr_left",
+      mode: "watch",
+      mainThreadId: "thr_left",
+    });
+
+    await host.dispatch({
+      thread: host.threads[compId],
+      attempt: "start-turn",
+      initiator: "user",
+      senderThreadId: null,
+      origin: null,
+      originPluginId: null,
+      input: { blocks: [{ type: "text", text: "Доведи задачу" }] },
+      queuedMessages: [],
+      experimental_submission: null,
+    });
+    await host.callTool(
+      "profi_manage_watch_mandate",
+      { action: "start", goal: "Задача", doneCriteria: "Готово" },
+      compId,
+    );
+    const s1 = await host.callTool("profi_send_to_left_thread", { message: "Шаг 1" }, compId);
+    assert.equal(s1.isError, false);
+
+    // Left agent sends direct bb thread tell to right companion BEFORE/AT turn end
+    const turnStart = Date.now();
+    await delay(15);
+    await host.dispatch({
+      thread: host.threads[compId],
+      attempt: "start-turn",
+      initiator: "agent",
+      senderThreadId: "thr_left",
+      origin: null,
+      originPluginId: null,
+      input: { blocks: [{ type: "text", text: "Готово, шаг 1 выполнен, жду шаг 2" }] },
+      queuedMessages: [],
+      experimental_submission: null,
+    });
+    // Also notify message.dispatched so Watch detects direct tell and skips duplicate relay
+    host.emit("message.dispatched", {
+      entry: {
+        id: "q_tell_1",
+        threadId: compId,
+        initiator: "agent",
+        senderThreadId: "thr_left",
+        origin: null,
+        originPluginId: null,
+        createdAt: turnStart + 10,
+        content: [{ type: "text", text: "Готово, шаг 1 выполнен, жду шаг 2" }],
+      },
+    });
+
+    // Profi can send 1 follow-up immediately after direct tell (NOT blocked by already_sent_for_turn!)
+    const s2 = await host.callTool("profi_send_to_left_thread", { message: "Шаг 2" }, compId);
+    assert.equal(s2.isError, false);
+    assert.equal(s2.data.sentCount, 2);
+
+    // Left thread finishes and Watch skips duplicate relay — MUST NOT grant a second send for the same reply!
+    host.eventsByThread.thr_left = makeLeftTurnEvents({
+      seq: 1001,
+      userText: `${WATCH_MANDATE_SIGNATURE_RU}\n\nШаг 1`,
+      assistantText: "Готово, шаг 1 выполнен",
+      originPluginId: "profi-engineer",
+      createdAt: turnStart,
+    });
+    host.emit("thread.idle", {
+      thread: host.threads.thr_left,
+      lastAssistantText: "Готово, шаг 1 выполнен",
+    });
+    await delay(50);
+
+    const dupAfterIdle = await host.callTool(
+      "profi_send_to_left_thread",
+      { message: "Лишний дубль шага 2" },
+      compId,
+    );
+    assert.equal(dupAfterIdle.isError, true);
+    assert.equal(dupAfterIdle.data.error, "already_sent_for_turn");
+    assert.equal(host.sends.filter((s) => s.threadId === "thr_left").length, 2);
+  } finally {
+    host.cleanup();
+  }
+});
+
+// ── Test 13: Stall fix #4 — send_failed pauses mandate and allows owner resume ─
+
+test("Watch mandate stall #4: send_failed transitions mandate to paused with reason and lets owner resume", async () => {
+  const host = createMandateHost();
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    const { companionThreadId: compId } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_left",
+      mainThreadId: "thr_left",
+      projectId: "proj_1",
+      prompt: "Init",
+    })) as { companionThreadId: string };
+    await rpc.setCopilotMode({
+      scopeKey: "thread:thr_left",
+      mode: "watch",
+      mainThreadId: "thr_left",
+    });
+
+    await host.dispatch({
+      thread: host.threads[compId],
+      attempt: "start-turn",
+      initiator: "user",
+      senderThreadId: null,
+      origin: null,
+      originPluginId: null,
+      input: { blocks: [{ type: "text", text: "Доведи перевод" }] },
+      queuedMessages: [],
+      experimental_submission: null,
+    });
+    await host.callTool(
+      "profi_manage_watch_mandate",
+      { action: "start", goal: "Перевод", doneCriteria: "Готово" },
+      compId,
+    );
+
+    host.setOnSend(async (args) => {
+      if (args.threadId === "thr_left") {
+        throw new Error("Host offline");
+      }
+      return { ok: true, delivery: "sent", messageSequence: 800 };
+    });
+    const failedSend = await host.callTool(
+      "profi_send_to_left_thread",
+      { message: "Шаг 1" },
+      compId,
+    );
+    assert.equal(failedSend.isError, true);
+    assert.equal(failedSend.data.error, "send_failed");
+    assert.equal(failedSend.data.paused, true);
+    assert.equal(failedSend.data.pauseReason, "send_failed");
+
+    const pausedState = (await rpc.getCopilotState({
+      scopeKey: "thread:thr_left",
+    })) as CopilotState;
+    assert.equal(pausedState.watchMandate?.status, "paused");
+    assert.equal(pausedState.watchMandate?.pauseReason, "send_failed");
+    assert.equal(pausedState.watchMandate?.pauseDetail, "Host offline");
+
+    // Owner says "продолжай" -> resume succeeds and Profi can send cleanly once host recovers
+    host.setOnSend(undefined);
+    await host.dispatch({
+      thread: host.threads[compId],
+      attempt: "start-turn",
+      initiator: "user",
+      senderThreadId: null,
+      origin: null,
+      originPluginId: null,
+      input: { blocks: [{ type: "text", text: "Хост вернулся, продолжай" }] },
+      queuedMessages: [],
+      experimental_submission: null,
+    });
+    const resumed = await host.callTool(
+      "profi_manage_watch_mandate",
+      { action: "resume" },
+      compId,
+    );
+    assert.equal(resumed.isError, false);
+    assert.equal((resumed.data.mandate as WatchMandateState).status, "active");
+
+    const retryOk = await host.callTool(
+      "profi_send_to_left_thread",
+      { message: "Шаг 1 повторно после паузы" },
+      compId,
+    );
+    assert.equal(retryOk.isError, false);
+  } finally {
+    host.cleanup();
   }
 });

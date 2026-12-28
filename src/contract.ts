@@ -376,12 +376,17 @@ const watchMandateStateSchema = z.object({
       "watch_disabled",
       "needs_owner",
       "owner_paused",
+      "left_failed",
+      "left_interrupted",
+      "send_failed",
     ])
     .optional(),
   pauseDetail: z.string().optional(),
   stopReason: z.enum(["owner_stopped", "limit_reached", "agent_stopped"]).optional(),
   summary: watchMandateSummarySchema.optional(),
   ownerInterventionNotified: z.boolean().optional(),
+  lastNotifiedInteractionId: z.string().optional(),
+  lastDirectTellAt: z.number().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });

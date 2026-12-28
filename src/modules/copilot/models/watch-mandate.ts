@@ -24,6 +24,9 @@ const VALID_PAUSE_REASONS = new Set<WatchMandatePauseReason>([
   "watch_disabled",
   "needs_owner",
   "owner_paused",
+  "left_failed",
+  "left_interrupted",
+  "send_failed",
 ]);
 const VALID_STOP_REASONS = new Set<WatchMandateStopReason>([
   "owner_stopped",
@@ -189,6 +192,13 @@ export function normalizeWatchMandateState(
     typeof rec.lastSentAt === "number" && Number.isFinite(rec.lastSentAt) && rec.lastSentAt > 0
       ? rec.lastSentAt
       : undefined;
+  const lastNotifiedInteractionId = asTrimmed(rec.lastNotifiedInteractionId, 160);
+  const lastDirectTellAt =
+    typeof rec.lastDirectTellAt === "number" &&
+    Number.isFinite(rec.lastDirectTellAt) &&
+    rec.lastDirectTellAt > 0
+      ? rec.lastDirectTellAt
+      : undefined;
   const pauseReason =
     status === "paused" &&
     typeof rec.pauseReason === "string" &&
@@ -229,6 +239,8 @@ export function normalizeWatchMandateState(
     ...(stopReason ? { stopReason } : {}),
     ...(summary ? { summary } : {}),
     ...(rec.ownerInterventionNotified === true ? { ownerInterventionNotified: true } : {}),
+    ...(lastNotifiedInteractionId ? { lastNotifiedInteractionId } : {}),
+    ...(lastDirectTellAt ? { lastDirectTellAt } : {}),
     createdAt: asNonNegInt(rec.createdAt, 0),
     updatedAt: asNonNegInt(rec.updatedAt, 0),
   };

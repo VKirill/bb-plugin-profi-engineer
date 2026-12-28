@@ -380,6 +380,9 @@ const en = {
   "copilot.mandate.pauseReason.watchDisabled": "Paused: Watch mode was turned off",
   "copilot.mandate.pauseReason.needsOwner": "Paused: needs your decision",
   "copilot.mandate.pauseReason.ownerPaused": "Paused by your request",
+  "copilot.mandate.pauseReason.leftFailed": "Paused: left chat ended with an error",
+  "copilot.mandate.pauseReason.leftInterrupted": "Paused: left turn was stopped",
+  "copilot.mandate.pauseReason.sendFailed": "Paused: failed to send message to the left chat",
   settingsMandateLimitLabel: "Watch auto-drive message limit",
   settingsMandateLimitHint:
     "Maximum messages Profi can send to the left chat during one «drive to completion» mandate (1–200, default 30).",
@@ -806,6 +809,9 @@ const ru: Record<I18nKey, string> = {
   "copilot.mandate.pauseReason.watchDisabled": "На паузе: режим «Слежу» выключен",
   "copilot.mandate.pauseReason.needsOwner": "На паузе: нужно ваше решение",
   "copilot.mandate.pauseReason.ownerPaused": "Поставлено на паузу по вашей просьбе",
+  "copilot.mandate.pauseReason.leftFailed": "На паузе: левый чат завершился с ошибкой",
+  "copilot.mandate.pauseReason.leftInterrupted": "На паузе: ход слева был остановлен",
+  "copilot.mandate.pauseReason.sendFailed": "На паузе: не удалось отправить сообщение в левый чат",
   settingsMandateLimitLabel: "Предел сообщений поручения в режиме «Слежу»",
   settingsMandateLimitHint:
     "Сколько сообщений Профи может отправить в левый чат за одно поручение «доведи до конца» (1–200, по умолчанию 30).",

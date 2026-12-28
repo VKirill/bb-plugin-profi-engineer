@@ -18,6 +18,9 @@ const PAUSE_REASON_KEYS: Record<WatchMandatePauseReason, I18nKey> = {
   watch_disabled: "copilot.mandate.pauseReason.watchDisabled",
   needs_owner: "copilot.mandate.pauseReason.needsOwner",
   owner_paused: "copilot.mandate.pauseReason.ownerPaused",
+  left_failed: "copilot.mandate.pauseReason.leftFailed",
+  left_interrupted: "copilot.mandate.pauseReason.leftInterrupted",
+  send_failed: "copilot.mandate.pauseReason.sendFailed",
 };
 
 export function WatchMandateBar({ scopeKey, tr }: WatchMandateBarProps) {

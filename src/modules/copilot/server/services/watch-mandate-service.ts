@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { escapeBoundaryTag } from "../../../../event-parser.ts";
 import type { ProfiPrefs } from "../../../../types.ts";
 import type { CompanionRepository } from "../../../companion/index.ts";
 import {
@@ -82,6 +83,15 @@ export interface WatchMandateService {
     companionThreadId: string,
     latestLeftTurnKey: string,
   ): Promise<WatchMandateRelayContext>;
+  advanceTriggerOnDirectTell(
+    scopeKey: string,
+    companionThreadId: string,
+    turnKey: string,
+    turnStartedAt?: number,
+  ): Promise<void>;
+  onLeftThreadFailed(threadId: string, errorMessage?: string | null): Promise<boolean>;
+  onLeftThreadInterruptedIfApplicable(threadId: string): Promise<boolean>;
+  onLeftInteractionPending(threadId: string, interaction: unknown): Promise<boolean>;
   isMandateOwnedLeftTurn(
     scopeKey: string,
     companionThreadId: string,
@@ -150,6 +160,69 @@ function appendUniqueCapped<T>(arr: readonly T[] | undefined, value: T, max: num
   const base = Array.isArray(arr) ? arr.filter((item) => item !== value) : [];
   base.push(value);
   return base.slice(-max);
+}
+
+function describePendingInteraction(rawInteraction: unknown, locale: "ru" | "en"): {
+  id: string;
+  summary: string;
+} {
+  const inter = asRecord(rawInteraction);
+  const id = typeof inter?.id === "string" && inter.id.trim() ? inter.id.trim() : "";
+  const payload = asRecord(inter?.payload);
+  const kind = typeof payload?.kind === "string" ? payload.kind.trim() : "";
+
+  const firstQuestion = (() => {
+    if (!Array.isArray(payload?.questions)) return "";
+    for (const q of payload.questions) {
+      const qr = asRecord(q);
+      const text =
+        typeof qr?.question === "string"
+          ? qr.question.trim()
+          : typeof qr?.text === "string"
+            ? qr.text.trim()
+            : typeof qr?.prompt === "string"
+              ? qr.prompt.trim()
+              : "";
+      if (text) return text;
+    }
+    return "";
+  })();
+
+  const title = typeof payload?.title === "string" ? payload.title.trim() : "";
+  const command = typeof payload?.command === "string" ? payload.command.trim() : "";
+  const description = typeof payload?.description === "string" ? payload.description.trim() : "";
+  const toolName = typeof payload?.toolName === "string" ? payload.toolName.trim() : "";
+
+  let summary = "";
+  if (kind === "approval") {
+    const detail = command || title || description || toolName;
+    summary =
+      locale === "ru"
+        ? detail
+          ? `подтверждения действия: ${detail}`
+          : "подтверждения действия"
+        : detail
+          ? `action approval: ${detail}`
+          : "action approval";
+  } else if (firstQuestion) {
+    summary =
+      locale === "ru"
+        ? `ответа на вопрос: ${firstQuestion}`
+        : `answer to a question: ${firstQuestion}`;
+  } else if (title || description) {
+    const detail = title || description;
+    summary =
+      locale === "ru"
+        ? `ответа в форме: ${detail}`
+        : `form input: ${detail}`;
+  } else {
+    summary =
+      locale === "ru"
+        ? "ответа владельца в форме или подтверждения"
+        : "owner input or approval";
+  }
+
+  return { id, summary: summary.slice(0, 320) };
 }
 
 export function createWatchMandateService(
@@ -486,6 +559,58 @@ export function createWatchMandateService(
         await pauseForScopeEvent(leftScopeKey, "owner_intervened");
       }
     }
+
+    // 3. Direct `bb thread tell` from left chat to its bound right companion during an active
+    // mandate unlocks one next send immediately (so Profi does not stall on already_sent_for_turn
+    // when Watch skips the duplicate relay).
+    const directTellSenders = new Set<string>();
+    if (queuedRows.length > 0) {
+      for (const rawRow of queuedRows) {
+        const row = asRecord(rawRow);
+        if (
+          row?.initiator === "agent" &&
+          typeof row.senderThreadId === "string" &&
+          row.senderThreadId.trim()
+        ) {
+          directTellSenders.add(row.senderThreadId.trim());
+        }
+      }
+    } else if (
+      ctx.initiator === "agent" &&
+      typeof ctx.senderThreadId === "string" &&
+      ctx.senderThreadId.trim()
+    ) {
+      directTellSenders.add(ctx.senderThreadId.trim());
+    }
+    for (const senderLeftId of directTellSenders) {
+      const senderScope = `thread:${senderLeftId}`;
+      const mandate = await mandateRepo.get(senderScope).catch(() => null);
+      if (
+        mandate &&
+        mandate.status === "active" &&
+        mandate.mainThreadId === senderLeftId &&
+        mandate.companionThreadId === threadId
+      ) {
+        const now = Date.now();
+        await mandateRepo
+          .update(senderScope, (current) => {
+            if (
+              !current ||
+              current.status !== "active" ||
+              current.companionThreadId !== threadId
+            ) {
+              return null;
+            }
+            return {
+              ...current,
+              currentTriggerTurnKey: `left-tell:${randomUUID().slice(0, 12)}`,
+              lastDirectTellAt: now,
+              updatedAt: now,
+            };
+          })
+          .catch(() => undefined);
+      }
+    }
   };
 
   const recordMessageDispatched = async (rawEntry: unknown): Promise<void> => {
@@ -643,6 +768,275 @@ export function createWatchMandateService(
       }
     }
     return { kind: "none" };
+  };
+
+  const sendCompanionAgentOnlyNotice = async (
+    companionThreadId: string,
+    text: string,
+  ): Promise<boolean> => {
+    try {
+      await bb.sdk.threads.send({
+        threadId: companionThreadId,
+        input: [{ type: "text", text, mentions: [], visibility: "agent-only" }],
+        mode: "queue-if-active",
+      });
+      return true;
+    } catch (err) {
+      bb.log.warn(
+        `${LOG_PREFIX} companion-notice-failed companion=${companionThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  };
+
+  const advanceTriggerOnDirectTell = async (
+    scopeKey: string,
+    companionThreadId: string,
+    turnKey: string,
+    turnStartedAt = 0,
+  ): Promise<void> => {
+    const mandate = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!mandate || mandate.status !== "active" || mandate.companionThreadId !== companionThreadId) {
+      return;
+    }
+    const nextTrigger = `left:${turnKey}`;
+    await mandateRepo
+      .update(scopeKey, (current) => {
+        if (
+          !current ||
+          current.status !== "active" ||
+          current.companionThreadId !== companionThreadId
+        ) {
+          return null;
+        }
+        // If message.dispatch already unlocked this direct-tell reply, do NOT grant a second send
+        // for the same left turn when thread.idle settles (allow minor clock skew).
+        if (
+          current.lastDirectTellAt &&
+          (turnStartedAt > 0
+            ? current.lastDirectTellAt >= turnStartedAt - 2_000
+            : Boolean(current.currentTriggerTurnKey?.startsWith("left-tell:")))
+        ) {
+          return null;
+        }
+        if (current.currentTriggerTurnKey === nextTrigger) return null;
+        return {
+          ...current,
+          currentTriggerTurnKey: nextTrigger,
+          updatedAt: Date.now(),
+        };
+      })
+      .catch(() => undefined);
+  };
+
+  const onLeftThreadFailed = async (
+    threadId: string,
+    errorMessage?: string | null,
+  ): Promise<boolean> => {
+    const cleanId = typeof threadId === "string" ? threadId.trim() : "";
+    if (!cleanId) return false;
+    const scopeKey = `thread:${cleanId}`;
+    const existing = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!existing || existing.status !== "active" || existing.mainThreadId !== cleanId) {
+      return false;
+    }
+
+    const detail =
+      typeof errorMessage === "string" && errorMessage.trim()
+        ? errorMessage.trim().slice(0, 320)
+        : undefined;
+    // Atomically transition active -> paused; only the caller that won the transition notifies once.
+    bumpOpEpoch(scopeKey);
+    revokeTurnAuthority(existing.companionThreadId);
+    let transitioned = false;
+    const paused = await mandateRepo.update(scopeKey, (current) => {
+      if (!current || current.status !== "active" || current.mainThreadId !== cleanId) {
+        return null;
+      }
+      transitioned = true;
+      const { stopReason: _dropStop, ownerInterventionNotified: _dropNotified, ...rest } = current;
+      return {
+        ...rest,
+        status: "paused",
+        pauseReason: "left_failed",
+        ...(detail ? { pauseDetail: detail } : {}),
+        updatedAt: Date.now(),
+      };
+    });
+    if (!transitioned || !paused) return false;
+    await cancelQueuedMandateMessages(paused).catch(() => undefined);
+
+    const prefs = await getPrefs().catch(() => null);
+    const locale = resolveLocale(prefs, `${paused.goal}\n${detail ?? ""}`);
+    const safeGoal = escapeBoundaryTag(paused.goal, "mandate_goal");
+    const safeErr = detail ? escapeBoundaryTag(detail, "error_details") : "";
+    const notice =
+      locale === "ru"
+        ? [
+            "УВЕДОМЛЕНИЕ ПОРУЧЕНИЯ «СЛЕЖУ» (не является сообщением владельца):",
+            `- Левый чат завершился с ошибкой, поэтому поручение («${safeGoal}») поставлено на паузу.`,
+            safeErr ? `<error_details>\n${safeErr}\n</error_details>` : null,
+            "- Коротко и простыми словами сообщи владельцу справа, что левый чат упал, в чём причина (если указана) и что поручение на паузе до его решения.",
+            "- НЕ отправляй ничего в левый чат, пока владелец сам не попросит продолжить.",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : [
+            "WATCH MANDATE NOTICE (not written by the owner):",
+            `- The left chat failed, so the Watch mandate ("${safeGoal}") has been paused.`,
+            safeErr ? `<error_details>\n${safeErr}\n</error_details>` : null,
+            "- Briefly tell the owner in plain language that the left chat failed, include the error if shown, and note that the mandate is paused until they decide how to proceed.",
+            "- Do NOT message the left chat until the owner explicitly asks to continue.",
+          ]
+            .filter(Boolean)
+            .join("\n");
+
+    await sendCompanionAgentOnlyNotice(paused.companionThreadId, notice);
+    bb.log.info(`${LOG_PREFIX} left-failed-paused scope=${scopeKey}`);
+    return true;
+  };
+
+  const onLeftThreadInterruptedIfApplicable = async (threadId: string): Promise<boolean> => {
+    const cleanId = typeof threadId === "string" ? threadId.trim() : "";
+    if (!cleanId) return false;
+    const scopeKey = `thread:${cleanId}`;
+    const existing = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!existing || existing.status !== "active" || existing.mainThreadId !== cleanId) {
+      return false;
+    }
+
+    const listEvents = bb.sdk?.threads?.events?.list;
+    if (typeof listEvents !== "function") return false;
+    let eventsRaw: unknown;
+    try {
+      eventsRaw = await listEvents({
+        threadId: cleanId,
+        limit: 10,
+        order: "desc",
+        types: ["turn/completed"],
+      });
+    } catch {
+      return false;
+    }
+    const rows = Array.isArray(eventsRaw) ? eventsRaw : [];
+    let latestTurnCompleted: Record<string, unknown> | null = null;
+    for (const raw of rows) {
+      const ev = asRecord(raw);
+      if (!ev) continue;
+      if (String(ev.type ?? ev.kind ?? "") !== "turn/completed") continue;
+      latestTurnCompleted = ev;
+      break;
+    }
+    if (!latestTurnCompleted) return false;
+    const evData = asRecord(latestTurnCompleted.data) ?? asRecord(latestTurnCompleted.payload) ?? latestTurnCompleted;
+    const status = typeof evData.status === "string" ? evData.status.trim().toLowerCase() : "";
+    if (status !== "interrupted") return false;
+    const evCreatedAt =
+      typeof latestTurnCompleted.createdAt === "number" && Number.isFinite(latestTurnCompleted.createdAt)
+        ? latestTurnCompleted.createdAt
+        : 0;
+    if (evCreatedAt > 0 && evCreatedAt < existing.createdAt) {
+      return false;
+    }
+
+    bumpOpEpoch(scopeKey);
+    revokeTurnAuthority(existing.companionThreadId);
+    let transitioned = false;
+    const paused = await mandateRepo.update(scopeKey, (current) => {
+      if (!current || current.status !== "active" || current.mainThreadId !== cleanId) {
+        return null;
+      }
+      transitioned = true;
+      const { stopReason: _dropStop, ownerInterventionNotified: _dropNotified, ...rest } = current;
+      return {
+        ...rest,
+        status: "paused",
+        pauseReason: "left_interrupted",
+        updatedAt: Date.now(),
+      };
+    });
+    if (!transitioned || !paused) return false;
+    await cancelQueuedMandateMessages(paused).catch(() => undefined);
+
+    const prefs = await getPrefs().catch(() => null);
+    const locale = resolveLocale(prefs, paused.goal);
+    const safeGoal = escapeBoundaryTag(paused.goal, "mandate_goal");
+    const notice =
+      locale === "ru"
+        ? [
+            "УВЕДОМЛЕНИЕ ПОРУЧЕНИЯ «СЛЕЖУ» (не является сообщением владельца):",
+            `- Ход в левом чате был остановлен вручную или прерван, поэтому поручение («${safeGoal}») поставлено на паузу.`,
+            "- Коротко сообщи владельцу справа, что работа слева прервана и поручение на паузе, пока он не скажет продолжить.",
+            "- НЕ отправляй ничего в левый чат до нового указания владельца.",
+          ].join("\n")
+        : [
+            "WATCH MANDATE NOTICE (not written by the owner):",
+            `- The left-chat turn was manually stopped or interrupted, so the Watch mandate ("${safeGoal}") has been paused.`,
+            "- Briefly tell the owner that the left turn stopped and the mandate is paused until they ask to continue.",
+            "- Do NOT message the left chat until the owner explicitly asks to continue.",
+          ].join("\n");
+
+    await sendCompanionAgentOnlyNotice(paused.companionThreadId, notice);
+    bb.log.info(`${LOG_PREFIX} left-interrupted-paused scope=${scopeKey}`);
+    return true;
+  };
+
+  const onLeftInteractionPending = async (
+    threadId: string,
+    interaction: unknown,
+  ): Promise<boolean> => {
+    const cleanId = typeof threadId === "string" ? threadId.trim() : "";
+    if (!cleanId) return false;
+    const scopeKey = `thread:${cleanId}`;
+    const existing = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!existing || existing.status !== "active" || existing.mainThreadId !== cleanId) {
+      return false;
+    }
+
+    const prefs = await getPrefs().catch(() => null);
+    const locale = resolveLocale(prefs, existing.goal);
+    const { id: rawInteractionId, summary } = describePendingInteraction(interaction, locale);
+    const dedupId = rawInteractionId || `pending:${summary.slice(0, 80)}`;
+
+    let shouldNotify = false;
+    const updated = await mandateRepo.update(scopeKey, (current) => {
+      if (!current || current.status !== "active" || current.mainThreadId !== cleanId) {
+        return null;
+      }
+      if (current.lastNotifiedInteractionId === dedupId) {
+        return null;
+      }
+      shouldNotify = true;
+      return {
+        ...current,
+        lastNotifiedInteractionId: dedupId,
+        updatedAt: Date.now(),
+      };
+    });
+    if (!shouldNotify || !updated) return false;
+
+    const safeGoal = escapeBoundaryTag(updated.goal, "mandate_goal");
+    const safeSummary = escapeBoundaryTag(summary, "interaction_details");
+    const notice =
+      locale === "ru"
+        ? [
+            "УВЕДОМЛЕНИЕ ПОРУЧЕНИЯ «СЛЕЖУ» (не является сообщением владельца):",
+            `- Левый агент ждёт ответа владельца в форме или подтверждения; поручение («${safeGoal}») остаётся активным и продолжится само после ответа владельца.`,
+            `<interaction_details>\n${safeSummary}\n</interaction_details>`,
+            "- Коротко и понятно сообщи владельцу справа, чего именно ждёт левый агент, чтобы он ответил в левом чате.",
+            "- НЕ отвечай за владельца автоматически и НЕ отправляй сообщения в левый чат в ответ на это уведомление.",
+          ].join("\n")
+        : [
+            "WATCH MANDATE NOTICE (not written by the owner):",
+            `- The left agent is waiting for the owner's form response or approval; the Watch mandate ("${safeGoal}") stays active and will continue automatically once the owner responds.`,
+            `<interaction_details>\n${safeSummary}\n</interaction_details>`,
+            "- Briefly tell the owner what the left agent is waiting for so they can answer in the left chat.",
+            "- Do NOT answer the form automatically and do NOT message the left chat in response to this notice.",
+          ].join("\n");
+
+    await sendCompanionAgentOnlyNotice(updated.companionThreadId, notice);
+    bb.log.info(`${LOG_PREFIX} left-interaction-notified scope=${scopeKey} id=${dedupId}`);
+    return true;
   };
 
   const isMandateOwnedLeftTurn = async (
@@ -1083,15 +1477,38 @@ export function createWatchMandateService(
         mode: "queue-if-active",
       })) as unknown as SendThreadRes;
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       bb.log.warn(
-        `${LOG_PREFIX} send-left-failed scope=${scopeKey} thread=${mainThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+        `${LOG_PREFIX} send-left-failed scope=${scopeKey} thread=${mainThreadId}: ${errMsg}`,
       );
+      // Pause the mandate with a clear reason so the owner sees why it stopped in WatchMandateBar
+      // and can say "continue" (keeps lastSentForTurnKey intact so no duplicate can slip in!).
+      await mandateRepo
+        .update(scopeKey, (current) => {
+          if (!current || current.mandateId !== reservation.mandate.mandateId) return null;
+          if (current.status !== "active") return null;
+          const {
+            stopReason: _dropStop,
+            ownerInterventionNotified: _dropNotified,
+            ...rest
+          } = current;
+          return {
+            ...rest,
+            status: "paused",
+            pauseReason: "send_failed",
+            pauseDetail: errMsg.trim().slice(0, 320),
+            updatedAt: Date.now(),
+          };
+        })
+        .catch(() => undefined);
       return {
         ok: false,
         error: "send_failed",
+        paused: true,
+        pauseReason: "send_failed",
         sentCount: reservation.mandate.sentCount,
         maxMessages: reservation.mandate.maxMessages,
-        message: `Failed to deliver message to left chat: ${err instanceof Error ? err.message : String(err)}. Do not retry automatically without a new turn to avoid duplicates.`,
+        message: `Failed to deliver message to left chat: ${errMsg}. Mandate has been paused so the owner can see the reason and resume when ready.`,
       };
     }
 
@@ -1197,6 +1614,10 @@ export function createWatchMandateService(
     getMandate,
     getCachedMandate,
     getRelayContext,
+    advanceTriggerOnDirectTell,
+    onLeftThreadFailed,
+    onLeftThreadInterruptedIfApplicable,
+    onLeftInteractionPending,
     isMandateOwnedLeftTurn,
     manageMandateTool,
     sendToLeftThreadTool,

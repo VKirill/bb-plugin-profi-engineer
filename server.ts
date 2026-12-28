@@ -712,7 +712,12 @@ export default async function plugin(bb: BbPluginApi) {
           payload.lastAssistantText ?? null,
         );
         watchMandateService.clearTurnAuthority(payload.thread.id);
-        if (!handledByLead) {
+        const interruptedMandate = !handledByLead
+          ? await watchMandateService
+              .onLeftThreadInterruptedIfApplicable(payload.thread.id)
+              .catch(() => false)
+          : false;
+        if (!handledByLead && !interruptedMandate) {
           await watchObserver.onLeftThreadIdle(payload, watchEpoch);
         }
         await watchObserver.onCompanionThreadSettled(payload.thread.id);
@@ -729,9 +734,20 @@ export default async function plugin(bb: BbPluginApi) {
         } else {
           watchMandateService.clearTurnAuthority(payload.thread.id);
           await leadOrchestrator.onTrackedThreadFailed(payload.thread.id, errorMessage);
+          await watchMandateService
+            .onLeftThreadFailed(payload.thread.id, errorMessage)
+            .catch(() => false);
           await watchObserver.onCompanionThreadSettled(payload.thread.id);
         }
       })();
+    });
+    bb.events.on("interaction.pending", (payload) => {
+      const threadId = payload?.thread?.id;
+      if (typeof threadId === "string" && threadId) {
+        void watchMandateService
+          .onLeftInteractionPending(threadId, payload.interaction)
+          .catch(() => false);
+      }
     });
     const cancelWatchOnActivity = (threadId: string) =>
       watchObserver.onLeftThreadActivity(threadId).catch(() => {

@@ -81,7 +81,10 @@ export interface WatchObserverServiceDeps {
   workerRunner: BackgroundWorkerRunner;
   mainThreadReader: MainThreadReader;
   getPrefs: () => Promise<ProfiPrefs>;
-  watchMandateService?: Pick<WatchMandateService, "getRelayContext" | "isMandateOwnedLeftTurn">;
+  watchMandateService?: Pick<
+    WatchMandateService,
+    "getRelayContext" | "isMandateOwnedLeftTurn" | "advanceTriggerOnDirectTell"
+  >;
   retryBaseMs?: number;
   retryMaxMs?: number;
 }
@@ -1295,6 +1298,14 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         bb.log.info(
           `[copilot.watch] skip-direct-tell-on-flush scope=${scopeKey} companion=${companionThreadId} turnKey=${item.turnKey}`,
         );
+        await watchMandateService
+          ?.advanceTriggerOnDirectTell(
+            scopeKey,
+            companionThreadId,
+            item.turnKey,
+            item.turnStartedAt ?? 0,
+          )
+          .catch(() => undefined);
         continue;
       }
       toSend.push(item);
@@ -1721,6 +1732,14 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         bb.log.info(
           `[copilot.watch] skip-direct-tell scope=${scopeKey} companion=${companionThreadId} turnKey=${turnKey}`,
         );
+        await watchMandateService
+          ?.advanceTriggerOnDirectTell(
+            scopeKey,
+            companionThreadId,
+            turnKey,
+            turn.turnStartedAt,
+          )
+          .catch(() => undefined);
         rememberDeliveredKeys(scopeKey, [turnKey]);
         await persistDeliveredKeys(scopeKey, [turnKey]);
         return;

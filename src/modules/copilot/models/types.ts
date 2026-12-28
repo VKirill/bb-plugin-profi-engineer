@@ -77,7 +77,10 @@ export type WatchMandatePauseReason =
   | "thread_closed"
   | "watch_disabled"
   | "needs_owner"
-  | "owner_paused";
+  | "owner_paused"
+  | "left_failed"
+  | "left_interrupted"
+  | "send_failed";
 
 export type WatchMandateStopReason = "owner_stopped" | "limit_reached" | "agent_stopped";
 
@@ -121,6 +124,10 @@ export interface WatchMandateState {
   summary?: WatchMandateSummary;
   /** Tracks whether a post-owner-intervention pause notice was already relayed to Profi. */
   ownerInterventionNotified?: boolean;
+  /** Last pending interaction ID already reported to the right chat (prevents duplicates across reloads). */
+  lastNotifiedInteractionId?: string;
+  /** Timestamp of the last direct bb thread tell from left chat that already unlocked a trigger turn. */
+  lastDirectTellAt?: number;
   createdAt: number;
   updatedAt: number;
 }
