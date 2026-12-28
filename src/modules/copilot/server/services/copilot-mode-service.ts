@@ -15,6 +15,7 @@ interface CopilotModeServiceDeps {
   companionRepo: Pick<CompanionRepository, "getCompanionId">;
   watchObserver: Pick<WatchObserverService, "cancelForScope" | "prepareWatchBaseline">;
   leadOrchestrator: Pick<LeadOrchestratorService, "cancelForScope" | "getStateWithAvailability">;
+  onWatchDisabled?: (scopeKey: string) => Promise<void>;
   getPrefs: () => Promise<Pick<ProfiPrefs, "uiLocale">>;
 }
 
@@ -33,7 +34,7 @@ export interface CopilotModeService {
 }
 
 export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotModeService {
-  const { bb, copilotRepo, companionRepo, watchObserver, leadOrchestrator, getPrefs } = deps;
+  const { bb, copilotRepo, companionRepo, watchObserver, leadOrchestrator, onWatchDisabled, getPrefs } = deps;
   const modePushEpochs = new Map<string, number>();
   const pending = new Set<ActivationReceipt>();
   const activating = new Map<string, Promise<void>>();
@@ -332,6 +333,9 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotM
     if (!isCurrent()) return superseded();
     if (mode !== "watch") {
       await watchObserver.cancelForScope(scopeKey, "mode-changed");
+      if (onWatchDisabled) {
+        await onWatchDisabled(scopeKey).catch(() => undefined);
+      }
     }
     if (mode !== "lead") {
       if (!isCurrent()) return superseded();

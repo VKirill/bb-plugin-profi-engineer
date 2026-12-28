@@ -1,0 +1,1054 @@
+import { randomUUID } from "node:crypto";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { ProfiPrefs } from "../../../../types.ts";
+import type { CompanionRepository } from "../../../companion/index.ts";
+import {
+  MAX_WATCH_MANDATE_RECENT_QUEUE_IDS,
+  MAX_WATCH_MANDATE_SENT_SEQUENCES,
+  type WatchMandatePauseReason,
+  type WatchMandateState,
+  type WatchMandateStopReason,
+  type WatchMandateSummary,
+} from "../../models/types.ts";
+import {
+  clampWatchMandateMaxMessages,
+  extractVisibleDispatchText,
+  formatSignedMandateLeftMessage,
+  hasMandateSignaturePrefix,
+  isPureOwnerDispatchRow,
+  normalizeWatchMandateSummary,
+} from "../../models/watch-mandate.ts";
+import type { CopilotRepository } from "../repositories/copilot-repository.ts";
+import type { WatchMandateRepository } from "../repositories/watch-mandate-repository.ts";
+
+const LOG_PREFIX = "[copilot.mandate]";
+
+export interface TurnAuthorityRecord {
+  authorized: boolean;
+  mixed: boolean;
+  ownerRequestText: string;
+  turnKey: string;
+  startedAt: number;
+}
+
+export type WatchMandateRelayContext =
+  | { kind: "none" }
+  | { kind: "active"; mandate: WatchMandateState }
+  | { kind: "paused-owner-intervened"; mandate: WatchMandateState };
+
+export interface ManageWatchMandateParams {
+  action: "start" | "pause" | "resume" | "complete" | "stop";
+  goal?: string;
+  doneCriteria?: string;
+  allowedSensitiveActions?: string[];
+  reason?: string;
+  summary?: {
+    done?: string;
+    verified?: string;
+    remaining?: string;
+  };
+}
+
+export interface SendToLeftThreadParams {
+  message: string;
+}
+
+export interface WatchMandateServiceDeps {
+  bb: Pick<BbPluginApi, "sdk" | "pluginId" | "log">;
+  mandateRepo: WatchMandateRepository;
+  copilotRepo: Pick<CopilotRepository, "getState">;
+  companionRepo: Pick<CompanionRepository, "getCompanionId" | "getCompanionOwner">;
+  getPrefs: () => Promise<ProfiPrefs>;
+}
+
+export interface WatchMandateService {
+  recordMessageDispatch(ctx: unknown): Promise<void>;
+  recordMessageDispatched(entry: unknown): Promise<void>;
+  recordMessageCancelled(entry: unknown): Promise<void>;
+  authorizeOwnerFirstCompanionTurn(companionThreadId: string, ownerRequestText: string): void;
+  clearTurnAuthority(threadId: string): void;
+  getTurnAuthority(threadId: string): TurnAuthorityRecord | null;
+  getMandate(scopeKey: string): Promise<WatchMandateState | null>;
+  getCachedMandate(scopeKey: string): WatchMandateState | null;
+  getRelayContext(
+    scopeKey: string,
+    companionThreadId: string,
+    latestLeftTurnKey: string,
+  ): Promise<WatchMandateRelayContext>;
+  isMandateOwnedLeftTurn(
+    scopeKey: string,
+    companionThreadId: string,
+    turn: {
+      originPluginId?: string | null;
+      ownerMessage?: string;
+      turnStartedAt?: number;
+      requestSequence?: number | null;
+    },
+  ): Promise<boolean>;
+  manageMandateTool(
+    params: ManageWatchMandateParams,
+    ctx: { threadId: string },
+  ): Promise<Record<string, unknown>>;
+  sendToLeftThreadTool(
+    params: SendToLeftThreadParams,
+    ctx: { threadId: string },
+  ): Promise<Record<string, unknown>>;
+  stopMandate(
+    scopeKey: string,
+    reason?: WatchMandateStopReason,
+    summary?: WatchMandateSummary,
+  ): Promise<{ ok: boolean; cancelledQueuedCount: number; mandate: WatchMandateState | null }>;
+  pauseForScopeEvent(
+    scopeKey: string,
+    reason: WatchMandatePauseReason,
+    detail?: string,
+  ): Promise<WatchMandateState | null>;
+  onCompanionClosedOrRebound(
+    companionThreadId: string,
+    reason: "companion_rebound" | "thread_closed",
+  ): Promise<void>;
+  onThreadClosed(threadId: string): Promise<void>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function resolveLocale(prefs: ProfiPrefs | null, sampleText: string): "ru" | "en" {
+  if (prefs?.uiLocale === "en") return "en";
+  if (prefs?.uiLocale === "ru") return "ru";
+  return /[а-яёА-ЯЁ]/.test(sampleText) ? "ru" : "en";
+}
+
+function sanitizeSensitiveActions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().slice(0, 120);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+function appendUniqueCapped<T>(arr: readonly T[] | undefined, value: T, max: number): T[] {
+  const base = Array.isArray(arr) ? arr.filter((item) => item !== value) : [];
+  base.push(value);
+  return base.slice(-max);
+}
+
+export function createWatchMandateService(
+  deps: WatchMandateServiceDeps,
+): WatchMandateService {
+  const { bb, mandateRepo, copilotRepo, companionRepo, getPrefs } = deps;
+  const activeTurnAuthority = new Map<string, TurnAuthorityRecord>();
+  const opEpochs = new Map<string, number>();
+
+  const getOpEpoch = (scopeKey: string): number => opEpochs.get(scopeKey) ?? 0;
+  const bumpOpEpoch = (scopeKey: string): number => {
+    const next = getOpEpoch(scopeKey) + 1;
+    opEpochs.set(scopeKey, next);
+    return next;
+  };
+
+  const cancelQueuedMandateMessages = async (mandate: WatchMandateState): Promise<number> => {
+    const queue = bb.sdk?.threads?.queuedMessages;
+    if (!queue || typeof queue.delete !== "function") return 0;
+
+    const candidateIds = new Set<string>();
+    if (mandate.pendingQueuedMessageId) candidateIds.add(mandate.pendingQueuedMessageId);
+    for (const id of mandate.recentQueuedMessageIds ?? []) {
+      if (id) candidateIds.add(id);
+    }
+
+    const toDelete = new Set<string>();
+    if (typeof queue.list === "function") {
+      try {
+        const rows = await queue.list({ threadId: mandate.mainThreadId });
+        if (Array.isArray(rows)) {
+          for (const raw of rows) {
+            const row = asRecord(raw);
+            if (!row || typeof row.id !== "string" || !row.id) continue;
+            if (candidateIds.has(row.id)) {
+              toDelete.add(row.id);
+              continue;
+            }
+            if (row.originPluginId === bb.pluginId) {
+              const text = extractVisibleDispatchText(row.content);
+              if (hasMandateSignaturePrefix(text)) {
+                toDelete.add(row.id);
+              }
+            }
+          }
+        }
+      } catch (err) {
+        bb.log.warn(
+          `${LOG_PREFIX} queue-list-failed thread=${mandate.mainThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        if (mandate.pendingQueuedMessageId) {
+          toDelete.add(mandate.pendingQueuedMessageId);
+        }
+      }
+    } else if (mandate.pendingQueuedMessageId) {
+      toDelete.add(mandate.pendingQueuedMessageId);
+    }
+
+    let cancelled = 0;
+    for (const queuedMessageId of toDelete) {
+      try {
+        const res = (await queue.delete({
+          threadId: mandate.mainThreadId,
+          queuedMessageId,
+        })) as { ok?: boolean; progress?: string } | null | undefined;
+        if (res?.ok !== false && res?.progress !== "in-progress") {
+          cancelled += 1;
+        }
+      } catch {
+        // Row may have already dispatched or disappeared.
+      }
+    }
+    return cancelled;
+  };
+
+  const pauseForScopeEvent = async (
+    scopeKey: string,
+    reason: WatchMandatePauseReason,
+    detail?: string,
+  ): Promise<WatchMandateState | null> => {
+    if (!scopeKey) return null;
+    const existing = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!existing || existing.status !== "active") return existing;
+
+    bumpOpEpoch(scopeKey);
+    const updated = await mandateRepo.update(scopeKey, (current) => {
+      if (!current || current.status !== "active") return null;
+      const {
+        pendingQueuedMessageId: _dropPending,
+        stopReason: _dropStop,
+        ownerInterventionNotified: _dropNotified,
+        pauseDetail: _dropDetail,
+        ...rest
+      } = current;
+      const cleanDetail = typeof detail === "string" && detail.trim() ? detail.trim().slice(0, 400) : undefined;
+      return {
+        ...rest,
+        status: "paused",
+        pauseReason: reason,
+        ...(cleanDetail ? { pauseDetail: cleanDetail } : {}),
+        updatedAt: Date.now(),
+      };
+    });
+
+    await cancelQueuedMandateMessages(existing).catch(() => 0);
+    bb.log.info(`${LOG_PREFIX} paused scope=${scopeKey} reason=${reason}`);
+    return updated;
+  };
+
+  const stopMandate = async (
+    scopeKey: string,
+    reason: WatchMandateStopReason = "owner_stopped",
+    summary?: WatchMandateSummary,
+  ): Promise<{ ok: boolean; cancelledQueuedCount: number; mandate: WatchMandateState | null }> => {
+    if (!scopeKey) {
+      return { ok: false, cancelledQueuedCount: 0, mandate: null };
+    }
+    bumpOpEpoch(scopeKey);
+    const existing = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!existing) {
+      return { ok: true, cancelledQueuedCount: 0, mandate: null };
+    }
+
+    const cancelledQueuedCount = await cancelQueuedMandateMessages(existing).catch(() => 0);
+    const updated = await mandateRepo.update(scopeKey, (current) => {
+      if (!current) return null;
+      if (current.status === "stopped" || current.status === "completed") return null;
+      const {
+        pendingQueuedMessageId: _dropPending,
+        pauseReason: _dropPause,
+        pauseDetail: _dropDetail,
+        ownerInterventionNotified: _dropNotified,
+        ...rest
+      } = current;
+      return {
+        ...rest,
+        status: "stopped",
+        stopReason: reason,
+        ...(summary ? { summary } : {}),
+        updatedAt: Date.now(),
+      };
+    });
+    bb.log.info(
+      `${LOG_PREFIX} stopped scope=${scopeKey} reason=${reason} cancelledQueued=${cancelledQueuedCount}`,
+    );
+    return { ok: true, cancelledQueuedCount, mandate: updated };
+  };
+
+  const recordMessageDispatch = async (rawCtx: unknown): Promise<void> => {
+    const ctx = asRecord(rawCtx);
+    if (!ctx) return;
+    const thread = asRecord(ctx.thread);
+    const threadId = typeof thread?.id === "string" ? thread.id.trim() : "";
+    if (!threadId) return;
+
+    const attempt = ctx.attempt;
+    const queuedRows = Array.isArray(ctx.queuedMessages) ? ctx.queuedMessages : [];
+
+    // 1. Track turn authority for companion right-chat turns (start-turn only; join-turn never elevates).
+    if (attempt === "start-turn") {
+      if (queuedRows.length > 0) {
+        const ownerRows = queuedRows.filter(isPureOwnerDispatchRow);
+        const hasOwner = ownerRows.length > 0;
+        const allOwner = ownerRows.length === queuedRows.length;
+        if (hasOwner) {
+          const ownerRequestText = ownerRows
+            .map((row) => extractVisibleDispatchText(asRecord(row)?.content))
+            .filter(Boolean)
+            .join("\n")
+            .trim()
+            .slice(0, 500);
+          activeTurnAuthority.set(threadId, {
+            authorized: true,
+            mixed: !allOwner,
+            ownerRequestText,
+            turnKey: `owner:${randomUUID().slice(0, 12)}`,
+            startedAt: Date.now(),
+          });
+        } else {
+          activeTurnAuthority.set(threadId, {
+            authorized: false,
+            mixed: false,
+            ownerRequestText: "",
+            turnKey: "",
+            startedAt: Date.now(),
+          });
+        }
+      } else if (isPureOwnerDispatchRow(ctx)) {
+        const ownerRequestText = extractVisibleDispatchText(ctx.input);
+        activeTurnAuthority.set(threadId, {
+          authorized: true,
+          mixed: false,
+          ownerRequestText,
+          turnKey: `owner:${randomUUID().slice(0, 12)}`,
+          startedAt: Date.now(),
+        });
+      } else {
+        activeTurnAuthority.set(threadId, {
+          authorized: false,
+          mixed: false,
+          ownerRequestText: "",
+          turnKey: "",
+          startedAt: Date.now(),
+        });
+      }
+    }
+
+    // 2. Detect owner intervention in the left chat -> pause active mandate immediately.
+    const leftScopeKey = `thread:${threadId}`;
+    const hasOwnerMessageForLeft =
+      queuedRows.length > 0 ? queuedRows.some(isPureOwnerDispatchRow) : isPureOwnerDispatchRow(ctx);
+    if (hasOwnerMessageForLeft) {
+      const mandate = await mandateRepo.get(leftScopeKey).catch(() => null);
+      if (mandate && mandate.status === "active" && mandate.mainThreadId === threadId) {
+        await pauseForScopeEvent(leftScopeKey, "owner_intervened");
+      }
+    }
+  };
+
+  const recordMessageDispatched = async (rawEntry: unknown): Promise<void> => {
+    const entry = asRecord(rawEntry);
+    if (!entry) return;
+    const threadId = typeof entry.threadId === "string" ? entry.threadId.trim() : "";
+    const entryId = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!threadId) return;
+
+    // Handle Send-now (which bypasses message.dispatch) for both right-chat authority and left-chat intervention.
+    if (isPureOwnerDispatchRow(entry)) {
+      const currentAuth = activeTurnAuthority.get(threadId);
+      if (!currentAuth?.authorized) {
+        activeTurnAuthority.set(threadId, {
+          authorized: true,
+          mixed: false,
+          ownerRequestText: extractVisibleDispatchText(entry.content),
+          turnKey: `owner:${randomUUID().slice(0, 12)}`,
+          startedAt: Date.now(),
+        });
+      }
+      const leftScopeKey = `thread:${threadId}`;
+      const mandate = await mandateRepo.get(leftScopeKey).catch(() => null);
+      if (mandate && mandate.status === "active" && mandate.mainThreadId === threadId) {
+        await pauseForScopeEvent(leftScopeKey, "owner_intervened");
+      }
+    }
+
+    if (entryId) {
+      const leftScopeKey = `thread:${threadId}`;
+      const cached = mandateRepo.getCached(leftScopeKey);
+      if (cached?.pendingQueuedMessageId === entryId) {
+        await mandateRepo
+          .update(leftScopeKey, (current) => {
+            if (!current || current.pendingQueuedMessageId !== entryId) return null;
+            const { pendingQueuedMessageId: _drop, ...rest } = current;
+            return { ...rest, updatedAt: Date.now() };
+          })
+          .catch(() => undefined);
+      }
+    }
+  };
+
+  const recordMessageCancelled = async (rawEntry: unknown): Promise<void> => {
+    const entry = asRecord(rawEntry);
+    if (!entry) return;
+    const threadId = typeof entry.threadId === "string" ? entry.threadId.trim() : "";
+    const entryId = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!threadId || !entryId) return;
+
+    const leftScopeKey = `thread:${threadId}`;
+    const cached = mandateRepo.getCached(leftScopeKey);
+    if (cached?.pendingQueuedMessageId === entryId) {
+      await mandateRepo
+        .update(leftScopeKey, (current) => {
+          if (!current || current.pendingQueuedMessageId !== entryId) return null;
+          const { pendingQueuedMessageId: _drop, ...rest } = current;
+          return { ...rest, updatedAt: Date.now() };
+        })
+        .catch(() => undefined);
+    }
+  };
+
+  const authorizeOwnerFirstCompanionTurn = (
+    companionThreadId: string,
+    ownerRequestText: string,
+  ): void => {
+    const cleanId = companionThreadId.trim();
+    if (!cleanId) return;
+    activeTurnAuthority.set(cleanId, {
+      authorized: true,
+      mixed: false,
+      ownerRequestText: ownerRequestText.trim().slice(0, 500),
+      turnKey: `owner:first:${randomUUID().slice(0, 12)}`,
+      startedAt: Date.now(),
+    });
+  };
+
+  const clearTurnAuthority = (threadId: string): void => {
+    const cleanId = typeof threadId === "string" ? threadId.trim() : "";
+    if (cleanId) activeTurnAuthority.delete(cleanId);
+  };
+
+  const getTurnAuthority = (threadId: string): TurnAuthorityRecord | null => {
+    return activeTurnAuthority.get(threadId) ?? null;
+  };
+
+  const getMandate = (scopeKey: string): Promise<WatchMandateState | null> =>
+    mandateRepo.get(scopeKey);
+
+  const getCachedMandate = (scopeKey: string): WatchMandateState | null =>
+    mandateRepo.getCached(scopeKey);
+
+  const getRelayContext = async (
+    scopeKey: string,
+    companionThreadId: string,
+    latestLeftTurnKey: string,
+  ): Promise<WatchMandateRelayContext> => {
+    const mandate = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!mandate || mandate.companionThreadId !== companionThreadId) {
+      return { kind: "none" };
+    }
+    if (mandate.status === "active") {
+      const triggerKey = `left:${latestLeftTurnKey}`;
+      const updated = await mandateRepo.update(scopeKey, (current) => {
+        if (!current || current.status !== "active" || current.companionThreadId !== companionThreadId) {
+          return null;
+        }
+        if (current.currentTriggerTurnKey === triggerKey) return current;
+        return {
+          ...current,
+          currentTriggerTurnKey: triggerKey,
+          updatedAt: Date.now(),
+        };
+      });
+      if (updated && updated.status === "active") {
+        return { kind: "active", mandate: updated };
+      }
+      return { kind: "none" };
+    }
+    if (
+      mandate.status === "paused" &&
+      mandate.pauseReason === "owner_intervened" &&
+      mandate.ownerInterventionNotified !== true
+    ) {
+      const updated = await mandateRepo.update(scopeKey, (current) => {
+        if (
+          !current ||
+          current.status !== "paused" ||
+          current.pauseReason !== "owner_intervened" ||
+          current.ownerInterventionNotified === true
+        ) {
+          return null;
+        }
+        return {
+          ...current,
+          ownerInterventionNotified: true,
+          updatedAt: Date.now(),
+        };
+      });
+      if (updated) {
+        return { kind: "paused-owner-intervened", mandate: updated };
+      }
+    }
+    return { kind: "none" };
+  };
+
+  const isMandateOwnedLeftTurn = async (
+    scopeKey: string,
+    companionThreadId: string,
+    turn: {
+      originPluginId?: string | null;
+      ownerMessage?: string;
+      turnStartedAt?: number;
+      requestSequence?: number | null;
+    },
+  ): Promise<boolean> => {
+    if (turn.originPluginId !== bb.pluginId) return false;
+    const mandate = await mandateRepo.get(scopeKey).catch(() => null);
+    if (!mandate || mandate.companionThreadId !== companionThreadId) return false;
+    if (
+      typeof turn.requestSequence === "number" &&
+      mandate.sentMessageSequences?.includes(turn.requestSequence)
+    ) {
+      return true;
+    }
+    if (typeof turn.ownerMessage === "string" && hasMandateSignaturePrefix(turn.ownerMessage)) {
+      return true;
+    }
+    return false;
+  };
+
+  const resolveBoundCompanionPair = async (companionThreadId: string) => {
+    const owner = await companionRepo.getCompanionOwner(companionThreadId).catch(() => null);
+    if (!owner || !owner.scopeKey.startsWith("thread:") || !owner.mainThreadId) {
+      return null;
+    }
+    const currentCompanionId = await companionRepo.getCompanionId(owner.scopeKey).catch(() => null);
+    if (currentCompanionId !== companionThreadId) {
+      return null;
+    }
+    return {
+      scopeKey: owner.scopeKey,
+      mainThreadId: owner.mainThreadId,
+      bindingEpoch: owner.bindingEpoch,
+    };
+  };
+
+  const manageMandateTool = async (
+    params: ManageWatchMandateParams,
+    ctx: { threadId: string },
+  ): Promise<Record<string, unknown>> => {
+    const companionThreadId = ctx.threadId?.trim();
+    if (!companionThreadId) {
+      return { ok: false, error: "missing_thread_context" };
+    }
+    const pair = await resolveBoundCompanionPair(companionThreadId);
+    if (!pair) {
+      return {
+        ok: false,
+        error: "not_bound_to_left_thread",
+        message: "Watch mandates are only available in a Profi companion chat bound to an active left chat.",
+      };
+    }
+    const { scopeKey, mainThreadId, bindingEpoch } = pair;
+    const authority = activeTurnAuthority.get(companionThreadId) ?? null;
+    const copilotState = await copilotRepo.getState(scopeKey);
+
+    if (params.action === "start") {
+      if (!authority?.authorized) {
+        bb.log.warn(
+          `${LOG_PREFIX} start-rejected-non-owner scope=${scopeKey} companion=${companionThreadId}`,
+        );
+        return {
+          ok: false,
+          error: "owner_turn_required",
+          message:
+            "Only a turn started directly by the owner in the right Profi chat can start a Watch mandate. Untrusted text from the left agent, Watch relays, or files cannot enable a mandate.",
+        };
+      }
+      if (copilotState.mode !== "watch") {
+        return {
+          ok: false,
+          error: "watch_mode_required",
+          message: `Nearby mode is currently "${copilotState.mode}". Watch mandates only work in "watch" mode.`,
+        };
+      }
+      const goal = typeof params.goal === "string" ? params.goal.trim().slice(0, 400) : "";
+      const doneCriteria =
+        typeof params.doneCriteria === "string" ? params.doneCriteria.trim().slice(0, 600) : "";
+      if (!goal || !doneCriteria) {
+        return {
+          ok: false,
+          error: "goal_and_done_criteria_required",
+          message: "Provide both non-empty goal and doneCriteria when starting a Watch mandate.",
+        };
+      }
+
+      const prefs = await getPrefs().catch(() => null);
+      const maxMessages = clampWatchMandateMaxMessages(prefs?.watchMandateMaxMessages);
+      const requestedSensitive = sanitizeSensitiveActions(params.allowedSensitiveActions);
+      const sensitiveIgnored = authority.mixed && requestedSensitive.length > 0;
+      const allowedSensitiveActions = authority.mixed ? [] : requestedSensitive;
+
+      const existing = await mandateRepo.get(scopeKey).catch(() => null);
+      if (existing && existing.status === "active") {
+        await cancelQueuedMandateMessages(existing).catch(() => 0);
+      }
+
+      const now = Date.now();
+      const next: WatchMandateState = {
+        mandateId: `wm_${randomUUID().slice(0, 12)}`,
+        scopeKey,
+        mainThreadId,
+        companionThreadId,
+        bindingEpoch,
+        status: "active",
+        goal,
+        doneCriteria,
+        ownerRequestText: authority.ownerRequestText,
+        ...(authority.mixed ? { activatedInMixedTurn: true } : {}),
+        ...(allowedSensitiveActions.length > 0 ? { allowedSensitiveActions } : {}),
+        sentCount: 0,
+        maxMessages,
+        currentTriggerTurnKey: authority.turnKey,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const saved = await mandateRepo.withScopeLock(scopeKey, () => mandateRepo.save(scopeKey, next));
+      bb.log.info(
+        `${LOG_PREFIX} started scope=${scopeKey} companion=${companionThreadId} maxMessages=${maxMessages} mixed=${authority.mixed}`,
+      );
+      return {
+        ok: true,
+        action: "start",
+        mandate: saved,
+        ...(sensitiveIgnored
+          ? {
+              sensitiveActionsIgnoredInMixedTurn: true,
+              note: "allowedSensitiveActions was ignored because this turn came from a mixed queue. Ask the owner in a clean message before any sensitive action.",
+            }
+          : {}),
+      };
+    }
+
+    if (params.action === "resume") {
+      if (!authority?.authorized) {
+        bb.log.warn(
+          `${LOG_PREFIX} resume-rejected-non-owner scope=${scopeKey} companion=${companionThreadId}`,
+        );
+        return {
+          ok: false,
+          error: "owner_turn_required",
+          message: "Only an owner-initiated turn in the right Profi chat can resume a paused Watch mandate.",
+        };
+      }
+      if (copilotState.mode !== "watch") {
+        return {
+          ok: false,
+          error: "watch_mode_required",
+          message: `Nearby mode is currently "${copilotState.mode}". Switch to "watch" mode before resuming.`,
+        };
+      }
+      const existing = await mandateRepo.get(scopeKey);
+      if (
+        !existing ||
+        existing.status !== "paused" ||
+        existing.companionThreadId !== companionThreadId ||
+        existing.mainThreadId !== mainThreadId
+      ) {
+        return {
+          ok: false,
+          error: "no_paused_mandate",
+          message: "There is no paused Watch mandate for this left-right chat pair to resume.",
+        };
+      }
+      if (existing.sentCount >= existing.maxMessages) {
+        return {
+          ok: false,
+          error: "limit_reached",
+          message: `Mandate already reached its limit (${existing.sentCount}/${existing.maxMessages}). Start a new mandate if needed.`,
+        };
+      }
+      const requestedSensitive = sanitizeSensitiveActions(params.allowedSensitiveActions);
+      const sensitiveIgnored = authority.mixed && requestedSensitive.length > 0;
+      const updated = await mandateRepo.update(scopeKey, (current) => {
+        if (!current || current.status !== "paused") return null;
+        const {
+          pauseReason: _dropPause,
+          pauseDetail: _dropDetail,
+          ownerInterventionNotified: _dropNotified,
+          ...rest
+        } = current;
+        const nextAllowed =
+          !authority.mixed && requestedSensitive.length > 0
+            ? requestedSensitive
+            : current.allowedSensitiveActions;
+        return {
+          ...rest,
+          bindingEpoch,
+          status: "active",
+          ownerRequestText: authority.ownerRequestText || current.ownerRequestText,
+          ...(authority.mixed ? { activatedInMixedTurn: true } : {}),
+          ...(nextAllowed && nextAllowed.length > 0 ? { allowedSensitiveActions: nextAllowed } : {}),
+          currentTriggerTurnKey: authority.turnKey,
+          updatedAt: Date.now(),
+        };
+      });
+      bb.log.info(`${LOG_PREFIX} resumed scope=${scopeKey} companion=${companionThreadId}`);
+      return {
+        ok: true,
+        action: "resume",
+        mandate: updated,
+        ...(sensitiveIgnored
+          ? {
+              sensitiveActionsIgnoredInMixedTurn: true,
+              note: "allowedSensitiveActions was ignored in a mixed queued turn.",
+            }
+          : {}),
+      };
+    }
+
+    if (params.action === "pause") {
+      const existing = await mandateRepo.get(scopeKey);
+      if (!existing || existing.status !== "active" || existing.companionThreadId !== companionThreadId) {
+        return { ok: false, error: "no_active_mandate" };
+      }
+      const pauseReason: WatchMandatePauseReason = authority?.authorized
+        ? "owner_paused"
+        : "needs_owner";
+      const updated = await pauseForScopeEvent(scopeKey, pauseReason, params.reason);
+      return { ok: true, action: "pause", mandate: updated };
+    }
+
+    if (params.action === "complete") {
+      const existing = await mandateRepo.get(scopeKey);
+      if (
+        !existing ||
+        (existing.status !== "active" && existing.status !== "paused") ||
+        existing.companionThreadId !== companionThreadId
+      ) {
+        return { ok: false, error: "no_open_mandate" };
+      }
+      const summary = normalizeWatchMandateSummary(params.summary);
+      if (!summary) {
+        return {
+          ok: false,
+          error: "summary_required",
+          message: "Provide summary with done, verified, and remaining fields when completing a mandate.",
+        };
+      }
+      bumpOpEpoch(scopeKey);
+      await cancelQueuedMandateMessages(existing).catch(() => 0);
+      const updated = await mandateRepo.update(scopeKey, (current) => {
+        if (!current) return null;
+        const {
+          pendingQueuedMessageId: _dropPending,
+          pauseReason: _dropPause,
+          pauseDetail: _dropDetail,
+          ownerInterventionNotified: _dropNotified,
+          ...rest
+        } = current;
+        return {
+          ...rest,
+          status: "completed",
+          summary,
+          updatedAt: Date.now(),
+        };
+      });
+      bb.log.info(`${LOG_PREFIX} completed scope=${scopeKey} sent=${updated?.sentCount ?? existing.sentCount}`);
+      return { ok: true, action: "complete", mandate: updated };
+    }
+
+    // action === "stop"
+    const existing = await mandateRepo.get(scopeKey);
+    if (!existing || existing.companionThreadId !== companionThreadId) {
+      return { ok: false, error: "no_open_mandate" };
+    }
+    const stopSummary = normalizeWatchMandateSummary(params.summary);
+    const stopRes = await stopMandate(
+      scopeKey,
+      authority?.authorized ? "owner_stopped" : "agent_stopped",
+      stopSummary,
+    );
+    return {
+      ok: stopRes.ok,
+      action: "stop",
+      cancelledQueuedCount: stopRes.cancelledQueuedCount,
+      mandate: stopRes.mandate,
+    };
+  };
+
+  const sendToLeftThreadTool = async (
+    params: SendToLeftThreadParams,
+    ctx: { threadId: string },
+  ): Promise<Record<string, unknown>> => {
+    const companionThreadId = ctx.threadId?.trim();
+    if (!companionThreadId) {
+      return { ok: false, error: "missing_thread_context" };
+    }
+    const rawMessage = typeof params.message === "string" ? params.message.trim() : "";
+    if (!rawMessage) {
+      return { ok: false, error: "empty_message", message: "Message to left thread cannot be empty." };
+    }
+
+    const pair = await resolveBoundCompanionPair(companionThreadId);
+    if (!pair) {
+      return {
+        ok: false,
+        error: "not_bound_to_left_thread",
+        message: "This Profi chat is not currently bound to a left chat.",
+      };
+    }
+    const { scopeKey, mainThreadId, bindingEpoch } = pair;
+
+    // Step 1: Validate & reserve atomically under scopeLock BEFORE calling threads.send
+    // so retries after a crash or plugin reload can never produce a duplicate message.
+    const reservation = await mandateRepo.withScopeLock(scopeKey, async () => {
+      const copilotState = await copilotRepo.getState(scopeKey);
+      if (copilotState.mode !== "watch") {
+        return {
+          ok: false as const,
+          result: {
+            ok: false,
+            error: "watch_mode_required",
+            message: `Nearby mode is "${copilotState.mode}". Left-chat auto-send requires Watch mode.`,
+          },
+        };
+      }
+      const mandate = await mandateRepo.get(scopeKey);
+      if (
+        !mandate ||
+        mandate.status !== "active" ||
+        mandate.companionThreadId !== companionThreadId ||
+        mandate.mainThreadId !== mainThreadId ||
+        mandate.bindingEpoch !== bindingEpoch
+      ) {
+        return {
+          ok: false as const,
+          result: {
+            ok: false,
+            error: "no_active_mandate",
+            message: "No active Watch mandate is bound to this left-right chat pair.",
+          },
+        };
+      }
+
+      const triggerTurnKey = mandate.currentTriggerTurnKey;
+      if (!triggerTurnKey) {
+        return {
+          ok: false as const,
+          result: {
+            ok: false,
+            error: "missing_trigger_turn",
+            message: "Wait for a new left-chat reply before sending another message.",
+          },
+        };
+      }
+
+      if (mandate.lastSentForTurnKey === triggerTurnKey) {
+        return {
+          ok: false as const,
+          result: {
+            ok: false,
+            error: "already_sent_for_turn",
+            message:
+              "You already sent one message for this turn. Wait for the next left-chat reply before sending again.",
+          },
+        };
+      }
+
+      if (mandate.sentCount >= mandate.maxMessages) {
+        const stopped: WatchMandateState = {
+          ...mandate,
+          status: "stopped",
+          stopReason: "limit_reached",
+          updatedAt: Date.now(),
+        };
+        delete stopped.pendingQueuedMessageId;
+        await mandateRepo.save(scopeKey, stopped);
+        return {
+          ok: false as const,
+          result: {
+            ok: false,
+            error: "limit_reached",
+            sentCount: stopped.sentCount,
+            maxMessages: stopped.maxMessages,
+            message: `Message limit reached (${stopped.sentCount}/${stopped.maxMessages}). Stop and report a summary to the owner.`,
+          },
+        };
+      }
+
+      const now = Date.now();
+      const opEpoch = getOpEpoch(scopeKey);
+      const reserved: WatchMandateState = {
+        ...mandate,
+        sentCount: mandate.sentCount + 1,
+        lastSentForTurnKey: triggerTurnKey,
+        lastSentAt: now,
+        updatedAt: now,
+      };
+      await mandateRepo.save(scopeKey, reserved);
+      return {
+        ok: true as const,
+        opEpoch,
+        triggerTurnKey,
+        mandate: reserved,
+      };
+    });
+
+    if (!reservation.ok) {
+      return reservation.result;
+    }
+
+    const prefs = await getPrefs().catch(() => null);
+    const locale = resolveLocale(prefs, `${reservation.mandate.goal}\n${rawMessage}`);
+    const signedText = formatSignedMandateLeftMessage(rawMessage, locale);
+
+    // Step 2: Send outside scopeLock so Stop / Owner-intervention never blocks behind network I/O.
+    type SendThreadRes = {
+      delivery?: "sent" | "queued";
+      messageSequence?: number | null;
+      queuedMessage?: { id?: string } | null;
+    } | null;
+    let sendRes: SendThreadRes = null;
+    try {
+      sendRes = (await bb.sdk.threads.send({
+        threadId: mainThreadId,
+        input: [{ type: "text", text: signedText, mentions: [] }],
+        mode: "queue-if-active",
+      })) as unknown as SendThreadRes;
+    } catch (err) {
+      bb.log.warn(
+        `${LOG_PREFIX} send-left-failed scope=${scopeKey} thread=${mainThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return {
+        ok: false,
+        error: "send_failed",
+        sentCount: reservation.mandate.sentCount,
+        maxMessages: reservation.mandate.maxMessages,
+        message: `Failed to deliver message to left chat: ${err instanceof Error ? err.message : String(err)}. Do not retry automatically without a new turn to avoid duplicates.`,
+      };
+    }
+
+    const delivery = sendRes?.delivery === "queued" ? "queued" : "sent";
+    const queuedMessageId =
+      typeof sendRes?.queuedMessage?.id === "string" && sendRes.queuedMessage.id.trim()
+        ? sendRes.queuedMessage.id.trim()
+        : undefined;
+    const messageSequence =
+      typeof sendRes?.messageSequence === "number" && Number.isSafeInteger(sendRes.messageSequence)
+        ? sendRes.messageSequence
+        : undefined;
+
+    // Step 3: Check if mandate was stopped/paused while send was in flight; if so, delete queued row immediately.
+    if (getOpEpoch(scopeKey) !== reservation.opEpoch) {
+      if (queuedMessageId) {
+        await bb.sdk.threads.queuedMessages
+          ?.delete?.({ threadId: mainThreadId, queuedMessageId })
+          .catch(() => undefined);
+      }
+      return {
+        ok: false,
+        error: "mandate_stopped_during_send",
+        message: "Mandate was stopped or paused while sending; queued message was cancelled.",
+      };
+    }
+
+    const saved = await mandateRepo.update(scopeKey, (current) => {
+      if (!current || current.mandateId !== reservation.mandate.mandateId) return null;
+      if (current.status !== "active") return null;
+      const nextQueueIds = queuedMessageId
+        ? appendUniqueCapped(current.recentQueuedMessageIds, queuedMessageId, MAX_WATCH_MANDATE_RECENT_QUEUE_IDS)
+        : current.recentQueuedMessageIds;
+      const nextSequences =
+        messageSequence !== undefined
+          ? appendUniqueCapped(current.sentMessageSequences, messageSequence, MAX_WATCH_MANDATE_SENT_SEQUENCES)
+          : current.sentMessageSequences;
+      const { pendingQueuedMessageId: _prevPending, ...rest } = current;
+      return {
+        ...rest,
+        ...(queuedMessageId ? { pendingQueuedMessageId: queuedMessageId } : {}),
+        ...(nextQueueIds && nextQueueIds.length > 0 ? { recentQueuedMessageIds: nextQueueIds } : {}),
+        ...(nextSequences && nextSequences.length > 0 ? { sentMessageSequences: nextSequences } : {}),
+        updatedAt: Date.now(),
+      };
+    });
+
+    if (saved && saved.status !== "active" && queuedMessageId) {
+      await bb.sdk.threads.queuedMessages
+        ?.delete?.({ threadId: mainThreadId, queuedMessageId })
+        .catch(() => undefined);
+    }
+
+    bb.log.info(
+      `${LOG_PREFIX} sent-left scope=${scopeKey} thread=${mainThreadId} count=${reservation.mandate.sentCount}/${reservation.mandate.maxMessages} delivery=${delivery}`,
+    );
+
+    return {
+      ok: true,
+      delivery,
+      sentCount: reservation.mandate.sentCount,
+      maxMessages: reservation.mandate.maxMessages,
+      remaining: Math.max(0, reservation.mandate.maxMessages - reservation.mandate.sentCount),
+      triggerTurnKey: reservation.triggerTurnKey,
+      ...(queuedMessageId ? { queuedMessageId } : {}),
+    };
+  };
+
+  const onCompanionClosedOrRebound = async (
+    companionThreadId: string,
+    reason: "companion_rebound" | "thread_closed",
+  ): Promise<void> => {
+    const cleanId = companionThreadId.trim();
+    if (!cleanId) return;
+    const matches = await mandateRepo.findByCompanionThreadId(cleanId).catch(() => []);
+    for (const entry of matches) {
+      if (entry.status === "active") {
+        await pauseForScopeEvent(entry.scopeKey, reason);
+      }
+    }
+  };
+
+  const onThreadClosed = async (threadId: string): Promise<void> => {
+    const cleanId = typeof threadId === "string" ? threadId.trim() : "";
+    if (!cleanId) return;
+    clearTurnAuthority(cleanId);
+    // 1. If closed thread is a left thread with an active mandate -> pause it.
+    await pauseForScopeEvent(`thread:${cleanId}`, "thread_closed").catch(() => undefined);
+    // 2. If closed thread is a right companion with an active mandate -> pause it.
+    await onCompanionClosedOrRebound(cleanId, "thread_closed").catch(() => undefined);
+  };
+
+  return {
+    recordMessageDispatch,
+    recordMessageDispatched,
+    recordMessageCancelled,
+    authorizeOwnerFirstCompanionTurn,
+    clearTurnAuthority,
+    getTurnAuthority,
+    getMandate,
+    getCachedMandate,
+    getRelayContext,
+    isMandateOwnedLeftTurn,
+    manageMandateTool,
+    sendToLeftThreadTool,
+    stopMandate,
+    pauseForScopeEvent,
+    onCompanionClosedOrRebound,
+    onThreadClosed,
+  };
+}

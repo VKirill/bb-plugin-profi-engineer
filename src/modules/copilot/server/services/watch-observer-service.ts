@@ -44,7 +44,9 @@ import {
   truncateWatchOwnerMessage,
   truncateWatchReply,
 } from "../../models/watch-prompts.ts";
+import { hasMandateSignaturePrefix } from "../../models/watch-mandate.ts";
 import type { CopilotRepository } from "../repositories/copilot-repository.ts";
+import type { WatchMandateService } from "./watch-mandate-service.ts";
 
 export const WATCH_JOB_KEY_PREFIX = "copilot-watch:";
 export { WATCH_WORKER_TITLE_PREFIX };
@@ -79,6 +81,7 @@ export interface WatchObserverServiceDeps {
   workerRunner: BackgroundWorkerRunner;
   mainThreadReader: MainThreadReader;
   getPrefs: () => Promise<ProfiPrefs>;
+  watchMandateService?: Pick<WatchMandateService, "getRelayContext" | "isMandateOwnedLeftTurn">;
   retryBaseMs?: number;
   retryMaxMs?: number;
 }
@@ -173,6 +176,8 @@ interface WatchTurn {
   replyCreatedAt: number;
   latestEventCreatedAt: number;
   senderThreadId?: string | null;
+  originPluginId?: string | null;
+  requestSequence?: number | null;
 }
 
 function detectMessageSourceFromText(text: string): WatchMessageSource {
@@ -238,11 +243,16 @@ function getEventSeq(ev: Record<string, unknown>): number | string | null {
   return null;
 }
 
-function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
+function extractTurnTimingFromRawEvents(
+  eventsDesc: readonly unknown[],
+  pluginId?: string,
+): {
   turnStartedAt: number;
   replyCreatedAt: number;
   latestEventCreatedAt: number;
   senderThreadId: string | null;
+  originPluginId: string | null;
+  requestSequence: number | null;
   messageSource: WatchMessageSource | null;
 } {
   let replyCreatedAt = 0;
@@ -251,6 +261,8 @@ function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
   let fallbackBeforeReply: {
     turnStartedAt: number;
     senderThreadId: string | null;
+    originPluginId: string | null;
+    requestSequence: number | null;
     messageSource: WatchMessageSource;
   } | null = null;
 
@@ -283,18 +295,36 @@ function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
         typeof data.senderThreadId === "string" && data.senderThreadId.trim()
           ? data.senderThreadId.trim()
           : null;
+      const originPlugin =
+        typeof data.originPluginId === "string" && data.originPluginId.trim()
+          ? data.originPluginId.trim()
+          : null;
+      const reqSeq =
+        typeof ev.sequence === "number" && Number.isSafeInteger(ev.sequence)
+          ? ev.sequence
+          : typeof ev.seq === "number" && Number.isSafeInteger(ev.seq)
+            ? ev.seq
+            : null;
       const initiator = typeof data.initiator === "string" ? data.initiator.trim().toLowerCase() : "";
       const sampleText = extractFirstTextFromTurnEventData(data);
       const fromText = sampleText ? detectMessageSourceFromText(sampleText) : "owner";
       let messageSource: WatchMessageSource = "owner";
-      if (initiator === "system" || fromText === "system") {
+      if (pluginId && originPlugin === pluginId && hasMandateSignaturePrefix(sampleText)) {
+        messageSource = "profi-mandate";
+      } else if (initiator === "system" || fromText === "system") {
         messageSource = "system";
       } else if (initiator === "agent" || sender !== null || fromText === "agent") {
         messageSource = "agent";
       }
       if (!seenReply) {
         if (!fallbackBeforeReply) {
-          fallbackBeforeReply = { turnStartedAt: createdAt, senderThreadId: sender, messageSource };
+          fallbackBeforeReply = {
+            turnStartedAt: createdAt,
+            senderThreadId: sender,
+            originPluginId: originPlugin,
+            requestSequence: reqSeq,
+            messageSource,
+          };
         }
         continue;
       }
@@ -303,6 +333,8 @@ function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
         replyCreatedAt,
         latestEventCreatedAt,
         senderThreadId: sender,
+        originPluginId: originPlugin,
+        requestSequence: reqSeq,
         messageSource,
       };
     }
@@ -312,6 +344,8 @@ function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
     replyCreatedAt,
     latestEventCreatedAt,
     senderThreadId: fallbackBeforeReply?.senderThreadId ?? null,
+    originPluginId: fallbackBeforeReply?.originPluginId ?? null,
+    requestSequence: fallbackBeforeReply?.requestSequence ?? null,
     messageSource: fallbackBeforeReply?.messageSource ?? null,
   };
 }
@@ -442,7 +476,7 @@ function normalizeWatchRelayReceipts(raw: unknown): WatchRelayReceipt[] {
 }
 
 export function createWatchObserverService(deps: WatchObserverServiceDeps): WatchObserverService {
-  const { bb, copilotRepo, workerRunner, mainThreadReader, getPrefs } = deps;
+  const { bb, copilotRepo, workerRunner, mainThreadReader, getPrefs, watchMandateService } = deps;
   const companionRepo = deps.companionRepo ?? { getCompanionId: async () => null };
   const retryBaseMs = deps.retryBaseMs ?? DEFAULT_RELAY_RETRY_BASE_MS;
   const retryMaxMs = deps.retryMaxMs ?? DEFAULT_RELAY_RETRY_MAX_MS;
@@ -796,7 +830,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       rawEvents = [];
     }
 
-    const timing = extractTurnTimingFromRawEvents(rawEvents);
+    const timing = extractTurnTimingFromRawEvents(rawEvents, bb.pluginId);
     const extracted = rawEvents.length > 0 ? extractMessagesFromEvents(rawEvents, 6) : [];
     let baseTurn = findLatestTurn(extracted);
 
@@ -846,6 +880,8 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       replyCreatedAt: timing.replyCreatedAt,
       latestEventCreatedAt: timing.latestEventCreatedAt,
       senderThreadId: timing.senderThreadId,
+      originPluginId: timing.originPluginId,
+      requestSequence: timing.requestSequence,
     };
   };
 
@@ -1284,7 +1320,13 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       const prefs = await getPrefs().catch(() => null);
       const sampleText = toSend.map((t) => `${t.ownerMessage}\n${t.agentReply}`).join("\n");
       const locale = resolveWatchLocale(prefs ?? ({ uiLocale: "auto" } as ProfiPrefs), sampleText);
-      const built = buildWatchRelayMessage({ turns: toSend, locale });
+      const latestTurnKey = toSend[toSend.length - 1]!.turnKey;
+      const mandateContext = watchMandateService
+        ? await watchMandateService
+            .getRelayContext(scopeKey, targetCompanionId, latestTurnKey)
+            .catch(() => ({ kind: "none" as const }))
+        : { kind: "none" as const };
+      const built = buildWatchRelayMessage({ turns: toSend, locale, mandateContext });
 
       // Re-verify mode, companion binding, and binding epoch immediately before calling threads.send
       // so a concurrent mode switch, detach, or companion rebind never leaks a relay.
@@ -1617,9 +1659,23 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         return;
       }
 
-      // Anti-loop: allow owner-requested Profi->left tasks to relay back (unless left replied directly),
-      // and skip ONLY a real loop where the message left was sent during a companion turn started by auto-relay.
-      if (turn.senderThreadId && turn.senderThreadId === companionThreadId) {
+      // Anti-loop: allow mandate-sent turns (originPluginId === bb.pluginId + mandate signature)
+      // and owner-requested Profi->left tasks to relay back (unless left replied directly),
+      // while skipping auto-relay loops where left was messaged via bb thread tell during an auto-relay turn.
+      const isMandateTurn = watchMandateService
+        ? await watchMandateService
+            .isMandateOwnedLeftTurn(scopeKey, companionThreadId, {
+              originPluginId: turn.originPluginId,
+              ownerMessage: turn.ownerMessage,
+              turnStartedAt: turn.turnStartedAt,
+              requestSequence: turn.requestSequence,
+            })
+            .catch(() => false)
+        : false;
+      if (isMandateTurn && turn.messageSource !== "profi-mandate") {
+        turn.messageSource = "profi-mandate";
+      }
+      if (!isMandateTurn && turn.senderThreadId && turn.senderThreadId === companionThreadId) {
         const isLoop = await isCompanionAutoRelayLoop(companionThreadId, turn.turnStartedAt);
         if (isLoop) {
           bb.log.debug(`[copilot.watch] skip-auto-relay-loop scope=${scopeKey}`);

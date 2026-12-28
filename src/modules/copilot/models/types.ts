@@ -67,7 +67,63 @@ export interface LeadCycleState {
   updatedAt: number;
 }
 
-export type WatchMessageSource = "owner" | "agent" | "system";
+export type WatchMessageSource = "owner" | "agent" | "system" | "profi-mandate";
+
+export type WatchMandateStatus = "active" | "paused" | "completed" | "stopped";
+
+export type WatchMandatePauseReason =
+  | "owner_intervened"
+  | "companion_rebound"
+  | "thread_closed"
+  | "watch_disabled"
+  | "needs_owner"
+  | "owner_paused";
+
+export type WatchMandateStopReason = "owner_stopped" | "limit_reached" | "agent_stopped";
+
+export interface WatchMandateSummary {
+  done: string;
+  verified: string;
+  remaining: string;
+}
+
+export interface WatchMandateState {
+  mandateId: string;
+  scopeKey: string;
+  mainThreadId: string;
+  companionThreadId: string;
+  bindingEpoch: number;
+  status: WatchMandateStatus;
+  goal: string;
+  doneCriteria: string;
+  /** Exact visible text from the owner's own row(s) that started or resumed this mandate. */
+  ownerRequestText: string;
+  /** True when activation happened in a mixed queued dispatch containing non-owner rows. */
+  activatedInMixedTurn?: boolean;
+  /** Sensitive actions explicitly allowed by the owner in a pure (non-mixed) owner turn. */
+  allowedSensitiveActions?: string[];
+  sentCount: number;
+  maxMessages: number;
+  /** Turn key for which the last left-chat message was sent (enforces <= 1 message per turn). */
+  lastSentForTurnKey?: string;
+  /** Current trigger turn key eligible for sending (owner turn key or latest relayed left turn key). */
+  currentTriggerTurnKey?: string;
+  /** Queued message ID currently waiting in the left thread's queue. */
+  pendingQueuedMessageId?: string;
+  /** Recent queued message IDs created by this mandate (for reliable cancellation on Stop). */
+  recentQueuedMessageIds?: string[];
+  /** Recent message sequences sent to the left thread by this mandate. */
+  sentMessageSequences?: number[];
+  lastSentAt?: number;
+  pauseReason?: WatchMandatePauseReason;
+  pauseDetail?: string;
+  stopReason?: WatchMandateStopReason;
+  summary?: WatchMandateSummary;
+  /** Tracks whether a post-owner-intervention pause notice was already relayed to Profi. */
+  ownerInterventionNotified?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface WatchPendingTurn {
   turnKey: string;
@@ -93,6 +149,7 @@ export interface CopilotState {
   watchPendingCount?: number;
   watchRelayedTurnKeys?: string[];
   watchEnabledAt?: number;
+  watchMandate?: WatchMandateState;
   leadCycle?: LeadCycleState;
   proposals?: CopilotProposal[];
   aifChatAvailable?: boolean;
@@ -132,6 +189,9 @@ export interface WatchRelayReceipt {
 export const COPILOT_MODE_PREFIX = "copilot:mode:";
 export const COPILOT_STATE_PREFIX = "copilot:state:";
 export const WATCH_RECEIPTS_PREFIX = "copilot:watch-receipts:";
+export const WATCH_MANDATE_PREFIX = "copilot:mandate:";
+export const MAX_WATCH_MANDATE_RECENT_QUEUE_IDS = 12;
+export const MAX_WATCH_MANDATE_SENT_SEQUENCES = 24;
 export const MAX_WATCH_RELAY_RECEIPTS = 20;
 export const MAX_SEEN_HINT_FINGERPRINTS = 30;
 export const MAX_WATCH_PENDING_TURNS = 20;

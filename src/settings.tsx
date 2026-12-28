@@ -59,6 +59,7 @@ export function ProfiSettingsSection() {
   const [manualKey, setManualKey] = useState("");
   const [userProfileDraft, setUserProfileDraft] = useState("");
   const [profileDirty, setProfileDirty] = useState(false);
+  const [mandateLimitDraft, setMandateLimitDraft] = useState("30");
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
@@ -79,6 +80,12 @@ export function ProfiSettingsSection() {
       setUserProfileDraft(prefsQuery.data.userProfile ?? "");
     }
   }, [prefsQuery.data, profileDirty]);
+
+  useEffect(() => {
+    if (typeof prefsQuery.data?.watchMandateMaxMessages === "number") {
+      setMandateLimitDraft(String(prefsQuery.data.watchMandateMaxMessages));
+    }
+  }, [prefsQuery.data?.watchMandateMaxMessages]);
 
   // Live BB default model from the active composer (synced automatically with BB).
   const bbDefaultSelection = useMemo(() => {
@@ -426,6 +433,56 @@ export function ProfiSettingsSection() {
             <option value={50}>{tr("settingsCtx50")}</option>
             <option value={100}>{tr("settingsCtx100")}</option>
           </select>
+        </div>
+
+        <div className="pe-field-row">
+          <label className="pe-label" htmlFor="pe-mandate-limit">
+            {tr("settingsMandateLimitLabel")}
+          </label>
+          <div className="pe-inline-input">
+            <input
+              id="pe-mandate-limit"
+              type="number"
+              min={1}
+              max={200}
+              step={1}
+              className="pe-input pe-mandate-limit-input"
+              value={mandateLimitDraft}
+              disabled={saving}
+              onChange={(e) => setMandateLimitDraft(e.target.value)}
+              onBlur={() => {
+                const parsed = Math.round(Number(mandateLimitDraft));
+                const clamped = Number.isFinite(parsed)
+                  ? Math.max(1, Math.min(200, parsed))
+                  : prefs.watchMandateMaxMessages;
+                setMandateLimitDraft(String(clamped));
+                if (clamped !== prefs.watchMandateMaxMessages) {
+                  void savePatch({ watchMandateMaxMessages: clamped });
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="pe-btn-secondary"
+              disabled={
+                saving ||
+                !Number.isFinite(Number(mandateLimitDraft)) ||
+                Math.max(1, Math.min(200, Math.round(Number(mandateLimitDraft)))) ===
+                  prefs.watchMandateMaxMessages
+              }
+              onClick={() => {
+                const parsed = Math.round(Number(mandateLimitDraft));
+                const clamped = Number.isFinite(parsed)
+                  ? Math.max(1, Math.min(200, parsed))
+                  : prefs.watchMandateMaxMessages;
+                setMandateLimitDraft(String(clamped));
+                void savePatch({ watchMandateMaxMessages: clamped });
+              }}
+            >
+              {tr("settingsSaveBtn")}
+            </button>
+          </div>
+          <p className="pe-settings-hint">{tr("settingsMandateLimitHint")}</p>
         </div>
       </div>
 

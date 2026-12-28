@@ -47,9 +47,15 @@ export interface ProfiPrefs {
   defaultSendMode: SendMode;
   /** How many recent messages to read from the main thread (5..20). */
   contextMessagesLimit: number;
+  /** Maximum messages Profi may auto-send to the left chat during one Watch mandate (1..200, default 30). */
+  watchMandateMaxMessages: number;
   /** Interface language preference ("auto" detects from BB/browser). */
   uiLocale: UiLocalePref;
 }
+
+export const DEFAULT_WATCH_MANDATE_MAX_MESSAGES = 30;
+export const MIN_WATCH_MANDATE_MAX_MESSAGES = 1;
+export const MAX_WATCH_MANDATE_MAX_MESSAGES = 200;
 
 export const DEFAULT_PREFS: ProfiPrefs = {
   providerId: "",
@@ -69,6 +75,7 @@ export const DEFAULT_PREFS: ProfiPrefs = {
   autoOpenOnNewThread: false,
   defaultSendMode: "draft",
   contextMessagesLimit: 12,
+  watchMandateMaxMessages: DEFAULT_WATCH_MANDATE_MAX_MESSAGES,
   uiLocale: "auto",
 };
 
@@ -132,6 +139,13 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
       : DEFAULT_PREFS.defaultSendMode;
   const limitNum = typeof src.contextMessagesLimit === "number" ? Math.round(src.contextMessagesLimit) : DEFAULT_PREFS.contextMessagesLimit;
   const contextMessagesLimit = Number.isFinite(limitNum) && limitNum >= 1 ? limitNum : DEFAULT_PREFS.contextMessagesLimit;
+  const rawMandateLimit =
+    typeof src.watchMandateMaxMessages === "number"
+      ? Math.round(src.watchMandateMaxMessages)
+      : DEFAULT_WATCH_MANDATE_MAX_MESSAGES;
+  const watchMandateMaxMessages = Number.isFinite(rawMandateLimit)
+    ? Math.max(MIN_WATCH_MANDATE_MAX_MESSAGES, Math.min(MAX_WATCH_MANDATE_MAX_MESSAGES, rawMandateLimit))
+    : DEFAULT_WATCH_MANDATE_MAX_MESSAGES;
   const uiLocale: UiLocalePref =
     src.uiLocale === "en" || src.uiLocale === "ru" || src.uiLocale === "auto"
       ? src.uiLocale
@@ -155,6 +169,7 @@ export function normalizePrefs(raw: Record<string, unknown> | null | undefined, 
     autoOpenOnNewThread,
     defaultSendMode,
     contextMessagesLimit,
+    watchMandateMaxMessages,
     uiLocale,
   };
 }

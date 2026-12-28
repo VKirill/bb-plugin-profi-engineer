@@ -64,6 +64,7 @@ export interface CopilotRepository {
   saveActivation(receipt: ActivationReceipt): Promise<void>;
   removeActivation(receipt: ActivationReceipt): Promise<void>;
   getActiveLeadCycle(scopeKey: string): LeadCycleState | null;
+  getCachedMode(scopeKey: string): CopilotMode | null;
   listStateScopes(): Promise<string[]>;
   getState(scopeKey: string): Promise<CopilotState>;
   restoreLeadState(scopes?: readonly string[], startup?: boolean): Promise<{
@@ -114,6 +115,7 @@ function clampFingerprints(fingerprints: readonly string[]): string[] {
 export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
   // agents.configure is synchronous: an active Lead scope cannot be evicted by other chats.
   const activeLeadCycles = new Map<string, LeadCycleState>();
+  const cachedModes = new Map<string, CopilotMode>();
   const scopeLocks = new Map<string, Promise<unknown>>();
 
   const withScopeLock = <T>(scopeKey: string, fn: () => Promise<T>): Promise<T> => {
@@ -133,6 +135,7 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
   };
 
   const syncLeadCycle = (state: CopilotState): void => {
+    cachedModes.set(state.scopeKey, state.mode);
     if (state.mode === "lead") {
       activeLeadCycles.set(state.scopeKey, state.leadCycle ?? createDefaultLeadCycleState());
     } else {
@@ -463,6 +466,7 @@ export function createCopilotRepository(bb: BbPluginApi): CopilotRepository {
     saveActivation: (receipt) => bb.storage.kv.set(activationKey(receipt), receipt),
     removeActivation: async (receipt) => { await bb.storage.kv.delete(activationKey(receipt)); },
     getActiveLeadCycle: (scopeKey) => activeLeadCycles.get(scopeKey) ?? null,
+    getCachedMode: (scopeKey) => cachedModes.get(scopeKey) ?? null,
     listStateScopes: listLeadScopes,
     getState,
     restoreLeadState,

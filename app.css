@@ -4104,4 +4104,162 @@
   .pe-rebind-busy-toast {
     padding: 6px 10px;
   }
+
+  .pe-mandate-bar {
+    padding: 7px 9px;
+  }
+}
+
+/* ==================== Watch Mandate Bar ==================== */
+
+.pe-mandate-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  background: rgba(16, 185, 129, 0.08);
+  font-size: 12px;
+  line-height: 1.35;
+  min-inline-size: 0;
+}
+
+.pe-mandate-bar.is-paused {
+  background: rgba(245, 158, 11, 0.09);
+}
+
+.dark .pe-mandate-bar {
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.dark .pe-mandate-bar.is-paused {
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.pe-mandate-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.pe-mandate-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+}
+
+.pe-mandate-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.pe-mandate-badge.active {
+  background: rgba(16, 185, 129, 0.18);
+  color: #047857;
+}
+
+.dark .pe-mandate-badge.active {
+  background: rgba(16, 185, 129, 0.24);
+  color: #6ee7b7;
+}
+
+.pe-mandate-badge.paused {
+  background: rgba(245, 158, 11, 0.2);
+  color: #b45309;
+}
+
+.dark .pe-mandate-badge.paused {
+  background: rgba(245, 158, 11, 0.24);
+  color: #fcd34d;
+}
+
+.pe-mandate-count {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--muted, rgba(128, 128, 128, 0.14));
+  white-space: nowrap;
+}
+
+.pe-mandate-stop-btn {
+  margin-inline-start: auto;
+  padding: 3px 10px;
+  min-height: 26px;
+  border-radius: 7px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.12);
+  color: #b91c1c;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, opacity 0.14s;
+}
+
+.pe-mandate-stop-btn:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.2);
+}
+
+.pe-mandate-stop-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.dark .pe-mandate-stop-btn {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.pe-mandate-goal {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pe-mandate-owner-req {
+  font-size: 11.5px;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pe-mandate-owner-req-label {
+  font-weight: 600;
+}
+
+.pe-mandate-pause-note {
+  font-size: 11.5px;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
+}
+
+.pe-mandate-error {
+  font-size: 11.5px;
+  color: #dc2626;
+  overflow-wrap: anywhere;
+}
+
+.dark .pe-mandate-error {
+  color: #fca5a5;
+}
+
+.pe-mandate-limit-input {
+  max-inline-size: 96px;
 }

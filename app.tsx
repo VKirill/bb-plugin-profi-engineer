@@ -45,6 +45,7 @@ import {
 } from "./src/modules/companion/ui/companion-target-store";
 import { CopilotModeSwitcher } from "./src/modules/copilot/ui/CopilotModeSwitcher";
 import { LeadProgressBar } from "./src/modules/copilot/ui/LeadProgressBar";
+import { WatchMandateBar } from "./src/modules/copilot/ui/WatchMandateBar";
 import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
 import {
   composerBridge,
@@ -1006,7 +1007,10 @@ function ProfiEngineerSidebar(props: {
         }
         progressSlot={
           props.mainThreadId ? (
-            <LeadProgressBar scopeKey={`thread:${props.mainThreadId}`} />
+            <>
+              <WatchMandateBar scopeKey={`thread:${props.mainThreadId}`} />
+              <LeadProgressBar scopeKey={`thread:${props.mainThreadId}`} />
+            </>
           ) : undefined
         }
       />

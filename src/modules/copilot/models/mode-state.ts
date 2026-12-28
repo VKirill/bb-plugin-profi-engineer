@@ -18,6 +18,7 @@ import {
   type WatchSilentReason,
   type WatchWorkerDecision,
 } from "./types.ts";
+import { normalizeWatchMandateState } from "./watch-mandate.ts";
 
 const VALID_HINT_KINDS = new Set<CopilotHintKind>(["risk", "correction", "tip"]);
 const VALID_LEAD_STAGES = new Set<LeadStage>([
@@ -212,7 +213,12 @@ function normalizeProposal(raw: unknown, fallbackScopeKey: string): CopilotPropo
   };
 }
 
-const VALID_WATCH_SOURCES = new Set<WatchMessageSource>(["owner", "agent", "system"]);
+const VALID_WATCH_SOURCES = new Set<WatchMessageSource>([
+  "owner",
+  "agent",
+  "system",
+  "profi-mandate",
+]);
 
 function utf8ByteLength(text: string): number {
   if (typeof TextEncoder !== "undefined") {
@@ -367,6 +373,7 @@ export function normalizeCopilotState(
   }
 
   const aifChatAvailable = typeof rec.aifChatAvailable === "boolean" ? rec.aifChatAvailable : undefined;
+  const watchMandate = normalizeWatchMandateState(rec.watchMandate, scopeKey);
 
   return {
     scopeKey,
@@ -381,6 +388,7 @@ export function normalizeCopilotState(
     ...(cappedPendingTurns.length > 0 ? { watchPendingTurns: cappedPendingTurns } : {}),
     ...(cappedRelayedKeys.length > 0 ? { watchRelayedTurnKeys: cappedRelayedKeys } : {}),
     ...(watchEnabledAt !== undefined ? { watchEnabledAt } : {}),
+    ...(watchMandate ? { watchMandate } : {}),
     ...(leadCycle ? { leadCycle } : {}),
     ...(proposals !== undefined ? { proposals } : {}),
     ...(aifChatAvailable !== undefined ? { aifChatAvailable } : {}),

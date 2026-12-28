@@ -2,10 +2,13 @@ export {
   COPILOT_MODE_PREFIX,
   COPILOT_STATE_PREFIX,
   MAX_SEEN_HINT_FINGERPRINTS,
+  MAX_WATCH_MANDATE_RECENT_QUEUE_IDS,
+  MAX_WATCH_MANDATE_SENT_SEQUENCES,
   MAX_WATCH_PENDING_BYTES,
   MAX_WATCH_PENDING_TURNS,
   MAX_WATCH_RELAYED_TURN_KEYS,
   MAX_WATCH_RELAY_RECEIPTS,
+  WATCH_MANDATE_PREFIX,
   WATCH_RECEIPTS_PREFIX,
   type CopilotHint,
   type CopilotHintKind,
@@ -19,6 +22,11 @@ export {
   type LeadStage,
   type ObserverModelTriple,
   type WatchDraftCheckOutcome,
+  type WatchMandatePauseReason,
+  type WatchMandateState,
+  type WatchMandateStatus,
+  type WatchMandateStopReason,
+  type WatchMandateSummary,
   type WatchMessageSource,
   type WatchPendingTurn,
   type WatchRelayReceipt,
@@ -59,8 +67,22 @@ export {
   type WatchDraftCheckPromptInput,
   type WatchDraftMessage,
   type WatchIdlePromptInput,
+  type WatchRelayMandateContext,
   type WatchRelayMessagePart,
 } from "./models/watch-prompts.ts";
+
+export {
+  WATCH_MANDATE_SIGNATURE_EN,
+  WATCH_MANDATE_SIGNATURE_RU,
+  buildWatchMandateCompanionInstructions,
+  clampWatchMandateMaxMessages,
+  extractVisibleDispatchText,
+  formatSignedMandateLeftMessage,
+  hasMandateSignaturePrefix,
+  isPureOwnerDispatchRow,
+  normalizeWatchMandateState,
+  normalizeWatchMandateSummary,
+} from "./models/watch-mandate.ts";
 
 export {
   LEAD_STAGES,
@@ -96,5 +118,18 @@ export {
   createCopilotModeService,
   type CopilotModeService,
 } from "./server/services/copilot-mode-service.ts";
+export {
+  createWatchMandateRepository,
+  type WatchMandateRepository,
+} from "./server/repositories/watch-mandate-repository.ts";
+export {
+  createWatchMandateService,
+  type ManageWatchMandateParams,
+  type SendToLeftThreadParams,
+  type TurnAuthorityRecord,
+  type WatchMandateRelayContext,
+  type WatchMandateService,
+  type WatchMandateServiceDeps,
+} from "./server/services/watch-mandate-service.ts";
 export type { WatchObserverService } from "./server/services/watch-observer-service.ts";
 export type { LeadOrchestratorService } from "./server/services/lead-orchestrator-service.ts";

@@ -109,6 +109,7 @@ const prefsSchema = z.object({
   autoOpenOnNewThread: z.boolean(),
   defaultSendMode: z.enum(["draft", "send"]),
   contextMessagesLimit: z.number(),
+  watchMandateMaxMessages: z.number(),
   uiLocale: z.enum(["auto", "en", "ru"]),
 });
 
@@ -341,6 +342,50 @@ const leadCycleStateSchema = z.object({
   updatedAt: z.number(),
 });
 
+const watchMandateSummarySchema = z.object({
+  done: z.string(),
+  verified: z.string(),
+  remaining: z.string(),
+});
+
+const watchMandateStateSchema = z.object({
+  mandateId: z.string(),
+  scopeKey: z.string(),
+  mainThreadId: z.string(),
+  companionThreadId: z.string(),
+  bindingEpoch: z.number(),
+  status: z.enum(["active", "paused", "completed", "stopped"]),
+  goal: z.string(),
+  doneCriteria: z.string(),
+  ownerRequestText: z.string(),
+  activatedInMixedTurn: z.boolean().optional(),
+  allowedSensitiveActions: z.array(z.string()).optional(),
+  sentCount: z.number(),
+  maxMessages: z.number(),
+  lastSentForTurnKey: z.string().optional(),
+  currentTriggerTurnKey: z.string().optional(),
+  pendingQueuedMessageId: z.string().optional(),
+  recentQueuedMessageIds: z.array(z.string()).optional(),
+  sentMessageSequences: z.array(z.number()).optional(),
+  lastSentAt: z.number().optional(),
+  pauseReason: z
+    .enum([
+      "owner_intervened",
+      "companion_rebound",
+      "thread_closed",
+      "watch_disabled",
+      "needs_owner",
+      "owner_paused",
+    ])
+    .optional(),
+  pauseDetail: z.string().optional(),
+  stopReason: z.enum(["owner_stopped", "limit_reached", "agent_stopped"]).optional(),
+  summary: watchMandateSummarySchema.optional(),
+  ownerInterventionNotified: z.boolean().optional(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
 const copilotStateSchema = z.object({
   scopeKey: z.string(),
   mode: copilotModeSchema,
@@ -352,6 +397,7 @@ const copilotStateSchema = z.object({
   watchPendingCount: z.number().optional(),
   watchRelayedTurnKeys: z.array(z.string()).optional(),
   watchEnabledAt: z.number().optional(),
+  watchMandate: watchMandateStateSchema.optional(),
   leadCycle: leadCycleStateSchema.optional(),
   proposals: z.array(copilotProposalSchema).optional(),
   aifChatAvailable: z.boolean().optional(),
@@ -391,6 +437,7 @@ export const rpcContract = defineRpcContract({
       autoOpenOnNewThread: z.boolean().optional(),
       defaultSendMode: z.enum(["draft", "send"]).optional(),
       contextMessagesLimit: z.number().optional(),
+      watchMandateMaxMessages: z.number().int().min(1).max(200).optional(),
       uiLocale: z.enum(["auto", "en", "ru"]).optional(),
     }),
     output: prefsSchema,
@@ -823,5 +870,15 @@ export const rpcContract = defineRpcContract({
       state: copilotStateSchema,
     }),
     tags: ({ scopeKey }) => ["copilot", `copilot:${scopeKey}`],
+  },
+  stopWatchMandate: {
+    input: z.object({
+      scopeKey: z.string().min(1),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      cancelledQueuedCount: z.number(),
+      state: copilotStateSchema,
+    }),
   },
 });
