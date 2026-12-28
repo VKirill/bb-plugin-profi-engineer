@@ -202,7 +202,8 @@ function extractFirstTextFromTurnEventData(data: Record<string, unknown>): strin
   if (Array.isArray(data.input)) {
     for (const part of data.input) {
       const rec = asRecord(part);
-      if (rec && typeof rec.text === "string" && rec.text.trim()) {
+      if (!rec || rec.visibility === "agent-only") continue;
+      if (typeof rec.text === "string" && rec.text.trim()) {
         return rec.text.trim();
       }
     }
@@ -210,6 +211,13 @@ function extractFirstTextFromTurnEventData(data: Record<string, unknown>): strin
   if (typeof data.prompt === "string" && data.prompt.trim()) return data.prompt.trim();
   if (typeof data.text === "string" && data.text.trim()) return data.text.trim();
   return "";
+}
+
+function getEventSeq(ev: Record<string, unknown>): number | string | null {
+  const raw = ev.seq ?? ev.sequence;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) return raw.trim();
+  return null;
 }
 
 function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
@@ -222,6 +230,12 @@ function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
   let replyCreatedAt = 0;
   let latestEventCreatedAt = 0;
   let seenReply = false;
+  let fallbackBeforeReply: {
+    turnStartedAt: number;
+    senderThreadId: string | null;
+    messageSource: WatchMessageSource;
+  } | null = null;
+
   for (const raw of eventsDesc) {
     const ev = asRecord(raw);
     if (!ev) continue;
@@ -260,6 +274,12 @@ function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
       } else if (initiator === "agent" || sender !== null || fromText === "agent") {
         messageSource = "agent";
       }
+      if (!seenReply) {
+        if (!fallbackBeforeReply) {
+          fallbackBeforeReply = { turnStartedAt: createdAt, senderThreadId: sender, messageSource };
+        }
+        continue;
+      }
       return {
         turnStartedAt: createdAt,
         replyCreatedAt,
@@ -270,11 +290,11 @@ function extractTurnTimingFromRawEvents(eventsDesc: readonly unknown[]): {
     }
   }
   return {
-    turnStartedAt: 0,
+    turnStartedAt: fallbackBeforeReply?.turnStartedAt ?? 0,
     replyCreatedAt,
     latestEventCreatedAt,
-    senderThreadId: null,
-    messageSource: null,
+    senderThreadId: fallbackBeforeReply?.senderThreadId ?? null,
+    messageSource: fallbackBeforeReply?.messageSource ?? null,
   };
 }
 
@@ -539,6 +559,60 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
   };
 
+  type ThreadEventTypesFilter = NonNullable<
+    Parameters<BbPluginApi["sdk"]["threads"]["events"]["list"]>[0]["types"]
+  >;
+
+  const listEventsPaged = async (opts: {
+    threadId: string;
+    types: ThreadEventTypesFilter;
+    pageSize: number;
+    maxPages: number;
+    stopWhen?: (accumulatedDesc: readonly unknown[]) => boolean;
+  }): Promise<{ events: unknown[]; listed: boolean }> => {
+    const listFn = bb.sdk?.threads?.events?.list;
+    if (typeof listFn !== "function") return { events: [], listed: false };
+    const accumulated: unknown[] = [];
+    let beforeSeq: number | string | undefined;
+    let listed = false;
+
+    for (let pageIdx = 0; pageIdx < opts.maxPages; pageIdx += 1) {
+      const pageRaw = await listFn({
+        threadId: opts.threadId,
+        limit: opts.pageSize,
+        order: "desc",
+        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+        types: opts.types,
+      });
+      if (!Array.isArray(pageRaw)) break;
+      listed = true;
+      if (pageRaw.length === 0) break;
+      accumulated.push(...pageRaw);
+      if (opts.stopWhen?.(accumulated)) break;
+      if (pageRaw.length < opts.pageSize) break;
+      const lastEv = asRecord(pageRaw[pageRaw.length - 1]);
+      const nextBeforeSeq = lastEv ? getEventSeq(lastEv) : null;
+      if (nextBeforeSeq === null || nextBeforeSeq === beforeSeq) break;
+      beforeSeq = nextBeforeSeq;
+    }
+
+    return { events: accumulated, listed };
+  };
+
+  const resolveCompanionIdSafe = async (
+    scopeKey: string,
+  ): Promise<{ ok: true; companionId: string | null } | { ok: false }> => {
+    try {
+      const companionId = await companionRepo.getCompanionId(scopeKey);
+      return { ok: true, companionId };
+    } catch (err) {
+      bb.log.warn(
+        `[copilot.watch] companion-lookup-failed scope=${scopeKey} code=${toSafeWatchErrorCode(err, "storage_error")}`,
+      );
+      return { ok: false };
+    }
+  };
+
   const readLatestLeftTurn = async (
     threadId: string,
     fallbackAssistantText?: string | null,
@@ -546,14 +620,18 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     let rawEvents: unknown[] = [];
     let listedDirectly = false;
     try {
-      const listFn = bb.sdk?.threads?.events?.list;
-      if (typeof listFn === "function") {
-        const res = await listFn({ threadId, limit: 30, order: "desc" });
-        if (Array.isArray(res)) {
-          rawEvents = res;
-          listedDirectly = true;
-        }
-      }
+      const paged = await listEventsPaged({
+        threadId,
+        types: ["client/turn/requested", "item/completed", "turn/completed"],
+        pageSize: 100,
+        maxPages: 5,
+        stopWhen: (acc) => {
+          const turn = findLatestTurn(extractMessagesFromEvents(acc, 6));
+          return Boolean(turn?.agentReply && turn.ownerMessage);
+        },
+      });
+      rawEvents = paged.events;
+      listedDirectly = paged.listed;
     } catch {
       rawEvents = [];
     }
@@ -621,34 +699,48 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     leftTurnStartedAt: number,
   ): Promise<boolean> => {
     try {
-      const listFn = bb.sdk?.threads?.events?.list;
-      if (typeof listFn === "function") {
-        const events = await listFn({ threadId: companionThreadId, limit: 30, order: "desc" });
-        if (Array.isArray(events)) {
-          let fallbackLatest: { originPluginId: string } | null = null;
-          for (const raw of events) {
+      const { events } = await listEventsPaged({
+        threadId: companionThreadId,
+        types: ["client/turn/requested"],
+        pageSize: 50,
+        maxPages: 3,
+        stopWhen: (acc) => {
+          for (const raw of acc) {
             const ev = asRecord(raw);
-            if (!ev) continue;
-            if (String(ev.type ?? ev.kind ?? "") !== "client/turn/requested") continue;
-            const data = asRecord(ev.data) ?? asRecord(ev.payload) ?? ev;
-            const originPluginId =
-              typeof data.originPluginId === "string" ? data.originPluginId.trim() : "";
+            if (!ev || String(ev.type ?? ev.kind ?? "") !== "client/turn/requested") continue;
             const createdAt =
               typeof ev.createdAt === "number" && Number.isFinite(ev.createdAt) ? ev.createdAt : 0;
-            if (!fallbackLatest) {
-              fallbackLatest = { originPluginId };
+            if (leftTurnStartedAt <= 0 || (createdAt > 0 && createdAt <= leftTurnStartedAt)) {
+              return true;
             }
-            if (leftTurnStartedAt > 0 && createdAt > 0) {
-              if (createdAt <= leftTurnStartedAt) {
-                return originPluginId === bb.pluginId;
-              }
-            } else {
+          }
+          return false;
+        },
+      });
+      if (events.length > 0) {
+        let fallbackLatest: { originPluginId: string } | null = null;
+        for (const raw of events) {
+          const ev = asRecord(raw);
+          if (!ev) continue;
+          if (String(ev.type ?? ev.kind ?? "") !== "client/turn/requested") continue;
+          const data = asRecord(ev.data) ?? asRecord(ev.payload) ?? ev;
+          const originPluginId =
+            typeof data.originPluginId === "string" ? data.originPluginId.trim() : "";
+          const createdAt =
+            typeof ev.createdAt === "number" && Number.isFinite(ev.createdAt) ? ev.createdAt : 0;
+          if (!fallbackLatest) {
+            fallbackLatest = { originPluginId };
+          }
+          if (leftTurnStartedAt > 0 && createdAt > 0) {
+            if (createdAt <= leftTurnStartedAt) {
               return originPluginId === bb.pluginId;
             }
+          } else {
+            return originPluginId === bb.pluginId;
           }
-          if (fallbackLatest) {
-            return fallbackLatest.originPluginId === bb.pluginId;
-          }
+        }
+        if (fallbackLatest) {
+          return fallbackLatest.originPluginId === bb.pluginId;
         }
       }
     } catch {
@@ -703,26 +795,51 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     try {
-      const listFn = bb.sdk?.threads?.events?.list;
-      if (typeof listFn === "function") {
-        const events = await listFn({ threadId: companionThreadId, limit: 25, order: "desc" });
-        if (Array.isArray(events)) {
-          for (const raw of events) {
+      const { events } = await listEventsPaged({
+        threadId: companionThreadId,
+        types: ["client/turn/requested"],
+        pageSize: 50,
+        maxPages: 3,
+        stopWhen: (acc) => {
+          for (const raw of acc) {
             const ev = asRecord(raw);
-            if (!ev) continue;
-            const type = String(ev.type ?? ev.kind ?? "");
-            if (type !== "client/turn/requested") continue;
+            if (!ev || String(ev.type ?? ev.kind ?? "") !== "client/turn/requested") continue;
             const data = asRecord(ev.data) ?? asRecord(ev.payload) ?? ev;
             const sender = typeof data.senderThreadId === "string" ? data.senderThreadId.trim() : "";
-            const originPlugin = typeof data.originPluginId === "string" ? data.originPluginId.trim() : "";
+            const originPlugin =
+              typeof data.originPluginId === "string" ? data.originPluginId.trim() : "";
             const createdAt =
               typeof ev.createdAt === "number" && Number.isFinite(ev.createdAt) ? ev.createdAt : 0;
             if (sender === mainThreadId && originPlugin !== bb.pluginId) {
-              const evKey = `ev:${pairKey}:${ev.seq ?? ev.id ?? createdAt}`;
-              if (matchesTurnWindow(createdAt, evKey, turnStartedAt, turnEndedAt)) {
+              if (
+                turnStartedAt <= 0 ||
+                createdAt <= 0 ||
+                (createdAt >= turnStartedAt && (turnEndedAt <= 0 || createdAt <= turnEndedAt))
+              ) {
                 return true;
               }
             }
+            if (turnStartedAt > 0 && createdAt > 0 && createdAt < turnStartedAt) {
+              return true;
+            }
+          }
+          return false;
+        },
+      });
+      for (const raw of events) {
+        const ev = asRecord(raw);
+        if (!ev) continue;
+        const type = String(ev.type ?? ev.kind ?? "");
+        if (type !== "client/turn/requested") continue;
+        const data = asRecord(ev.data) ?? asRecord(ev.payload) ?? ev;
+        const sender = typeof data.senderThreadId === "string" ? data.senderThreadId.trim() : "";
+        const originPlugin = typeof data.originPluginId === "string" ? data.originPluginId.trim() : "";
+        const createdAt =
+          typeof ev.createdAt === "number" && Number.isFinite(ev.createdAt) ? ev.createdAt : 0;
+        if (sender === mainThreadId && originPlugin !== bb.pluginId) {
+          const evKey = `ev:${pairKey}:${getEventSeq(ev) ?? ev.id ?? createdAt}`;
+          if (matchesTurnWindow(createdAt, evKey, turnStartedAt, turnEndedAt)) {
+            return true;
           }
         }
       }
@@ -854,7 +971,13 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     // Always resolve current companion from companionRepo before checking status or sending.
-    const companionThreadId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
+    // Transient lookup failures schedule a retry instead of dropping queued turns as "no-companion".
+    const compLookup = await resolveCompanionIdSafe(scopeKey);
+    if (!compLookup.ok) {
+      scheduleRelayRetry(scopeKey);
+      return false;
+    }
+    const companionThreadId = compLookup.companionId;
     if (!companionThreadId) {
       await dropPendingQueue(scopeKey, "no-companion");
       return false;
@@ -870,9 +993,13 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     } catch (err) {
       if (isThreadClosedError(err)) {
         // Re-check companionRepo in case the owner switched to a new right chat while looking up the old one.
-        const latestComp = await companionRepo.getCompanionId(scopeKey).catch(() => null);
-        if (latestComp && latestComp !== companionThreadId) {
-          setScopeCompanionLink(scopeKey, latestComp);
+        const latestLookup = await resolveCompanionIdSafe(scopeKey);
+        if (!latestLookup.ok) {
+          scheduleRelayRetry(scopeKey);
+          return false;
+        }
+        if (latestLookup.companionId && latestLookup.companionId !== companionThreadId) {
+          setScopeCompanionLink(scopeKey, latestLookup.companionId);
           return true;
         }
         await dropPendingQueue(scopeKey, "companion-missing");
@@ -883,9 +1010,13 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     if (companionState === "closed") {
-      const latestComp = await companionRepo.getCompanionId(scopeKey).catch(() => null);
-      if (latestComp && latestComp !== companionThreadId) {
-        setScopeCompanionLink(scopeKey, latestComp);
+      const latestLookup = await resolveCompanionIdSafe(scopeKey);
+      if (!latestLookup.ok) {
+        scheduleRelayRetry(scopeKey);
+        return false;
+      }
+      if (latestLookup.companionId && latestLookup.companionId !== companionThreadId) {
+        setScopeCompanionLink(scopeKey, latestLookup.companionId);
         return true;
       }
       await dropPendingQueue(scopeKey, "companion-closed");
@@ -932,7 +1063,12 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     // Re-check current companion right before calling threads.send so a mid-check switch goes to the new chat.
-    const targetCompanionId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
+    const targetLookup = await resolveCompanionIdSafe(scopeKey);
+    if (!targetLookup.ok) {
+      scheduleRelayRetry(scopeKey);
+      return false;
+    }
+    const targetCompanionId = targetLookup.companionId;
     if (!targetCompanionId) {
       await dropPendingQueue(scopeKey, "no-companion-before-send");
       return false;
@@ -943,6 +1079,22 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     if (toSend.length > 0) {
+      // Re-verify mode is still "watch" immediately before calling threads.send so a concurrent switch to off/lead never leaks a relay.
+      let latestModeState: CopilotState;
+      try {
+        latestModeState = await copilotRepo.getState(scopeKey);
+      } catch {
+        scheduleRelayRetry(scopeKey);
+        return false;
+      }
+      if (disposed || latestModeState.mode !== "watch") {
+        clearRelayRetry(scopeKey);
+        bb.log.debug(
+          `[copilot.watch] abort-before-send scope=${scopeKey} mode=${latestModeState.mode}`,
+        );
+        return false;
+      }
+
       const prefs = await getPrefs().catch(() => null);
       const sampleText = toSend.map((t) => `${t.ownerMessage}\n${t.agentReply}`).join("\n");
       const locale = resolveWatchLocale(prefs ?? ({ uiLocale: "auto" } as ProfiPrefs), sampleText);
@@ -960,9 +1112,13 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         }
       } catch (err) {
         if (isThreadClosedError(err)) {
-          const latestComp = await companionRepo.getCompanionId(scopeKey).catch(() => null);
-          if (latestComp && latestComp !== targetCompanionId) {
-            setScopeCompanionLink(scopeKey, latestComp);
+          const latestLookup = await resolveCompanionIdSafe(scopeKey);
+          if (!latestLookup.ok) {
+            scheduleRelayRetry(scopeKey);
+            return false;
+          }
+          if (latestLookup.companionId && latestLookup.companionId !== targetCompanionId) {
+            setScopeCompanionLink(scopeKey, latestLookup.companionId);
             return true;
           }
           await dropPendingQueue(scopeKey, "companion-closed-on-send");
@@ -1287,10 +1443,14 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     if (!scopes || scopes.size === 0) return;
     companionToScopes.delete(companionThreadId);
     for (const scopeKey of [...scopes]) {
-      // Never drop the queue if the owner already switched this scope to a newer right chat.
-      const currentCompanionId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
-      if (currentCompanionId && currentCompanionId !== companionThreadId) {
-        setScopeCompanionLink(scopeKey, currentCompanionId);
+      // Never drop the queue if the owner already switched this scope to a newer right chat or on transient lookup failure.
+      const currentLookup = await resolveCompanionIdSafe(scopeKey);
+      if (!currentLookup.ok) {
+        scheduleRelayRetry(scopeKey);
+        continue;
+      }
+      if (currentLookup.companionId && currentLookup.companionId !== companionThreadId) {
+        setScopeCompanionLink(scopeKey, currentLookup.companionId);
         await flushPendingTurns(scopeKey);
       } else {
         await dropPendingQueue(scopeKey, "companion-closed-event");
@@ -1341,12 +1501,16 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
           if (disposed) return;
           const state = await copilotRepo.getState(scopeKey).catch(() => null);
           if (!state || state.mode !== "watch" || !state.watchPendingTurns?.length) continue;
-          const companionId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
-          if (!companionId) {
+          const compLookup = await resolveCompanionIdSafe(scopeKey);
+          if (!compLookup.ok) {
+            scheduleRelayRetry(scopeKey);
+            continue;
+          }
+          if (!compLookup.companionId) {
             await dropPendingQueue(scopeKey, "restore-no-companion");
             continue;
           }
-          setScopeCompanionLink(scopeKey, companionId);
+          setScopeCompanionLink(scopeKey, compLookup.companionId);
           void flushPendingTurns(scopeKey);
         }
       } catch {

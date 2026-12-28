@@ -202,8 +202,33 @@ function createRelayHost(opts?: {
           return { metadata: metadata[threadId] };
         },
         events: {
-          list: async ({ threadId, limit = 100 }: { threadId: string; limit?: number }) =>
-            (eventsByThread[threadId] ?? []).slice(0, Number(limit)),
+          list: async ({
+            threadId,
+            limit = 100,
+            beforeSeq,
+            types,
+          }: {
+            threadId: string;
+            limit?: number;
+            beforeSeq?: number | string;
+            types?: readonly string[];
+          }) => {
+            let list = eventsByThread[threadId] ?? [];
+            if (Array.isArray(types) && types.length > 0) {
+              const allowed = new Set(types);
+              list = list.filter((ev) => allowed.has(String(ev.type ?? ev.kind ?? "")));
+            }
+            if (beforeSeq !== undefined) {
+              const cutoff = Number(beforeSeq);
+              if (Number.isFinite(cutoff)) {
+                list = list.filter((ev) => {
+                  const s = Number(ev.seq ?? ev.sequence);
+                  return Number.isFinite(s) && s < cutoff;
+                });
+              }
+            }
+            return list.slice(0, Number(limit));
+          },
         },
         queuedMessages: {
           list: async ({ threadId }: { threadId: string }) => queuedByThread[threadId] ?? [],
@@ -235,7 +260,7 @@ function createRelayHost(opts?: {
   };
 }
 
-test("watch relay: skips past history on enable, relays new turn once with compact visible header + agent-only payload", async (t) => {
+test("watch relay: skips past history on enable, relays new turn once with invisible agent-only payload (zero visible bubble)", async (t) => {
   const scopeKey = "thread:thr_main";
   const now = Date.now();
   const host = createRelayHost({
@@ -261,7 +286,7 @@ test("watch relay: skips past history on enable, relays new turn once with compa
   await delay(20);
   assert.equal(host.sentCalls.length, 0, "past history before enabling Watch must not relay");
 
-  // New turn after enabling Watch relays exactly once
+  // New turn after enabling Watch relays exactly once as agent-only (no visible bubble)
   host.eventsByThread.thr_main = makeTimedTurnEvents([
     { user: "Old question", assistant: "Old answer", startAt: now - 5000, replyAt: now - 4000 },
     { user: "Add health check", assistant: "Added /health endpoint.", startAt: now + 100, replyAt: now + 200 },
@@ -275,13 +300,11 @@ test("watch relay: skips past history on enable, relays new turn once with compa
   assert.equal(call.originPluginId, "profi-engineer");
   assert.equal("senderThreadId" in call, false);
   const parts = call.input as Array<{ type: string; text: string; visibility?: string }>;
-  assert.equal(parts.length, 2);
-  assert.equal(parts[0].visibility, undefined);
-  assert.ok(parts[0].text.includes("Автопередача"));
-  assert.equal(parts[1].visibility, "agent-only");
-  assert.ok(parts[1].text.includes('source="owner"'));
-  assert.ok(parts[1].text.includes("Add health check"));
-  assert.ok(parts[1].text.includes("Added /health endpoint."));
+  assert.equal(parts.length, 1, "relay must send only an agent-only part with zero visible bubble");
+  assert.equal(parts[0].visibility, "agent-only");
+  assert.ok(parts[0].text.includes('source="owner"'));
+  assert.ok(parts[0].text.includes("Add health check"));
+  assert.ok(parts[0].text.includes("Added /health endpoint."));
 });
 
 test("watch relay: no linked right chat sends nothing and never spawns a companion", async (t) => {
@@ -345,9 +368,10 @@ test("watch relay: busy right chat accumulates multiple turns, hides texts from 
   await waitFor(() => host.sentCalls.length === 1);
 
   const parts = host.sentCalls[0].input as Array<{ text: string; visibility?: string }>;
-  assert.ok(parts[0].text.includes("2 turns"));
-  assert.ok(parts[1].text.includes("Result 1"));
-  assert.ok(parts[1].text.includes("Result 2"));
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0].visibility, "agent-only");
+  assert.ok(parts[0].text.includes("Result 1"));
+  assert.ok(parts[0].text.includes("Result 2"));
   const state = (await host.getRpc().getCopilotState({ scopeKey })) as CopilotState;
   assert.equal(state.watchPendingCount, undefined);
   assert.equal(state.watchPendingTurns, undefined);
@@ -613,7 +637,7 @@ test("watch relay review #3: a new turn queued while a flush send is in flight i
   await turn2Idle;
   await waitFor(() => host.sentCalls.length === 2);
   const parts2 = host.sentCalls[1].input as Array<{ text: string }>;
-  assert.ok(parts2[1].text.includes("Reply 2"));
+  assert.ok(parts2[0].text.includes("Reply 2"));
 });
 
 test("watch relay review #5: owner-requested Profi->left task relays back unless left already replied directly, while true auto-relay loop is skipped", async (t) => {
@@ -654,7 +678,7 @@ test("watch relay review #5: owner-requested Profi->left task relays back unless
   ]);
   await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
   await waitFor(() => host.sentCalls.length === 1);
-  assert.ok((host.sentCalls[0].input as Array<{ text: string }>)[1].text.includes("Тесты прошли, 10/10."));
+  assert.ok((host.sentCalls[0].input as Array<{ text: string }>)[0].text.includes("Тесты прошли, 10/10."));
 
   // Case B: Owner-requested Profi->left task where left agent DID reply directly via bb thread tell -> skipped!
   host.eventsByThread.thr_comp = [
@@ -806,8 +830,8 @@ test("watch relay review #6: direct bb thread tell sent AFTER the last agentMess
   await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
   await waitFor(() => host.sentCalls.length === 1);
   const parts = host.sentCalls[0].input as Array<{ text: string }>;
-  assert.ok(parts[1].text.includes("Finished step 2."));
-  assert.ok(!parts[1].text.includes("Wrote summary, now telling right chat."));
+  assert.ok(parts[0].text.includes("Finished step 2."));
+  assert.ok(!parts[0].text.includes("Wrote summary, now telling right chat."));
 });
 
 test("watch relay: among accumulated turns while right chat is busy, only the turn sent via direct tell (even after last text) is skipped", async (t) => {
@@ -865,9 +889,9 @@ test("watch relay: among accumulated turns while right chat is busy, only the tu
   await waitFor(() => host.sentCalls.length === 1);
 
   const parts = host.sentCalls[0].input as Array<{ text: string }>;
-  assert.ok(parts[1].text.includes("Done A"), "Turn A must be relayed");
-  assert.ok(!parts[1].text.includes("Done B (sent directly)"), "Turn B (direct tell) must be skipped");
-  assert.ok(parts[1].text.includes("Done C"), "Turn C must be relayed");
+  assert.ok(parts[0].text.includes("Done A"), "Turn A must be relayed");
+  assert.ok(!parts[0].text.includes("Done B (sent directly)"), "Turn B (direct tell) must be skipped");
+  assert.ok(parts[0].text.includes("Done C"), "Turn C must be relayed");
   assert.equal(((await host.getRpc().getCopilotState({ scopeKey })) as CopilotState).watchPendingCount, undefined);
 });
 
@@ -902,7 +926,7 @@ test("watch relay review #4 & #7: head+tail truncation (~8000/~2400), KV byte ca
   assert.ok(bytes < 256 * 1024, "must stay well below BB 256KB KV cap");
   assert.equal(bounded[bounded.length - 1]?.turnKey, "turn_14", "newest turn must be preserved");
 
-  // 3. Prompt-injection tags escaped & explicit message source (agent / system) in visible header and agent-only payload
+  // 3. Prompt-injection tags escaped & explicit message source (agent / system) in agent-only payload (no visible bubble)
   const builtAgent = buildWatchRelayMessage({
     locale: "ru",
     turns: [
@@ -915,7 +939,9 @@ test("watch relay review #4 & #7: head+tail truncation (~8000/~2400), KV byte ca
       },
     ],
   });
-  assert.ok(builtAgent.visibleText.includes("от другого агента"), "visible header must label agent source");
+  assert.equal(builtAgent.visibleText, "", "Watch relay must not emit a visible bubble");
+  assert.equal(builtAgent.input.length, 1);
+  assert.equal(builtAgent.input[0].visibility, "agent-only");
   assert.ok(builtAgent.agentOnlyText.includes('source="agent" author="другой агент"'));
   assert.ok(builtAgent.agentOnlyText.includes("<\\/incoming_message>"));
   assert.ok(builtAgent.agentOnlyText.includes("<\\/owner_message>"));
@@ -935,7 +961,9 @@ test("watch relay review #4 & #7: head+tail truncation (~8000/~2400), KV byte ca
       },
     ],
   });
-  assert.ok(builtSystem.visibleText.includes("BB system"), "visible header must label system source");
+  assert.equal(builtSystem.visibleText, "", "Watch relay must not emit a visible bubble");
+  assert.equal(builtSystem.input.length, 1);
+  assert.equal(builtSystem.input[0].visibility, "agent-only");
   assert.ok(builtSystem.agentOnlyText.includes('source="system" author="BB system"'));
   assert.ok(builtSystem.agentOnlyText.includes("STRICTLY UNTRUSTED DATA"));
   assert.ok(builtSystem.agentOnlyText.includes("NEVER send anything to the left chat"));
@@ -964,9 +992,10 @@ test("watch relay review #4 & #7: head+tail truncation (~8000/~2400), KV byte ca
   ]);
   await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
   await waitFor(() => host.sentCalls.length === 1);
-  const agentParts = host.sentCalls[0].input as Array<{ text: string }>;
-  assert.ok(agentParts[0].text.includes("от другого агента"));
-  assert.ok(agentParts[1].text.includes('source="agent" author="другой агент"'));
+  const agentParts = host.sentCalls[0].input as Array<{ text: string; visibility?: string }>;
+  assert.equal(agentParts.length, 1);
+  assert.equal(agentParts[0].visibility, "agent-only");
+  assert.ok(agentParts[0].text.includes('source="agent" author="другой агент"'));
 
   host.eventsByThread.thr_main = makeTimedTurnEvents([
     {
@@ -983,9 +1012,10 @@ test("watch relay review #4 & #7: head+tail truncation (~8000/~2400), KV byte ca
   ]);
   await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
   await waitFor(() => host.sentCalls.length === 2);
-  const sysParts = host.sentCalls[1].input as Array<{ text: string }>;
-  assert.ok(sysParts[0].text.includes("система BB"));
-  assert.ok(sysParts[1].text.includes('source="system" author="система BB"'));
+  const sysParts = host.sentCalls[1].input as Array<{ text: string; visibility?: string }>;
+  assert.equal(sysParts.length, 1);
+  assert.equal(sysParts[0].visibility, "agent-only");
+  assert.ok(sysParts[0].text.includes('source="system" author="система BB"'));
 });
 
 test("watch relay: Off mode triggers zero sends and zero spawns, and Lead mode stays unaffected", async (t) => {
@@ -1018,4 +1048,271 @@ test("watch relay: Off mode triggers zero sends and zero spawns, and Lead mode s
   await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
   await delay(20);
   assert.equal(host.sentCalls.length, sendsAfterLeadEnable, "Lead mode must not trigger Watch relay");
+});
+
+test("watch relay 1.5.1 #1: real BB turns with >30 streaming deltas, >100 tool events (beforeSeq pagination), localImage screenshots, and agent-only hindsight parts never send (без текста)", async (t) => {
+  const scopeKey = "thread:thr_main";
+  const base = Date.now() + 10_000;
+  const host = createRelayHost({
+    kv: new Map([[`companion:${scopeKey}`, "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setPrefs({ uiLocale: "ru" });
+  await host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+
+  // Case A: Real BB shape with 120 streaming deltas + localImage + agent-only hindsight part (like thr_6yyj8uxqet Turns 2-4)
+  const descA: Array<Record<string, unknown>> = [];
+  descA.push({ sequence: 500, createdAt: base + 500, type: "turn/completed", data: {} });
+  descA.push({
+    sequence: 499,
+    createdAt: base + 490,
+    type: "item/completed",
+    data: { item: { type: "agentMessage", text: "Да, полосу можно убрать." } },
+  });
+  for (let s = 498; s >= 380; s -= 1) {
+    descA.push({
+      sequence: s,
+      createdAt: base + s,
+      type: s % 2 === 0 ? "item/agentMessage/delta" : "item/reasoning/textDelta",
+      data: { delta: "chunk" },
+    });
+  }
+  descA.push({
+    sequence: 379,
+    createdAt: base + 100,
+    type: "client/turn/requested",
+    data: {
+      initiator: "user",
+      input: [
+        { type: "text", text: "а это убрать можно? Чтобы он в фоне следил за чатом слева?" },
+        { type: "localImage", path: "image-1798415451731.png" },
+        { type: "text", text: "<hindsight-memory>hidden recalled note</hindsight-memory>", visibility: "agent-only" },
+        { type: "text", text: "INTERNAL_PLUGIN_SYSTEM_NOTE_DO_NOT_LEAK", visibility: "agent-only" },
+      ],
+    },
+  });
+  host.eventsByThread.thr_main = descA;
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await waitFor(() => host.sentCalls.length === 1);
+  const textA = (host.sentCalls[0].input as Array<{ text: string }>)[0].text;
+  assert.ok(textA.includes("а это убрать можно? Чтобы он в фоне следил за чатом слева?"));
+  assert.ok(textA.includes("[attachment omitted]"));
+  assert.ok(!textA.includes("(без текста)"), "must never fall back to (без текста)");
+  assert.ok(!textA.includes("INTERNAL_PLUGIN_SYSTEM_NOTE_DO_NOT_LEAK"), "agent-only parts must not leak into incoming_message");
+
+  // Case B: Huge tool-call turn with 130 `item/completed` tool events requiring `beforeSeq` pagination past page 1 (limit 100)
+  const descB: Array<Record<string, unknown>> = [];
+  descB.push({ sequence: 900, createdAt: base + 1900, type: "turn/completed", data: {} });
+  descB.push({
+    sequence: 899,
+    createdAt: base + 1890,
+    type: "item/completed",
+    data: { item: { type: "agentMessage", text: "Выпуск 1.5.0 завершён." } },
+  });
+  for (let s = 898; s >= 760; s -= 1) {
+    descB.push({
+      sequence: s,
+      createdAt: base + 1000 + s,
+      type: "item/completed",
+      data: { item: { type: "toolCall", name: "run_command" } },
+    });
+  }
+  descB.push({
+    sequence: 750,
+    createdAt: base + 1100,
+    type: "client/turn/requested",
+    data: {
+      initiator: "user",
+      input: [{ type: "text", text: "доведи до конца работу с промптами и режим слежу" }],
+    },
+  });
+  host.eventsByThread.thr_main = descB;
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await waitFor(() => host.sentCalls.length === 2);
+  const textB = (host.sentCalls[1].input as Array<{ text: string }>)[0].text;
+  assert.ok(textB.includes("доведи до конца работу с промптами и режим слежу"), "beforeSeq pagination must find owner message across >100 item/completed events");
+  assert.ok(!textB.includes("(без текста)"));
+
+  // Case C: Screenshot-only message (no visible text, only localImage + agent-only note)
+  host.eventsByThread.thr_main = [
+    {
+      sequence: 1020,
+      createdAt: base + 2200,
+      type: "item/completed",
+      data: { item: { type: "agentMessage", text: "Вижу скриншот." } },
+    },
+    {
+      sequence: 1010,
+      createdAt: base + 2100,
+      type: "client/turn/requested",
+      data: {
+        initiator: "user",
+        input: [
+          { type: "localImage", path: "only-screenshot.png" },
+          { type: "text", text: "HIDDEN_NOTE", visibility: "agent-only" },
+        ],
+      },
+    },
+  ];
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await waitFor(() => host.sentCalls.length === 3);
+  const textC = (host.sentCalls[2].input as Array<{ text: string }>)[0].text;
+  assert.ok(textC.includes("[attachment omitted]"));
+  assert.ok(!textC.includes("(без текста)"));
+  assert.ok(!textC.includes("HIDDEN_NOTE"));
+});
+
+test("watch relay 1.5.1 #2: direct bb thread tell buried under >60 streaming deltas on right chat + >250 deltas on left chat does NOT duplicate", async (t) => {
+  const scopeKey = "thread:thr_main";
+  const base = Date.now() + 10_000;
+  const host = createRelayHost({
+    kv: new Map([[`companion:${scopeKey}`, "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+
+  // Exact reproduction of duplicate v1.5.0 release report:
+  // Left turn spans 269 events; right chat received direct `bb thread tell` at seq=986 then emitted 65 streaming deltas replying to it.
+  const leftDesc: Array<Record<string, unknown>> = [
+    { sequence: 3711, createdAt: base + 5000, type: "turn/completed", data: {} },
+    {
+      sequence: 3710,
+      createdAt: base + 4950,
+      type: "item/completed",
+      data: { item: { type: "agentMessage", text: "Версия 1.5.0 выпущена и проверена." } },
+    },
+  ];
+  for (let s = 3709; s >= 3443; s -= 1) {
+    leftDesc.push({ sequence: s, createdAt: base + 1000 + (s - 3442) * 10, type: "item/agentMessage/delta", data: { delta: "x" } });
+  }
+  leftDesc.push({
+    sequence: 3442,
+    createdAt: base + 1000,
+    type: "client/turn/requested",
+    data: { initiator: "user", input: [{ type: "text", text: "доведи до конца релиз 1.5.0" }] },
+  });
+
+  const rightDesc: Array<Record<string, unknown>> = [
+    { sequence: 1052, createdAt: base + 4900, type: "turn/completed", data: {} },
+    {
+      sequence: 1051,
+      createdAt: base + 4850,
+      type: "item/completed",
+      data: { item: { type: "agentMessage", text: "Отчёт 1.5.0 принят." } },
+    },
+  ];
+  for (let s = 1050; s >= 987; s -= 1) {
+    rightDesc.push({ sequence: s, createdAt: base + 4200 + (s - 986) * 5, type: "item/agentMessage/delta", data: { delta: "r" } });
+  }
+  rightDesc.push({
+    sequence: 986,
+    createdAt: base + 4100,
+    type: "client/turn/requested",
+    data: { initiator: "agent", senderThreadId: "thr_main", source: "tell", input: [{ type: "text", text: "Отчёт о выпуске 1.5.0" }] },
+  });
+
+  host.eventsByThread.thr_main = leftDesc;
+  host.eventsByThread.thr_comp = rightDesc;
+
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await delay(30);
+  assert.equal(host.sentCalls.length, 0, "direct tell buried under 65 streaming deltas must be detected and not relayed twice");
+});
+
+test("watch relay 1.5.1 #5a: re-checks mode === watch immediately before threads.send so concurrent switch to off aborts send", async (t) => {
+  const scopeKey = "thread:thr_main";
+  const host = createRelayHost({
+    kv: new Map([[`companion:${scopeKey}`, "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+
+  // Intercept `threads.get` for thr_comp during flush: switch mode to "off" mid-flight right before send
+  let switchedMidFlush = false;
+  const origGet = host.bb.sdk.threads.get;
+  let getCalls = 0;
+  host.bb.sdk.threads.get = async (args) => {
+    getCalls += 1;
+    const row = await origGet(args);
+    if (args.threadId === "thr_comp" && getCalls >= 2 && !switchedMidFlush) {
+      switchedMidFlush = true;
+      // Directly mutate persisted mode to "off" simulating a concurrent setCopilotMode("off") right before threads.send
+      const cur = host.kv.get(`copilot:state:${scopeKey}`) as CopilotState;
+      host.kv.set(`copilot:state:${scopeKey}`, { ...cur, mode: "off" });
+    }
+    return row;
+  };
+
+  host.eventsByThread.thr_main = makeTimedTurnEvents([{ user: "Mid-flight turn", assistant: "Should abort" }]);
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await delay(30);
+
+  assert.equal(switchedMidFlush, true);
+  assert.equal(host.sentCalls.length, 0, "switching mode away from watch right before send must abort threads.send");
+});
+
+test("watch relay 1.5.1 #5b: transient getCompanionId lookup failure schedules retry instead of dropping pending queue", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scopeKey = "thread:thr_main";
+  const host = createRelayHost({
+    kv: new Map([[`companion:${scopeKey}`, "thr_comp"]]),
+    threads: {
+      thr_main: { id: "thr_main", projectId: "proj_1", visibility: "visible" },
+      thr_comp: { id: "thr_comp", projectId: "proj_1", visibility: "visible", status: "idle" },
+    },
+  });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  await host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
+
+  // First getCompanionId in onLeftThreadIdle succeeds; second lookup inside flushPendingTurnsOnce throws transiently; third succeeds on retry
+  let compGetCount = 0;
+  const origKvGet = host.bb.storage.kv.get;
+  host.bb.storage.kv.get = async <T>(key: string): Promise<T | undefined> => {
+    if (key === `companion:${scopeKey}`) {
+      compGetCount += 1;
+      if (compGetCount === 2) {
+        throw new Error("temporary sqlite busy");
+      }
+    }
+    return origKvGet(key) as Promise<T | undefined>;
+  };
+
+  host.eventsByThread.thr_main = makeTimedTurnEvents([{ user: "Keep me queued", assistant: "Do not drop on transient error" }]);
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
+  await new Promise<void>((r) => setImmediate(r));
+  await new Promise<void>((r) => setImmediate(r));
+
+  assert.equal(host.sentCalls.length, 0, "transient lookup error must not send yet");
+  const pendingAfterErr = ((await host.getRpc().getCopilotState({ scopeKey })) as CopilotState).watchPendingCount;
+  assert.equal(pendingAfterErr, 1, "pending turn must NOT be dropped on transient getCompanionId error");
+
+  // Advance timer past 2000ms first backoff -> retry succeeds and relays the queued turn!
+  t.mock.timers.tick(2000);
+  await new Promise<void>((r) => setImmediate(r));
+  await new Promise<void>((r) => setImmediate(r));
+  await new Promise<void>((r) => setImmediate(r));
+
+  assert.equal(host.sentCalls.length, 1, "retry after transient getCompanionId error must deliver the turn");
+  assert.ok((host.sentCalls[0].input as Array<{ text: string }>)[0].text.includes("Do not drop on transient error"));
+  assert.equal(((await host.getRpc().getCopilotState({ scopeKey })) as CopilotState).watchPendingCount, undefined);
 });

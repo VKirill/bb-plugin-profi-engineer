@@ -52,6 +52,7 @@ export function extractMessagesFromEvents(
         for (const part of data.input) {
           if (!part || typeof part !== "object") continue;
           const rec = part as Record<string, unknown>;
+          if (rec.visibility === "agent-only") continue;
           if (typeof rec.text === "string") {
             const clean = rec.text.replace(HINDSIGHT_RE, "").trim();
             if (clean) parts.push(clean);
@@ -71,8 +72,9 @@ export function extractMessagesFromEvents(
       if (!item || item.type !== "agentMessage") continue;
       role = "assistant";
       if (typeof item.text === "string") text = item.text;
-      if (typeof ev.seq === "number" || (typeof ev.seq === "string" && ev.seq.trim())) {
-        replyEventId = `seq:${ev.seq}`;
+      const rawSeq = ev.seq ?? ev.sequence;
+      if (typeof rawSeq === "number" || (typeof rawSeq === "string" && rawSeq.trim())) {
+        replyEventId = `seq:${rawSeq}`;
       } else if (typeof item.id === "string" && item.id.trim()) {
         replyEventId = `item:${item.id}`;
       }

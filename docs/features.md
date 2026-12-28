@@ -69,7 +69,7 @@ flowchart LR
 
 Every time a card is emitted (and a fast background model is enabled), an async background worker extracts craft terms without slowing down the main reply:
 
-- Deduplicates terms across all domains and abbreviations (`glossary:v1`).
+- Deduplicates terms across all domains and abbreviations in the plugin's SQLite database (`glossary_terms`, migrated automatically from legacy `glossary:v1`).
 - Displays **New words** separately from **Repeat** reinforcement words in the card footer.
 - Lets you mark terms **✓ Known** / **○ Learning** (`toggleGlossaryMastered`) — your domain mastery summary is injected into future sessions so Profi Engineer stops over-explaining vocabulary you already know.
 - Includes 1-click **→ Insert left** to inject any saved term straight into the main composer.
@@ -87,7 +87,7 @@ Click **📞 Call** in the sidebar header to talk with Profi Engineer in real ti
 Switch the per-thread mode pill in the sidebar header (`CopilotModeSwitcher`) to control how actively Profi Engineer works alongside the main thread:
 
 - **Off:** standard passive companion — replies only when you ask.
-- **Watch:** when a linked Profi chat is open on the right, each completed left-chat turn (owner message + agent reply) is automatically relayed to the right chat once using Profi's regular model — showing a compact automatic header while passing the full escaped turn data in `agent-only` visibility so Profi replies with what was done, what is unverified or doubtful, and what to answer next (or 1 short line for trivial turns). If no right chat exists, nothing is sent and no new chat is created; if Profi is busy, turns batch into one message once Profi finishes. The fast draft-check model runs **only** when you click «Check before sending» (`checkCopilotDraft`), returning a neutral «Hint» bar above the left composer.
+- **Watch:** when a linked Profi chat is open on the right, each completed left-chat turn (owner message + agent reply) is automatically relayed to the right chat once using Profi's regular model in `agent-only` visibility (so no extra incoming bubble clutters the right chat) while passing the full escaped turn data so Profi replies with what was done, what is unverified or doubtful, and what to answer next (or 1 short line for trivial turns). If no right chat exists, nothing is sent and no new chat is created; if Profi is busy, turns batch into one message once Profi finishes.
 - **Lead:** guides complex work through a 6-step engineering cycle (`explore → plan → improve → implement → verify → commit`) tracked in `LeadProgressBar`. Before launching execution in the left thread, a new thread, or handing off a plan to `aif-chat` (`handoffLaunchPlan`), the companion calls `profi_propose_launch` to emit a `route-proposal` card requiring explicit user confirmation.
 
 ## See Also

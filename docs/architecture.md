@@ -11,7 +11,7 @@ Profi Engineer runs across two BB plugin runtimes declared in `package.json` (no
 | Runtime | Entry Point | Responsibilities |
 | --- | --- | --- |
 | **Server** | `server.ts` | 39 typed RPC methods (`rpcContract`), 6 companion agent tools, `/live-ws` Gemini Live WebSocket relay, `thread.idle`/`thread.failed` async glossary, Role Scout & Copilot Watch/Lead workers, KV persistence, Wikimedia image search, Gemini token/TTS adapters, `env-catalog` + `0600` secret resolution, and `aif-chat` `handoffLaunchPlan` gateway. |
-| **App (Browser)** | `app.tsx` | Registers BB UI slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`), hosts the 4-tab sidebar (`SidebarHeaderBar`), Copilot `Off`/`Watch`/`Lead` UI (`CopilotModeSwitcher`, `LeadProgressBar`, `WatchComposerBanner`, `RouteProposalCard`), live voice WebSocket/Audio/Screen client, and main-composer bridge. |
+| **App (Browser)** | `app.tsx` | Registers BB UI slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`), hosts the 4-tab sidebar (`SidebarHeaderBar`), Copilot `Off`/`Watch`/`Lead` UI (`CopilotModeSwitcher`, `LeadProgressBar`, `RouteProposalCard`), live voice WebSocket/Audio/Screen client, and main-composer bridge. |
 | **Skill** | `skills/profi-engineer/SKILL.md` | Bundled companion methodology skill attached to companion threads. |
 
 ## Module Structure
@@ -22,7 +22,8 @@ The codebase follows **Structured Modules — Technical Layers** under gradual m
   - `src/modules/background-workers/` — shared hidden worker runner with timeout, cancellation, token invalidation, and guaranteed thread cleanup.
   - `src/modules/companion/` — main-thread reader, companion repository & lifecycle, `bb.agents.configure` routing, and `SidebarHeaderBar` UI.
   - `src/modules/composer-bridge/` — scope resolution, TTL-bounded handoff queue (`HANDOFF_TTL_MS`), native sidebar opening, and Compose redirect recovery.
-  - `src/modules/copilot/` — Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*` & `copilot:shared-handoff:*` KV persistence, Watch right-chat turn relay + on-click draft-check bar, Lead 6-step cycle (`explore → plan → improve → implement → verify → commit`), `route-proposal` card, and `aif-chat` `handoffLaunchPlan` integration.
+  - `src/modules/copilot/` — Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*` & `copilot:shared-handoff:*` KV persistence, invisible `agent-only` Watch right-chat turn relay, Lead 6-step cycle (`explore → plan → improve → implement → verify → commit`), `route-proposal` card, and `aif-chat` `handoffLaunchPlan` integration.
+  - `src/modules/glossary/` — SQLite-backed personal glossary repository (`bb.storage.database()` + `bb.storage.migrate()`, table `glossary_terms`) with automatic idempotent one-time migration from legacy KV `glossary:v1`.
   - `src/modules/i18n/` — typed EN/RU dictionary (`t()`, `formatLineUnit`), BB DOM & browser locale detection, and `useLocale()` hook.
   - `src/modules/prompts/` — Saved Prompts Library models, normalization, `prompts:v1` KV repository, and `PromptsLibraryTab`.
   - `src/modules/session-brief/` — Two-Stage Role Scout prompt/parser services, domain mastery calculator, stem/token role similarity & cross-breeding, `PersonaPassportPopover`, and `RolesCatalogTab`.
@@ -58,7 +59,7 @@ All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `serv
 | `history:<scopeKey>` | `companion` | Bounded (`<= 200`) companion dialog history per scope |
 | `card:<cardId>` | `cards` | Persisted `ProfiCardPayload` rendered by `ProfiCardDirective` |
 | `persona:<scopeKey>` | `persona` | Active `PersonaLens` (`auto` or `manual`) |
-| `glossary:v1` | `glossary` | Bounded (`<= 500`) cross-domain glossary items with `mastered` state |
+| `data.db` (`glossary_terms`) | `glossary` | Plugin SQLite table (`bb.storage.database()`) storing unlimited cross-domain glossary items with `mastered` state (auto-migrated from legacy KV `glossary:v1`) |
 | `roles:v1` | `session-brief` | Cross-project `StoredRoleProfile[]` catalog with criteria, red flags, and aliases |
 | `rubric:<roleKey>` | `session-brief` | Cached Stage 2 chat-blind rubrics keyed by normalized `{ role, domain }` |
 | `prompts:v1` | `prompts` | Bounded (`<= 200`) saved prompts (`user` and `agent` sources) |

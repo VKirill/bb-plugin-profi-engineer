@@ -51,7 +51,7 @@ export function createMainThreadReader(bb: BbPluginApi): MainThreadReader {
 
       while (msgs.length < limit && hasMoreEvents && pagesFetched < MAX_EVENT_PAGES) {
         const lastEv = currentPage[currentPage.length - 1] as Record<string, unknown> | undefined;
-        const seq = lastEv?.seq;
+        const seq = lastEv?.seq ?? lastEv?.sequence;
         if (typeof seq !== "number" && typeof seq !== "string") break;
         const nextPageRaw = await bb.sdk.threads.events.list({
           threadId: mainThreadId,

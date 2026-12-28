@@ -3,7 +3,6 @@ import type { WatchMessageSource, WatchPendingTurn } from "./types.ts";
 
 export const MAX_WATCH_OWNER_MSG_CHARS = 2_400;
 export const MAX_WATCH_AGENT_REPLY_CHARS = 8_000;
-const VISIBLE_PREVIEW_MAX_CHARS = 96;
 
 export interface WatchRelayMessagePart {
   type: "text";
@@ -18,24 +17,6 @@ export interface BuiltWatchRelayMessage {
   input: WatchRelayMessagePart[];
 }
 
-function pluralRuTurns(count: number): string {
-  const mod100 = Math.abs(count) % 100;
-  if (mod100 >= 11 && mod100 <= 14) return "ходов";
-  const mod10 = mod100 % 10;
-  if (mod10 === 1) return "ход";
-  if (mod10 >= 2 && mod10 <= 4) return "хода";
-  return "ходов";
-}
-
-function makeVisiblePreview(turn: WatchPendingTurn): string {
-  const raw = (turn.ownerMessage || turn.agentReply)
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!raw) return "";
-  if (raw.length <= VISIBLE_PREVIEW_MAX_CHARS) return raw;
-  return `${raw.slice(0, VISIBLE_PREVIEW_MAX_CHARS - 1).trimEnd()}…`;
-}
-
 function formatSourceTag(source: WatchMessageSource, locale: "ru" | "en"): string {
   if (locale === "ru") {
     if (source === "agent") return "другой агент";
@@ -45,14 +26,6 @@ function formatSourceTag(source: WatchMessageSource, locale: "ru" | "en"): strin
   if (source === "agent") return "another agent";
   if (source === "system") return "BB system";
   return "owner";
-}
-
-function formatVisibleSourceBadge(source: WatchMessageSource, locale: "ru" | "en"): string {
-  if (source === "owner") return "";
-  if (locale === "ru") {
-    return source === "agent" ? " · от другого агента" : " · система BB";
-  }
-  return source === "agent" ? " · from another agent" : " · BB system";
 }
 
 /**
@@ -109,25 +82,16 @@ function escapeRelayPayload(text: string): string {
 }
 
 /**
- * Builds a 2-part BB `threads.send` payload for automatic Watch relay to the right Profi chat:
- * - Part 1 (visible): compact 1-line automatic header (never presents system/agent text as owner's words).
- * - Part 2 (`visibility: "agent-only"`): full escaped untrusted-data turns with explicit message source + rules.
+ * Builds an invisible `agent-only` BB `threads.send` payload for automatic Watch relay
+ * to the right Profi chat so no incoming bubble clutters the right timeline, while
+ * delivering full escaped untrusted-data turns with explicit message source + rules.
  */
 export function buildWatchRelayMessage(input: {
   turns: readonly WatchPendingTurn[];
   locale: "ru" | "en";
 }): BuiltWatchRelayMessage {
   const { turns, locale } = input;
-  const count = turns.length;
-  const latest = turns[count - 1];
-  const latestSource: WatchMessageSource = latest?.messageSource ?? "owner";
-  const sourceBadge = formatVisibleSourceBadge(latestSource, locale);
-  const preview = latest ? makeVisiblePreview(latest) : "";
-
-  const visibleText =
-    locale === "ru"
-      ? `👁️ Автопередача из левого чата (${count} ${pluralRuTurns(count)}${sourceBadge})${preview ? ` · «${preview}»` : ""}`
-      : `👁️ Auto-relay from left chat (${count} ${count === 1 ? "turn" : "turns"}${sourceBadge})${preview ? ` · "${preview}"` : ""}`;
+  const visibleText = "";
 
   let anyTruncated = false;
   const renderedTurns = turns.map((turn, idx) => {
@@ -191,7 +155,6 @@ export function buildWatchRelayMessage(input: {
     visibleText,
     agentOnlyText,
     input: [
-      { type: "text", text: visibleText, mentions: [] },
       { type: "text", text: agentOnlyText, mentions: [], visibility: "agent-only" },
     ],
   };

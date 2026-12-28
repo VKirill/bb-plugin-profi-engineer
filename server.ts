@@ -12,7 +12,6 @@ import {
   validateCardByKind,
 } from "./src/event-parser.ts";
 import {
-  GLOSSARY_CHANGED_EVENT,
   PERSONA_CHANGED_EVENT,
   PREFS_CHANGED_EVENT,
 } from "./src/events.ts";
@@ -54,6 +53,7 @@ import { createAifChatGateway } from "./src/modules/copilot/server/repositories/
 import { createCopilotRepository } from "./src/modules/copilot/server/repositories/copilot-repository.ts";
 import { createLeadOrchestratorService } from "./src/modules/copilot/server/services/lead-orchestrator-service.ts";
 import { createWatchObserverService } from "./src/modules/copilot/server/services/watch-observer-service.ts";
+import { createGlossaryRepository } from "./src/modules/glossary/index.ts";
 import {
   PROMPT_AUTOFILL_ROLE,
   buildPromptAutofillInstructions,
@@ -94,10 +94,8 @@ import { matchBuiltinSvgKey, searchWikimediaImage } from "./src/visuals.ts";
 const PREFS_KEY = "prefs";
 const CARD_PREFIX = "card:";
 const PERSONA_PREFIX = "persona:";
-const GLOSSARY_KEY = "glossary:v1";
 const ROLES_CATALOG_KEY = "roles:v1";
 const MAX_CACHE_ENTRIES = 200;
-const MAX_GLOSSARY_ITEMS = 500;
 const MAX_ROLES_ITEMS = 120;
 const ENV_CATALOG_TTL_MS = 60_000;
 const LIVE_SESSION_TTL_MS = 90_000;
@@ -166,13 +164,13 @@ function clearManualSecret(bb: BbPluginApi): void {
 
 export default async function plugin(bb: BbPluginApi) {
   let cachedPrefs: ProfiPrefs | null = null;
-  let cachedGlossary: StoredGlossaryItem[] | null = null;
   let cachedRoles: StoredRoleProfile[] | null = null;
   let cachedEnvCatalog: { expiresAt: number; available: boolean; keys: string[] } | null = null;
   const cardCache = new Map<string, ProfiCardPayload>();
   const personaCache = new Map<string, PersonaLens | null>();
   const pendingLiveRelays = new Map<string, PendingLiveRelay>();
   const inFlightBriefScopes = new Set<string>();
+  const glossaryRepo = createGlossaryRepository(bb);
   const promptsRepo = createPromptsRepository(bb);
   const mainThreadReader = createMainThreadReader(bb);
   const companionRepo = createCompanionRepository(bb);
@@ -229,14 +227,7 @@ export default async function plugin(bb: BbPluginApi) {
     inFlightBriefScopes.clear();
   });
 
-  const readGlossary = async (): Promise<StoredGlossaryItem[]> => {
-    if (cachedGlossary) return cachedGlossary;
-    const raw = await bb.storage.kv.get<StoredGlossaryItem[]>(GLOSSARY_KEY);
-    cachedGlossary = Array.isArray(raw)
-      ? raw.filter((item) => item && typeof item.id === "string" && typeof item.term === "string")
-      : [];
-    return cachedGlossary;
-  };
+  const readGlossary = (): Promise<StoredGlossaryItem[]> => glossaryRepo.list();
 
   /**
    * Deduplicates across ALL domains (never creates cross-domain duplicates):
@@ -249,36 +240,28 @@ export default async function plugin(bb: BbPluginApi) {
     meta: { domain?: string; role?: string },
   ): Promise<{ newEntries: CardGlossaryEntry[]; repeatEntries: CardGlossaryEntry[] }> => {
     if (entries.length === 0) return { newEntries: [], repeatEntries: [] };
-    const existing = [...(await readGlossary())];
+    const existing = await readGlossary();
     const partitioned = classifyAndPartitionGlossary(entries, existing);
     const now = Date.now();
     const defaultDomain = meta.domain?.trim() || meta.role?.trim() || "Общее";
     const defaultRole = meta.role?.trim() || defaultDomain;
 
     if (partitioned.newEntries.length > 0) {
-      for (const entry of partitioned.newEntries) {
-        const entryDomain = entry.domain?.trim() || defaultDomain;
-        existing.unshift(
-          stripUndefined({
-            id: `g_${randomUUID().replace(/-/g, "").slice(0, 10)}`,
-            term: entry.term,
-            en: entry.en,
-            meaning: entry.meaning,
-            action: entry.action,
-            domain: entryDomain,
-            role: defaultRole,
-            usedCount: 0,
-            createdAt: now,
-            updatedAt: now,
-          }),
-        );
-      }
-
-      const trimmed = existing.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, MAX_GLOSSARY_ITEMS);
-      cachedGlossary = trimmed;
-      await bb.storage.kv.set(GLOSSARY_KEY, trimmed);
-      bb.rpc.experimental_invalidate(["glossary"]);
-      bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: trimmed.length });
+      const toInsert: StoredGlossaryItem[] = partitioned.newEntries.map((entry) =>
+        stripUndefined({
+          id: `g_${randomUUID().replace(/-/g, "").slice(0, 10)}`,
+          term: entry.term,
+          en: entry.en,
+          meaning: entry.meaning,
+          action: entry.action,
+          domain: entry.domain?.trim() || defaultDomain,
+          role: defaultRole,
+          usedCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+      await glossaryRepo.insertMany(toInsert);
     }
 
     const newCardEntries: CardGlossaryEntry[] = partitioned.newEntries.map((e) =>
@@ -2069,7 +2052,7 @@ export default async function plugin(bb: BbPluginApi) {
       log: bb.log,
       getCachedPersona: (scopeKey) => personaCache.get(scopeKey) ?? null,
       getCachedPrefs: () => cachedPrefs,
-      getCachedGlossary: () => cachedGlossary,
+      getCachedGlossary: () => glossaryRepo.getCached(),
       extraCompanionTools: ["profi_propose_launch"],
       getExtraCompanionInstructions: (scopeKey) => {
         if (!scopeKey) return null;
@@ -2540,78 +2523,25 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     listGlossary: async () => {
-      const items = await readGlossary();
+      const items = await glossaryRepo.list();
       return { items: stripUndefined(items) };
     },
 
-    toggleGlossaryMastered: async ({ id, mastered }) => {
-      const existing = [...(await readGlossary())];
-      const idx = existing.findIndex((item) => item.id === id);
-      if (idx < 0) return { ok: false };
-      existing[idx] = stripUndefined({
-        ...existing[idx],
-        mastered,
-        updatedAt: Date.now(),
-      });
-      cachedGlossary = existing;
-      await bb.storage.kv.set(GLOSSARY_KEY, existing);
-      bb.rpc.experimental_invalidate(["glossary"]);
-      bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: existing.length });
-      return { ok: true };
-    },
+    toggleGlossaryMastered: async ({ id, mastered }) => ({
+      ok: await glossaryRepo.toggleMastered(id, mastered),
+    }),
 
-    deleteGlossaryTerm: async ({ id }) => {
-      const prev = await readGlossary();
-      const next = prev.filter((item) => item.id !== id);
-      cachedGlossary = next;
-      await bb.storage.kv.set(GLOSSARY_KEY, next);
-      bb.rpc.experimental_invalidate(["glossary"]);
-      bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: next.length });
-      return { ok: true };
-    },
+    deleteGlossaryTerm: async ({ id }) => ({
+      ok: await glossaryRepo.remove(id),
+    }),
 
-    updateGlossaryTerm: async ({ id, term, en, meaning, action, domain }) => {
-      const existing = [...(await readGlossary())];
-      const idx = existing.findIndex((item) => item.id === id);
-      if (idx < 0) return { ok: false };
-      const prev = existing[idx];
-      existing[idx] = stripUndefined({
-        ...prev,
-        ...(term !== undefined ? { term: term.trim() } : {}),
-        ...(en !== undefined ? { en: en.trim() || undefined } : {}),
-        ...(meaning !== undefined ? { meaning: meaning.trim() } : {}),
-        ...(action !== undefined ? { action: action.trim() || undefined } : {}),
-        ...(domain !== undefined ? { domain: domain.trim() } : {}),
-        updatedAt: Date.now(),
-      });
-      cachedGlossary = existing;
-      await bb.storage.kv.set(GLOSSARY_KEY, existing);
-      bb.rpc.experimental_invalidate(["glossary"]);
-      bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: existing.length });
-      return { ok: true };
-    },
+    updateGlossaryTerm: async (input) => ({
+      ok: await glossaryRepo.update(input),
+    }),
 
-    recordGlossaryUse: async ({ terms }) => {
-      if (terms.length === 0) return { ok: true };
-      const normSet = new Set(terms.map((t) => t.trim().toLowerCase()).filter(Boolean));
-      const prev = [...(await readGlossary())];
-      const now = Date.now();
-      let changed = false;
-      for (let i = 0; i < prev.length; i += 1) {
-        const it = prev[i];
-        if (normSet.has(it.term.toLowerCase()) || (it.en && normSet.has(it.en.toLowerCase()))) {
-          prev[i] = { ...it, usedCount: (it.usedCount ?? 0) + 1, updatedAt: now };
-          changed = true;
-        }
-      }
-      if (changed) {
-        cachedGlossary = prev;
-        await bb.storage.kv.set(GLOSSARY_KEY, prev);
-        bb.rpc.experimental_invalidate(["glossary"]);
-        bb.realtime.publish(GLOSSARY_CHANGED_EVENT, { count: prev.length });
-      }
-      return { ok: true };
-    },
+    recordGlossaryUse: async ({ terms }) => ({
+      ok: await glossaryRepo.recordUse(terms),
+    }),
 
     listPrompts: async () => ({
       items: promptAutofill.decorateList(await promptsRepo.list()),

@@ -12,9 +12,9 @@ BB plugin («Профи Инженер», v1.5.0) providing a personal dialog, C
 - **Framework:** BB Plugin SDK (`@get-bb/plugin-sdk` 0.6.255; engines `bb >=0.51.0`, `bbPluginSdk >=0.6.216`), React 19 (`react-jsx`)
 - **Architecture:** Structured Modules — Technical Layers (gradual migration; see [`.ai-factory/ARCHITECTURE.md`](.ai-factory/ARCHITECTURE.md))
 - **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 40 RPC methods: 31 original + 8 Copilot + `autofillPrompt`); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 12 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`)
-- **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `glossary:v1`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*`, `copilot:shared-handoff:*`) + `0600` local fallback secret file
+- **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*`, `copilot:shared-handoff:*`) + BB plugin SQLite database (`bb.storage.database()`, `glossary_terms` table auto-migrated from legacy `glossary:v1`) + `0600` local fallback secret file
 - **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` & `aif-chat` (`handoffLaunchPlan`) plugin RPC
-- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts`, 219 tests: 30 in `src/profi.test.ts` + 165 in `src/copilot.test.ts` + 10 in `src/prompts-autofill.test.ts` + 14 in `src/watch-relay.test.ts`)
+- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts`, 226 tests: 30 in `src/profi.test.ts` + 165 in `src/copilot.test.ts` + 10 in `src/prompts-autofill.test.ts` + 18 in `src/watch-relay.test.ts` + 3 in `src/glossary-db.test.ts`)
 
 ## Project Structure
 
@@ -49,7 +49,8 @@ bb-plugin-profi-engineer/
 │       ├── background-workers/     # Shared hidden worker runner (timeout, cancellation, token invalidation, guaranteed thread cleanup)
 │       ├── companion/              # Main-thread reader, companion repository & lifecycle, bb.agents.configure routing, SidebarHeaderBar UI
 │       ├── composer-bridge/        # Native composer '+' & 'Send' menu handoffs, TTL queue, native Compose redirect
-│       ├── copilot/                # Nearby mode (Off/Watch/Lead), Watch observer & hint bar, Lead 6-step cycle, route-proposal & aif-chat handoff
+│       ├── copilot/                # Nearby mode (Off/Watch/Lead), Watch invisible agent-only relay, Lead 6-step cycle, route-proposal & aif-chat handoff
+│       ├── glossary/               # SQLite-backed personal glossary repository (bb.storage.database + migrate) with one-time KV migration
 │       ├── i18n/                   # Full EN/RU localization dictionary, locale detection & useLocale hook
 │       ├── prompts/                # Saved Prompts Library (models, KV repository, PromptsLibraryTab UI)
 │       └── session-brief/          # Two-Stage Role Scout, domain mastery, role similarity/cross-breeding, Passport & Roles Catalog UI

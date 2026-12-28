@@ -1320,10 +1320,10 @@ test("server.ts integration: mode watch relays at most once per left reply to li
     assert.equal(host.sentCalls[0].originPluginId, "profi-engineer");
     assert.equal("senderThreadId" in host.sentCalls[0], false, "Must not set senderThreadId to avoid tell loop");
     const input = host.sentCalls[0].input as Array<Record<string, unknown>>;
-    assert.equal(input.length, 2);
+    assert.equal(input.length, 1);
     assert.equal(input[0].type, "text");
-    assert.equal(input[1].visibility, "agent-only");
-    assert.ok(String(input[1].text).includes("Pushed directly to main without tests."));
+    assert.equal(input[0].visibility, "agent-only");
+    assert.ok(String(input[0].text).includes("Pushed directly to main without tests."));
 
     // Duplicate idle for the exact same turn -> ZERO extra sends
     await host.emitEvent("thread.idle", {

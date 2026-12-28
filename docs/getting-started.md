@@ -43,8 +43,7 @@ Click **⚙** in the Profi Engineer sidebar header (or open **Settings → Profi
 | --- | --- | --- |
 | **Interface language (`uiLocale`)** | `auto` | UI language (`Auto`, `English`, or `Русский`). The assistant always replies in the language you type or speak. |
 | **Text assistant (`providerId` / `model` / `reasoningLevel`)** | Synced with BB | Starter model for new Profi Engineer companion dialogs. Click **Sync with BB** to follow BB's active model. |
-| **Fast background model (`glossaryProviderId` / `glossaryModel`)** | Off | Powers two background loops: pre-warming the two-stage Role Scout rubric and extracting deduplicated glossary terms after each card. |
-| **Draft-check fast model (`copilotProviderId` / `copilotModel` / `copilotReasoningLevel`)** | Fallback to glossary fast model | Fast model used **only** for the on-click «Check before sending» button in `Watch` mode (automatic Watch turn relays to the right chat use Profi's main model). Falls back to the glossary fast model when unset. |
+| **Fast background model (`glossaryProviderId` / `glossaryModel`)** | Off | Powers background loops: pre-warming the two-stage Role Scout rubric, auto-filling saved prompt metadata (title, category, note), and extracting deduplicated glossary terms after each card. |
 | **My profile (`userProfile`)** | Empty (max 600 chars) | Persistent 2–3 line bio (who you are, how you prefer explanations, non-negotiables) injected into every session. |
 | **Gemini API key (`geminiKeyCatalog` / manual fallback)** | `GEMINI_API_KEY_AISTUDIO` | Secret name in BB `env-catalog`, or a manual fallback key saved locally on the server with `0600` permissions. Keys never leave the server. |
 | **Live voice model (`liveModel`)** | `gemini-3.8-live` | Model for `/live-ws` calls (`gemini-3.8-live`, `gemini-4-live`, `gemini-3.8-live-extended-thinking`, `gemini-2.5-flash-native-audio-latest`). |
