@@ -49,9 +49,11 @@ import {
 } from "./src/modules/companion/index.ts";
 import {
   buildLeadModeInstructions,
+  buildLiveLeadActivationMessage,
   buildWatchWorkerInstructions,
   createCopilotModeService,
   stripPrivateWatchState,
+  type LeadStage,
 } from "./src/modules/copilot/index.ts";
 import { createAifChatGateway } from "./src/modules/copilot/server/repositories/aif-chat-gateway.ts";
 import { createCopilotRepository } from "./src/modules/copilot/server/repositories/copilot-repository.ts";
@@ -1441,6 +1443,24 @@ export default async function plugin(bb: BbPluginApi) {
         await leadOrchestrator.stopRunsForScope(s);
       }
     },
+    formatPendingLeadActivation: (raw, scopeKey, locale) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const rec = raw as Record<string, unknown>;
+      if (rec.scopeKey !== scopeKey) return null;
+      const currentStage =
+        typeof rec.currentStage === "string" && rec.currentStage.trim()
+          ? (rec.currentStage.trim() as LeadStage)
+          : "explore";
+      const completedStages = Array.isArray(rec.completedStages)
+        ? (rec.completedStages.filter((s): s is string => typeof s === "string") as LeadStage[])
+        : [];
+      return buildLiveLeadActivationMessage({
+        currentStage,
+        completedStages,
+        aifChatAvailable: Boolean(rec.aifChatAvailable),
+        locale,
+      });
+    },
   });
 
   bb.experimental_hooks?.on?.("message.dispatch", async (ctx) => {
@@ -1552,6 +1572,27 @@ export default async function plugin(bb: BbPluginApi) {
       const latestPersona = await readPersona(scopeKey, ctx.threadId);
       const deliveredAt = typeof metaObj.deliveredPersonaAt === "number" ? metaObj.deliveredPersonaAt : 0;
       let personaNote = rebindPrefix;
+      const pendingLeadRaw = metaObj.pendingLeadActivation;
+      if (
+        pendingLeadRaw &&
+        typeof pendingLeadRaw === "object" &&
+        !Array.isArray(pendingLeadRaw) &&
+        (pendingLeadRaw as Record<string, unknown>).scopeKey === scopeKey
+      ) {
+        const pendingStage =
+          typeof (pendingLeadRaw as Record<string, unknown>).currentStage === "string"
+            ? String((pendingLeadRaw as Record<string, unknown>).currentStage)
+            : "explore";
+        personaNote += `Note: Copilot Lead mode is active for this chat (stage: ${pendingStage}). Use profi_propose_launch for executable work steps.\n`;
+        await bb.sdk.threads
+          .updatePluginMetadata({
+            pluginId: bb.pluginId,
+            threadId: ctx.threadId,
+            set: { deliveredCopilotMode: "lead" },
+            remove: ["pendingLeadActivation"],
+          })
+          .catch(() => undefined);
+      }
       if (latestPersona?.role && latestPersona.status === "ready" && latestPersona.updatedAt > deliveredAt) {
         const glossary = await readGlossary();
         const mastery = computeDomainMastery(glossary, latestPersona.domain || latestPersona.role);
@@ -2298,6 +2339,8 @@ export default async function plugin(bb: BbPluginApi) {
       companionTitle,
       sourceScopeKey,
       cardId,
+      submittedAt,
+      promptPreview,
     }) => {
       let threadRaw: unknown;
       let metaRaw: unknown;
@@ -2330,8 +2373,54 @@ export default async function plugin(bb: BbPluginApi) {
       if (scopeKey.startsWith("thread:")) {
         const mainId = scopeKey.slice("thread:".length).trim();
         if (mainId) {
-          const summary = await mainThreadReader.resolveThreadSummary(mainId).catch(() => null);
-          scopeProjectId = summary?.projectId ?? null;
+          if (typeof submittedAt === "number" && Number.isFinite(submittedAt)) {
+            let targetThreadRaw: unknown;
+            try {
+              targetThreadRaw = await bb.sdk.threads.get({ threadId: mainId });
+            } catch {
+              return { offer: null };
+            }
+            if (!targetThreadRaw || typeof targetThreadRaw !== "object") {
+              return { offer: null };
+            }
+            const targetThreadObj = targetThreadRaw as Record<string, unknown>;
+            if (
+              typeof targetThreadObj.createdAt === "number" &&
+              Number.isFinite(targetThreadObj.createdAt) &&
+              targetThreadObj.createdAt < submittedAt - 5_000
+            ) {
+              return { offer: null };
+            }
+            scopeProjectId =
+              typeof targetThreadObj.projectId === "string" && targetThreadObj.projectId.trim()
+                ? targetThreadObj.projectId.trim()
+                : null;
+          }
+          if (!scopeProjectId) {
+            const summary = await mainThreadReader.resolveThreadSummary(mainId).catch(() => null);
+            scopeProjectId = summary?.projectId ?? null;
+          }
+          if (typeof promptPreview === "string" && promptPreview.trim()) {
+            const expectedPrefix = promptPreview
+              .trim()
+              .replace(/\s+/g, " ")
+              .replace(/…$/, "")
+              .slice(0, 80)
+              .trim()
+              .toLowerCase();
+            if (expectedPrefix) {
+              const ctx = await mainThreadReader.readMainThreadContext(mainId, 3).catch(() => null);
+              const firstUserMsg = ctx?.messages.find(
+                (m) => (m.role === "user" || m.role === "agent_initiator") && m.text.trim(),
+              );
+              if (firstUserMsg) {
+                const actualText = firstUserMsg.text.trim().replace(/\s+/g, " ").toLowerCase();
+                if (!actualText.startsWith(expectedPrefix) && !actualText.includes(expectedPrefix)) {
+                  return { offer: null };
+                }
+              }
+            }
+          }
         }
       } else if (scopeKey.startsWith("new-thread:") && scopeKey !== "new-thread:default") {
         scopeProjectId = scopeKey.slice("new-thread:".length).trim() || null;

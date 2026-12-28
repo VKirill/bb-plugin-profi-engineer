@@ -15,6 +15,7 @@ export interface PendingCardContinueOffer {
   cardId: string | null;
   promptPreview: string;
   submitted: boolean;
+  submittedAt: number | null;
   createdAt: number;
   expiresAt: number;
 }
@@ -128,6 +129,12 @@ function readStoredOffer(): PendingCardContinueOffer | null {
           cardId: typeof parsed.cardId === "string" ? parsed.cardId : null,
           promptPreview: typeof parsed.promptPreview === "string" ? parsed.promptPreview : "",
           submitted: Boolean(parsed.submitted),
+          submittedAt:
+            typeof parsed.submittedAt === "number"
+              ? parsed.submittedAt
+              : parsed.submitted && typeof parsed.createdAt === "number"
+                ? parsed.createdAt
+                : null,
           createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0,
           expiresAt: parsed.expiresAt,
         };
@@ -183,6 +190,7 @@ export function recordPendingCardOffer(input: {
     cardId: input.cardId ?? null,
     promptPreview: buildPromptPreview(input.promptText),
     submitted: input.submitted,
+    submittedAt: input.submitted ? now : null,
     createdAt: now,
     expiresAt: now + PENDING_CARD_OFFER_TTL_MS,
   };
@@ -196,7 +204,8 @@ export function markPendingCardOfferSubmitted(
 ): void {
   const current = readStoredOffer();
   if (!current) return;
-  if (current.expiresAt <= Date.now()) {
+  const now = Date.now();
+  if (current.expiresAt <= now) {
     writeStoredOffer(null);
     return;
   }
@@ -204,18 +213,22 @@ export function markPendingCardOfferSubmitted(
   if (cardId != null && current.cardId != null && current.cardId !== cardId) {
     return;
   }
-  if (current.submitted) return;
-  writeStoredOffer({ ...current, submitted: true });
+  if (current.submitted && current.submittedAt) return;
+  writeStoredOffer({ ...current, submitted: true, submittedAt: now });
 }
 
 export function peekPendingCardOffer(
-  opts: { projectId?: string | null; now?: number } = {},
+  opts: { projectId?: string | null; now?: number; requireSubmitted?: boolean } = {},
 ): PendingCardContinueOffer | null {
   const current = readStoredOffer();
   if (!current) return null;
   const now = opts.now ?? Date.now();
   if (current.expiresAt <= now) {
     writeStoredOffer(null);
+    return null;
+  }
+  const requireSubmitted = opts.requireSubmitted ?? true;
+  if (requireSubmitted && (!current.submitted || !current.submittedAt)) {
     return null;
   }
   if (opts.projectId && current.projectId && opts.projectId !== current.projectId) {
@@ -225,7 +238,7 @@ export function peekPendingCardOffer(
 }
 
 export function consumePendingCardOffer(
-  opts: { projectId?: string | null; now?: number } = {},
+  opts: { projectId?: string | null; now?: number; requireSubmitted?: boolean } = {},
 ): PendingCardContinueOffer | null {
   const match = peekPendingCardOffer(opts);
   if (!match) return null;

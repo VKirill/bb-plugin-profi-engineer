@@ -1730,6 +1730,68 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     let droppedPending = 0;
+    let cancelledQueued = 0;
+    const receipts = await loadWatchReceipts(scopeKey);
+    const matching = companionThreadId
+      ? receipts.filter((r) => r.threadId === companionThreadId)
+      : [];
+    const otherReceipts = companionThreadId
+      ? receipts.filter((r) => r.threadId !== companionThreadId)
+      : [];
+    const queue = bb.sdk?.threads?.queuedMessages;
+    const deleteFailedIds = new Set<string>();
+
+    for (const receipt of matching) {
+      try {
+        const res = await queue?.delete?.({
+          threadId: companionThreadId,
+          queuedMessageId: receipt.queuedMessageId,
+        });
+        if (res?.ok && res.progress !== "in-progress") {
+          cancelledQueued += 1;
+        } else {
+          deleteFailedIds.add(receipt.queuedMessageId);
+        }
+      } catch {
+        deleteFailedIds.add(receipt.queuedMessageId);
+      }
+    }
+
+    let survivingIds: Set<string> | null = null;
+    if (matching.length > 0 && typeof queue?.list === "function") {
+      const rows = await queue.list({ threadId: companionThreadId }).catch(() => null);
+      if (Array.isArray(rows)) {
+        survivingIds = new Set(
+          rows
+            .map((row) => asRecord(row))
+            .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
+            .filter(Boolean),
+        );
+      }
+    }
+
+    const survivingReceipts = matching.filter(
+      (receipt) =>
+        deleteFailedIds.has(receipt.queuedMessageId) ||
+        Boolean(survivingIds?.has(receipt.queuedMessageId)),
+    );
+
+    if (survivingReceipts.length > 0) {
+      for (const receipt of survivingReceipts) {
+        bb.log.warn(
+          `[copilot.watch] scope-detached-queued-survived scope=${scopeKey} companion=${companionThreadId} row=${receipt.queuedMessageId}`,
+        );
+      }
+      const preserved = mergeWatchReceipts(otherReceipts, survivingReceipts);
+      await saveWatchReceipts(scopeKey, preserved);
+      bb.log.warn(
+        `[copilot.watch] scope-detach-failed-surviving-queue scope=${scopeKey} companion=${companionThreadId} surviving=${survivingReceipts.length}`,
+      );
+      throw new Error(
+        `Failed to clear ${survivingReceipts.length} queued Watch message(s) on ${companionThreadId} before detach.`,
+      );
+    }
+
     if (!keepPendingTurns) {
       await copilotRepo
         .updateState(scopeKey, (latest) => {
@@ -1741,49 +1803,8 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         .catch(() => undefined);
     }
 
-    let cancelledQueued = 0;
-    const receipts = await loadWatchReceipts(scopeKey);
-    const matching = companionThreadId
-      ? receipts.filter((r) => r.threadId === companionThreadId)
-      : [];
-    const queue = bb.sdk?.threads?.queuedMessages;
-
-    for (const receipt of matching) {
-      try {
-        const res = await queue?.delete?.({
-          threadId: companionThreadId,
-          queuedMessageId: receipt.queuedMessageId,
-        });
-        if (res?.ok && res.progress !== "in-progress") {
-          cancelledQueued += 1;
-        }
-      } catch {
-        // Best-effort cancellation; verified via queuedMessages.list below.
-      }
-    }
-
-    if (matching.length > 0 && typeof queue?.list === "function") {
-      const rows = await queue.list({ threadId: companionThreadId }).catch(() => null);
-      if (Array.isArray(rows)) {
-        const survivingIds = new Set(
-          rows
-            .map((row) => asRecord(row))
-            .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
-            .filter(Boolean),
-        );
-        for (const receipt of matching) {
-          if (survivingIds.has(receipt.queuedMessageId)) {
-            bb.log.warn(
-              `[copilot.watch] scope-detached-queued-survived scope=${scopeKey} companion=${companionThreadId} row=${receipt.queuedMessageId}`,
-            );
-          }
-        }
-      }
-    }
-
-    if (keepPendingTurns && companionThreadId) {
-      const remaining = receipts.filter((r) => r.threadId !== companionThreadId);
-      await saveWatchReceipts(scopeKey, remaining);
+    if (otherReceipts.length > 0) {
+      await saveWatchReceipts(scopeKey, otherReceipts);
     } else {
       watchRelayReceipts.delete(scopeKey);
       await bb.storage.kv.delete(watchReceiptsKey(scopeKey)).catch(() => undefined);

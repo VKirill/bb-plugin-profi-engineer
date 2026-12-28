@@ -20,6 +20,7 @@ import { formatLineUnit } from "./modules/i18n/index";
 import { useProfiLocale } from "./modules/i18n/ui/use-locale";
 import { RouteProposalCard } from "./modules/copilot/ui/RouteProposalCard";
 import {
+  clearPendingCardOffer,
   markPendingCardOfferSubmitted,
   recordPendingCardOffer,
   useCompanionTarget,
@@ -251,6 +252,9 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           }
           setStatusMsg(tr("cardSentLeft"));
         } catch (err) {
+          if (isNewThreadComposer && companionThreadId) {
+            clearPendingCardOffer();
+          }
           setStatusMsg(
             tr("cardDraftBlocked", { error: err instanceof Error ? err.message : String(err) }),
           );

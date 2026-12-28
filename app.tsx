@@ -224,25 +224,38 @@ function ProfiEngineerSidebar(props: {
   // Register a pending card-send / card-insert Continue offer on a fresh left chat (never auto-rebinds).
   useEffect(() => {
     if (!props.mainThreadId || companionId || companionQuery.data === undefined) return;
-    const pending = peekPendingCardOffer({ projectId: props.projectId ?? null });
+    const pending = peekPendingCardOffer({
+      projectId: props.projectId ?? null,
+      requireSubmitted: true,
+    });
     if (!pending) return;
     if (pending.sourceScopeKey === scopeKey) return;
-    const isFreshInsert = Date.now() - pending.createdAt <= 2 * 60 * 1000;
-    if (!pending.submitted && !isFreshInsert) return;
-    const consumed = consumePendingCardOffer({ projectId: props.projectId ?? null });
-    if (!consumed) return;
+    let cancelled = false;
     void rpc
       .call("registerContinueOffer", {
         scopeKey,
-        companionThreadId: consumed.companionThreadId,
-        companionTitle: consumed.companionTitle,
-        sourceScopeKey: consumed.sourceScopeKey,
-        cardId: consumed.cardId,
+        companionThreadId: pending.companionThreadId,
+        companionTitle: pending.companionTitle,
+        sourceScopeKey: pending.sourceScopeKey,
+        cardId: pending.cardId,
+        submittedAt: pending.submittedAt ?? pending.createdAt,
+        promptPreview: pending.promptPreview,
       })
-      .then(() => {
-        void continueOfferQuery.refetch();
+      .then((res) => {
+        if (cancelled) return;
+        const registered = res as { offer?: unknown } | null | undefined;
+        if (registered?.offer) {
+          consumePendingCardOffer({
+            projectId: props.projectId ?? null,
+            requireSubmitted: true,
+          });
+          void continueOfferQuery.refetch();
+        }
       })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [companionId, companionQuery.data, continueOfferQuery, props.mainThreadId, props.projectId, rpc, scopeKey]);
 
   useRealtime(COMPANION_CHANGED_EVENT, (payload) => {

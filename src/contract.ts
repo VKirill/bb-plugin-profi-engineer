@@ -254,6 +254,8 @@ export const registerContinueOfferInputSchema = z.object({
   companionTitle: z.string().optional(),
   sourceScopeKey: z.string().nullable().optional(),
   cardId: z.string().nullable().optional(),
+  submittedAt: z.number().optional(),
+  promptPreview: z.string().optional(),
 });
 
 export const registerContinueOfferOutputSchema = z.object({

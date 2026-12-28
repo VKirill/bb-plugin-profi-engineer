@@ -14,6 +14,7 @@ import { formatRebindPromptBlock } from "../../models/rebind-notice.ts";
 import {
   COMPANION_REBIND_LOG,
   extractFirstTextFromInput,
+  hasCompanionMarker,
   isArchivedThreadRow,
   isProfiWorkerRow,
   unwrapMetadata,
@@ -46,6 +47,11 @@ export interface CompanionLifecycleServiceDeps {
   onAfterAttachScope?: (scopeKey: string, companionThreadId: string) => Promise<void> | void;
   checkLeadConflicts?: (scopeKeys: readonly string[]) => Promise<LeadBlockingRunSummary[]>;
   stopLeadConflicts?: (scopeKeys: readonly string[]) => Promise<void>;
+  formatPendingLeadActivation?: (
+    raw: unknown,
+    scopeKey: string,
+    locale: "en" | "ru",
+  ) => string | null;
 }
 
 export interface CompanionLifecycleService {
@@ -116,7 +122,21 @@ export function createCompanionLifecycleService(
     onAfterAttachScope,
     checkLeadConflicts,
     stopLeadConflicts,
+    formatPendingLeadActivation,
   } = deps;
+
+  const isConfirmedProfiCompanion = (
+    threadObj: Record<string, unknown>,
+    metaObj: Record<string, unknown>,
+  ): boolean => {
+    if (isProfiWorkerRow(threadObj, metaObj)) return false;
+    return (
+      metaObj.role === "profi-companion" ||
+      metaObj.profiCompanion === true ||
+      threadObj.originPluginId === bb.pluginId ||
+      hasCompanionMarker(threadObj)
+    );
+  };
 
   const safeBeforeDetach = async (
     scopeKey: string,
@@ -316,8 +336,9 @@ export function createCompanionLifecycleService(
     const targetSummary = targetMainId
       ? await mainThreadReader.resolveThreadSummary(targetMainId)
       : null;
-    const targetProjectId =
-      projectId ?? targetSummary?.projectId ?? parseScopeProjectId(scopeKey);
+    const targetProjectId = targetMainId
+      ? (targetSummary?.projectId ?? null)
+      : (parseScopeProjectId(scopeKey) ?? projectId ?? null);
     const targetSectionId = sectionId ?? targetSummary?.sectionId ?? null;
 
     const initialOwner = await companionRepo.getCompanionOwner(companionThreadId);
@@ -356,6 +377,13 @@ export function createCompanionLifecycleService(
           throw new Error("A service thread cannot be selected as a companion.");
         }
 
+        if (!isConfirmedProfiCompanion(threadObj, metaObj)) {
+          bb.log.warn(
+            `${COMPANION_REBIND_LOG} rejected non-profi thread=${companionThreadId}`,
+          );
+          throw new Error("Only a Profi companion thread can be selected.");
+        }
+
         if (isArchivedThreadRow(threadObj)) {
           bb.log.warn(
             `${COMPANION_REBIND_LOG} rejected archived thread=${companionThreadId}`,
@@ -365,6 +393,12 @@ export function createCompanionLifecycleService(
 
         const companionProjectId =
           asNonEmptyString(threadObj.projectId) ?? asNonEmptyString(metaObj.projectId);
+        if (targetMainId && !targetProjectId && companionProjectId) {
+          bb.log.warn(
+            `${COMPANION_REBIND_LOG} target-project-unverified companion=${companionThreadId} targetMainId=${targetMainId}`,
+          );
+          throw new Error("Target main thread project could not be verified.");
+        }
         if (
           targetProjectId &&
           companionProjectId &&
@@ -452,6 +486,7 @@ export function createCompanionLifecycleService(
           "lastMainDraft",
           "lastMainDraftAt",
           "rebindNotice",
+          "pendingLeadActivation",
         ] as const;
         const prevMetaSet: Record<string, unknown> = {};
         const prevMetaRemove: string[] = [];
@@ -500,6 +535,15 @@ export function createCompanionLifecycleService(
           updatedAt: now,
         };
 
+        if (detachedPrevScope && onBeforeDetachScope) {
+          await onBeforeDetachScope(detachedPrevScope, companionThreadId, {
+            keepPendingTurns: false,
+          });
+        }
+        if (prevTargetCompId && prevTargetCompId !== companionThreadId && onBeforeDetachScope) {
+          await onBeforeDetachScope(scopeKey, prevTargetCompId, { keepPendingTurns: true });
+        }
+
         let metaUpdated = false;
         let targetBindingUpdated = false;
         let ownerUpdated = false;
@@ -521,6 +565,9 @@ export function createCompanionLifecycleService(
               lastMainDraftAt: 0,
               ...(rebindNotice ? { rebindNotice } : {}),
             }) as unknown as Record<string, never>,
+            ...(metaObj.pendingLeadActivation !== undefined
+              ? { remove: ["pendingLeadActivation"] }
+              : {}),
           });
           metaUpdated = true;
 
@@ -628,15 +675,6 @@ export function createCompanionLifecycleService(
           }
         }
 
-        if (detachedPrevScope) {
-          await safeBeforeDetach(detachedPrevScope, companionThreadId, {
-            keepPendingTurns: false,
-          });
-        }
-        if (prevTargetCompId && prevTargetCompId !== companionThreadId) {
-          await safeBeforeDetach(scopeKey, prevTargetCompId, { keepPendingTurns: true });
-        }
-
         const companionBusy =
           threadObj.status === "working" ||
           threadObj.status === "running" ||
@@ -715,269 +753,363 @@ export function createCompanionLifecycleService(
       composerRequest?.projectId ??
       (await mainThreadReader.resolveFallbackProjectId(projectId));
     const resolvedSectionId = parentCtx.sectionId ?? sectionId ?? null;
+    const locale: "en" | "ru" = prefs.uiLocale === "en" ? "en" : "ru";
 
-    const currentActiveId = await companionRepo.getCompanionId(scopeKey);
-    const existingId = forceFresh ? null : currentActiveId;
-    if (existingId) {
-      try {
-        const existingRaw = await bb.sdk.threads.get({ threadId: existingId });
-        const existingRow =
-          existingRaw && typeof existingRaw === "object"
-            ? (existingRaw as unknown as Record<string, unknown>)
-            : {};
-        if (isArchivedThreadRow(existingRow)) {
-          throw new Error("archived");
-        }
-        const existingMeta = unwrapMetadata(
-          await bb.sdk.threads
-            .getPluginMetadata({ pluginId: bb.pluginId, threadId: existingId })
-            .catch(() => ({})),
-        );
-        const latestPersona = await readPersona(scopeKey, existingId);
-        const deliveredAt =
-          typeof existingMeta.deliveredPersonaAt === "number"
-            ? existingMeta.deliveredPersonaAt
-            : 0;
-        let personaPrefix = "";
-        let nextDeliveredAt: number | undefined;
-        if (
-          latestPersona?.role &&
-          latestPersona.status === "ready" &&
-          latestPersona.updatedAt > deliveredAt
-        ) {
-          const glossary = await readGlossary();
-          const mastery = computeDomainMastery(glossary, latestPersona.domain || latestPersona.role);
-          const tail = formatDynamicContextTail({
-            userProfile: prefs.userProfile,
-            mastery,
-            persona: latestPersona,
-          }).trim();
-          if (tail) {
-            personaPrefix = `Updated session passport (apply from this turn onward):\n${tail}\n\n`;
-            nextDeliveredAt = latestPersona.updatedAt;
-          }
+    let lockedExistingId = await companionRepo.getCompanionId(scopeKey);
+    let scoutArgs: CompanionScoutLaunchArgs | null = null;
+    let resolvedCompanionId: string | null = null;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const lockKeys = [
+        `scope:${scopeKey}`,
+        ...(lockedExistingId ? [`companion:${lockedExistingId}`] : []),
+      ];
+
+      const outcome = await companionRepo.withRebindLock<
+        | { retry: true; nextExistingId: string | null }
+        | { retry: false; companionThreadId: string; scout: CompanionScoutLaunchArgs | null }
+      >(lockKeys, async () => {
+        const currentActiveId = await companionRepo.getCompanionId(scopeKey);
+        if (currentActiveId !== lockedExistingId && attempt === 0) {
+          return { retry: true, nextExistingId: currentActiveId };
         }
 
-        if (typeof mainDraftText === "string" || nextDeliveredAt !== undefined) {
-          await bb.sdk.threads
-            .updatePluginMetadata({
-              pluginId: bb.pluginId,
-              threadId: existingId,
-              set: {
-                ...(typeof mainDraftText === "string"
-                  ? { lastMainDraft: mainDraftText, lastMainDraftAt: Date.now() }
-                  : {}),
-                ...(mainThreadId ? { mainThreadId } : {}),
-                ...(nextDeliveredAt !== undefined ? { deliveredPersonaAt: nextDeliveredAt } : {}),
-              },
-            })
-            .catch(() => undefined);
-        }
+        const existingId = forceFresh ? null : currentActiveId;
+        if (existingId) {
+          const owner = await companionRepo.getCompanionOwner(existingId);
+          if (owner && owner.scopeKey !== scopeKey) {
+            bb.log.debug(
+              `[companion.lifecycle] Existing companion ${existingId} moved to ${owner.scopeKey}; spawning fresh for scope=${scopeKey}`,
+            );
+          } else {
+            try {
+              const existingRaw = await bb.sdk.threads.get({ threadId: existingId });
+              const existingRow =
+                existingRaw && typeof existingRaw === "object"
+                  ? (existingRaw as unknown as Record<string, unknown>)
+                  : {};
+              if (isArchivedThreadRow(existingRow)) {
+                throw new Error("archived");
+              }
+              const existingMeta = unwrapMetadata(
+                await bb.sdk.threads
+                  .getPluginMetadata({ pluginId: bb.pluginId, threadId: existingId })
+                  .catch(() => ({})),
+              );
+              const latestPersona = await readPersona(scopeKey, existingId);
+              const deliveredAt =
+                typeof existingMeta.deliveredPersonaAt === "number"
+                  ? existingMeta.deliveredPersonaAt
+                  : 0;
+              let personaPrefix = "";
+              let nextDeliveredAt: number | undefined;
+              if (
+                latestPersona?.role &&
+                latestPersona.status === "ready" &&
+                latestPersona.updatedAt > deliveredAt
+              ) {
+                const glossary = await readGlossary();
+                const mastery = computeDomainMastery(
+                  glossary,
+                  latestPersona.domain || latestPersona.role,
+                );
+                const tail = formatDynamicContextTail({
+                  userProfile: prefs.userProfile,
+                  mastery,
+                  persona: latestPersona,
+                }).trim();
+                if (tail) {
+                  personaPrefix = `Updated session passport (apply from this turn onward):\n${tail}\n\n`;
+                  nextDeliveredAt = latestPersona.updatedAt;
+                }
+              }
 
-        const baseInput = composerRequest?.input
-          ? (composerRequest.input as Parameters<typeof bb.sdk.threads.send>[0]["input"])
-          : prompt
-            ? [{ type: "text" as const, text: `${personaPrefix}${prompt}`, mentions: [] }]
-            : null;
-        const rebindNotice = existingMeta.rebindNotice as RebindNoticeMetadata | undefined;
-        const rebindNoticeBlock =
-          rebindNotice && typeof rebindNotice === "object" && !rebindNotice.deliveredAt
-            ? formatRebindPromptBlock(rebindNotice)
-            : "";
-        const nextInput =
-          baseInput && rebindNoticeBlock
-            ? ([
-                {
-                  type: "text" as const,
+              if (typeof mainDraftText === "string" || nextDeliveredAt !== undefined) {
+                await bb.sdk.threads
+                  .updatePluginMetadata({
+                    pluginId: bb.pluginId,
+                    threadId: existingId,
+                    set: {
+                      ...(typeof mainDraftText === "string"
+                        ? { lastMainDraft: mainDraftText, lastMainDraftAt: Date.now() }
+                        : {}),
+                      ...(mainThreadId ? { mainThreadId } : {}),
+                      ...(nextDeliveredAt !== undefined
+                        ? { deliveredPersonaAt: nextDeliveredAt }
+                        : {}),
+                    },
+                  })
+                  .catch(() => undefined);
+              }
+
+              const baseInput = composerRequest?.input
+                ? (composerRequest.input as Parameters<typeof bb.sdk.threads.send>[0]["input"])
+                : prompt
+                  ? [{ type: "text" as const, text: `${personaPrefix}${prompt}`, mentions: [] }]
+                  : null;
+              const rebindNotice = existingMeta.rebindNotice as RebindNoticeMetadata | undefined;
+              const rebindNoticeBlock =
+                rebindNotice && typeof rebindNotice === "object" && !rebindNotice.deliveredAt
+                  ? formatRebindPromptBlock(rebindNotice)
+                  : "";
+              const leadActivationText =
+                existingMeta.pendingLeadActivation && formatPendingLeadActivation
+                  ? formatPendingLeadActivation(
+                      existingMeta.pendingLeadActivation,
+                      scopeKey,
+                      locale,
+                    )
+                  : null;
+              const hiddenPrefixParts: Array<{
+                type: "text";
+                text: string;
+                visibility: "agent-only";
+                mentions: [];
+              }> = [];
+              if (rebindNoticeBlock) {
+                hiddenPrefixParts.push({
+                  type: "text",
                   text: rebindNoticeBlock,
-                  visibility: "agent-only" as const,
+                  visibility: "agent-only",
                   mentions: [],
-                },
-                ...baseInput,
-              ] as Parameters<typeof bb.sdk.threads.send>[0]["input"])
-            : baseInput;
-        if (nextInput) {
-          await bb.sdk.threads.send({
-            threadId: existingId,
-            input: nextInput,
-            mode: "auto",
-          });
-          if (rebindNoticeBlock && rebindNotice) {
-            await bb.sdk.threads
-              .updatePluginMetadata({
-                pluginId: bb.pluginId,
-                threadId: existingId,
-                set: {
-                  rebindNotice: stripUndefined({
+                });
+              }
+              if (leadActivationText) {
+                hiddenPrefixParts.push({
+                  type: "text",
+                  text: leadActivationText,
+                  visibility: "agent-only",
+                  mentions: [],
+                });
+              }
+              const nextInput =
+                baseInput && hiddenPrefixParts.length > 0
+                  ? ([...hiddenPrefixParts, ...baseInput] as Parameters<
+                      typeof bb.sdk.threads.send
+                    >[0]["input"])
+                  : baseInput;
+              if (nextInput) {
+                await bb.sdk.threads.send({
+                  threadId: existingId,
+                  input: nextInput,
+                  mode: "auto",
+                });
+                const metaSet: Record<string, unknown> = {};
+                const metaRemove: string[] = [];
+                if (rebindNoticeBlock && rebindNotice) {
+                  metaSet.rebindNotice = stripUndefined({
                     ...rebindNotice,
                     deliveredAt: Date.now(),
-                  }) as unknown as Record<string, never>,
-                },
-              })
-              .catch(() => undefined);
-            bb.log.debug(
-              `${COMPANION_REBIND_LOG} attached-notice-to-next-turn companion=${existingId} scope=${scopeKey}`,
-            );
+                  });
+                }
+                if (leadActivationText) {
+                  metaSet.deliveredCopilotMode = "lead";
+                  metaRemove.push("pendingLeadActivation");
+                }
+                if (Object.keys(metaSet).length > 0 || metaRemove.length > 0) {
+                  await bb.sdk.threads
+                    .updatePluginMetadata({
+                      pluginId: bb.pluginId,
+                      threadId: existingId,
+                      ...(Object.keys(metaSet).length > 0
+                        ? { set: metaSet as unknown as Record<string, never> }
+                        : {}),
+                      ...(metaRemove.length > 0 ? { remove: metaRemove } : {}),
+                    })
+                    .catch(() => undefined);
+                }
+                if (rebindNoticeBlock && rebindNotice) {
+                  bb.log.debug(
+                    `${COMPANION_REBIND_LOG} attached-notice-to-next-turn companion=${existingId} scope=${scopeKey}`,
+                  );
+                }
+              }
+              companionRepo.cacheCompanionId(scopeKey, existingId);
+              bb.log.debug(
+                `[companion.lifecycle] Reused companion ${existingId} for scope=${scopeKey}`,
+              );
+
+              const reuseScoutText = (
+                prompt ??
+                extractFirstTextFromInput(composerRequest?.input) ??
+                mainDraftText ??
+                ""
+              ).trim();
+              const nextScout: CompanionScoutLaunchArgs | null =
+                onAutoLaunchScout &&
+                prefs.glossaryProviderId &&
+                prefs.glossaryModel &&
+                reuseScoutText &&
+                (!latestPersona ||
+                  (latestPersona.mode !== "manual" && latestPersona.status !== "ready"))
+                  ? {
+                      scopeKey,
+                      mainThreadId,
+                      projectId: resolvedProjectId,
+                      companionThreadId: existingId,
+                      mode: "auto",
+                      mainDraftText: reuseScoutText,
+                      notifyLiveChat: true,
+                      prefs,
+                    }
+                  : null;
+              return { retry: false, companionThreadId: existingId, scout: nextScout };
+            } catch {
+              bb.log.debug(
+                `[companion.lifecycle] Existing companion ${existingId} unavailable; recreating for scope=${scopeKey}`,
+              );
+            }
           }
         }
-        companionRepo.cacheCompanionId(scopeKey, existingId);
-        bb.log.debug(
-          `[companion.lifecycle] Reused companion ${existingId} for scope=${scopeKey}`,
+
+        const firstText = prompt ?? extractFirstTextFromInput(composerRequest?.input);
+        const title = formatCompanionTitle(firstText);
+        const now = Date.now();
+
+        const savedScopePersona = await readPersona(scopeKey, null);
+        const pluginMetadata = stripUndefined({
+          role: "profi-companion",
+          mainThreadId: mainThreadId ?? null,
+          projectId: resolvedProjectId,
+          sectionId: resolvedSectionId,
+          scopeKey,
+          bindingEpoch: 1,
+          lastMainDraft: mainDraftText ?? "",
+          lastMainDraftAt: now,
+          deliveredPersonaAt:
+            savedScopePersona?.status === "ready" ? savedScopePersona.updatedAt : 0,
+          ...(savedScopePersona ? { activePersona: savedScopePersona } : {}),
+        }) as unknown as Record<string, never>;
+
+        const defaultEnv = parentCtx.environmentId
+          ? ({ type: "reuse", environmentId: parentCtx.environmentId } as const)
+          : ({ type: "project-default" } as const);
+
+        const created = composerRequest
+          ? await bb.sdk.threads.spawn({
+              projectId: resolvedProjectId,
+              ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
+              providerId: composerRequest.providerId,
+              model: composerRequest.model,
+              reasoningLevel: composerRequest.reasoningLevel as never,
+              permissionMode: composerRequest.permissionMode as never,
+              ...(composerRequest.serviceTier
+                ? { serviceTier: composerRequest.serviceTier as never }
+                : {}),
+              ...(composerRequest.sessionOptions
+                ? { sessionOptions: composerRequest.sessionOptions as never }
+                : {}),
+              ...(composerRequest.executionInputSources
+                ? { executionInputSources: composerRequest.executionInputSources as never }
+                : {}),
+              environment: composerRequest.environment as never,
+              input: composerRequest.input as never,
+              ...(typeof composerRequest.sendAt === "number"
+                ? { sendAt: composerRequest.sendAt }
+                : {}),
+              ...(composerRequest.pluginSubmission
+                ? { pluginSubmission: composerRequest.pluginSubmission as never }
+                : {}),
+              title,
+              visibility: "hidden",
+              pluginMetadata,
+            })
+          : await bb.sdk.threads.spawn({
+              projectId: resolvedProjectId,
+              ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
+              environment: defaultEnv,
+              title,
+              visibility: "hidden",
+              ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
+              ...(prefs.model ? { model: prefs.model } : {}),
+              ...(prefs.reasoningLevel ? { reasoningLevel: prefs.reasoningLevel as never } : {}),
+              pluginMetadata,
+              prompt: prompt?.trim() || "Помоги сформулировать задачу точными терминами.",
+            });
+
+        const newId = created.id;
+
+        if (currentActiveId && currentActiveId !== newId) {
+          const prevOwner = await companionRepo.getCompanionOwner(currentActiveId);
+          if (!prevOwner || prevOwner.scopeKey === scopeKey) {
+            await companionRepo.deleteCompanionOwner(currentActiveId, { cacheNull: true });
+          }
+          await safeBeforeDetach(scopeKey, currentActiveId, { keepPendingTurns: true });
+        }
+
+        await Promise.all([
+          companionRepo.setCompanionId(scopeKey, newId),
+          companionRepo.setCompanionOwner({
+            companionThreadId: newId,
+            scopeKey,
+            mainThreadId: mainThreadId ?? null,
+            projectId: resolvedProjectId,
+            sectionId: resolvedSectionId,
+            bindingEpoch: 1,
+            updatedAt: now,
+          }),
+          companionRepo.recordHistoryEntry(scopeKey, {
+            id: newId,
+            title,
+            createdAt: now,
+            updatedAt: now,
+            projectId: resolvedProjectId,
+            sectionId: resolvedSectionId,
+          }),
+        ]);
+
+        await safeAfterAttach(scopeKey, newId);
+        companionRepo.invalidateProjectCache(resolvedProjectId);
+
+        bb.rpc.experimental_invalidate([
+          "companion",
+          `companion:${scopeKey}`,
+          `history:${scopeKey}`,
+        ]);
+        bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
+        bb.log.info(
+          `[companion.lifecycle] Created ownerless companion ${newId} for scope=${scopeKey}`,
         );
 
-        const reuseScoutText = (
-          prompt ??
-          extractFirstTextFromInput(composerRequest?.input) ??
-          mainDraftText ??
-          ""
-        ).trim();
-        if (
+        const scoutSeedText = (firstText || mainDraftText || "").trim();
+        const nextScout: CompanionScoutLaunchArgs | null =
           onAutoLaunchScout &&
           prefs.glossaryProviderId &&
           prefs.glossaryModel &&
-          reuseScoutText &&
-          (!latestPersona || (latestPersona.mode !== "manual" && latestPersona.status !== "ready"))
-        ) {
-          onAutoLaunchScout({
-            scopeKey,
-            mainThreadId,
-            projectId: resolvedProjectId,
-            companionThreadId: existingId,
-            mode: "auto",
-            mainDraftText: reuseScoutText,
-            notifyLiveChat: true,
-            prefs,
-          });
-        }
-        return { companionThreadId: existingId };
-      } catch {
-        bb.log.debug(
-          `[companion.lifecycle] Existing companion ${existingId} unavailable; recreating for scope=${scopeKey}`,
-        );
-      }
-    }
+          scoutSeedText &&
+          (!savedScopePersona ||
+            (savedScopePersona.mode !== "manual" && savedScopePersona.status !== "ready"))
+            ? {
+                scopeKey,
+                mainThreadId,
+                projectId: resolvedProjectId,
+                companionThreadId: newId,
+                mode: "auto",
+                mainDraftText: scoutSeedText,
+                notifyLiveChat: true,
+                prefs,
+              }
+            : null;
 
-    const firstText = prompt ?? extractFirstTextFromInput(composerRequest?.input);
-    const title = formatCompanionTitle(firstText);
-    const now = Date.now();
-
-    const savedScopePersona = await readPersona(scopeKey, null);
-    const pluginMetadata = stripUndefined({
-      role: "profi-companion",
-      mainThreadId: mainThreadId ?? null,
-      projectId: resolvedProjectId,
-      sectionId: resolvedSectionId,
-      scopeKey,
-      bindingEpoch: 1,
-      lastMainDraft: mainDraftText ?? "",
-      lastMainDraftAt: now,
-      deliveredPersonaAt: savedScopePersona?.status === "ready" ? savedScopePersona.updatedAt : 0,
-      ...(savedScopePersona ? { activePersona: savedScopePersona } : {}),
-    }) as unknown as Record<string, never>;
-
-    const defaultEnv = parentCtx.environmentId
-      ? ({ type: "reuse", environmentId: parentCtx.environmentId } as const)
-      : ({ type: "project-default" } as const);
-
-    const created = composerRequest
-      ? await bb.sdk.threads.spawn({
-          projectId: resolvedProjectId,
-          ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-          providerId: composerRequest.providerId,
-          model: composerRequest.model,
-          reasoningLevel: composerRequest.reasoningLevel as never,
-          permissionMode: composerRequest.permissionMode as never,
-          ...(composerRequest.serviceTier
-            ? { serviceTier: composerRequest.serviceTier as never }
-            : {}),
-          ...(composerRequest.sessionOptions
-            ? { sessionOptions: composerRequest.sessionOptions as never }
-            : {}),
-          ...(composerRequest.executionInputSources
-            ? { executionInputSources: composerRequest.executionInputSources as never }
-            : {}),
-          environment: composerRequest.environment as never,
-          input: composerRequest.input as never,
-          ...(typeof composerRequest.sendAt === "number" ? { sendAt: composerRequest.sendAt } : {}),
-          ...(composerRequest.pluginSubmission
-            ? { pluginSubmission: composerRequest.pluginSubmission as never }
-            : {}),
-          title,
-          visibility: "hidden",
-          pluginMetadata,
-        })
-      : await bb.sdk.threads.spawn({
-          projectId: resolvedProjectId,
-          ...(resolvedSectionId ? { sectionId: resolvedSectionId } : {}),
-          environment: defaultEnv,
-          title,
-          visibility: "hidden",
-          ...(prefs.providerId ? { providerId: prefs.providerId } : {}),
-          ...(prefs.model ? { model: prefs.model } : {}),
-          ...(prefs.reasoningLevel ? { reasoningLevel: prefs.reasoningLevel as never } : {}),
-          pluginMetadata,
-          prompt: prompt?.trim() || "Помоги сформулировать задачу точными терминами.",
-        });
-
-    const newId = created.id;
-
-    if (currentActiveId && currentActiveId !== newId) {
-      await companionRepo.deleteCompanionOwner(currentActiveId, { cacheNull: true });
-      await safeBeforeDetach(scopeKey, currentActiveId, { keepPendingTurns: true });
-    }
-
-    await Promise.all([
-      companionRepo.setCompanionId(scopeKey, newId),
-      companionRepo.setCompanionOwner({
-        companionThreadId: newId,
-        scopeKey,
-        mainThreadId: mainThreadId ?? null,
-        projectId: resolvedProjectId,
-        sectionId: resolvedSectionId,
-        bindingEpoch: 1,
-        updatedAt: now,
-      }),
-      companionRepo.recordHistoryEntry(scopeKey, {
-        id: newId,
-        title,
-        createdAt: now,
-        updatedAt: now,
-        projectId: resolvedProjectId,
-        sectionId: resolvedSectionId,
-      }),
-    ]);
-
-    await safeAfterAttach(scopeKey, newId);
-    companionRepo.invalidateProjectCache(resolvedProjectId);
-
-    bb.rpc.experimental_invalidate(["companion", `companion:${scopeKey}`, `history:${scopeKey}`]);
-    bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
-    bb.log.info(
-      `[companion.lifecycle] Created ownerless companion ${newId} for scope=${scopeKey}`,
-    );
-
-    const scoutSeedText = (firstText || mainDraftText || "").trim();
-    if (
-      onAutoLaunchScout &&
-      prefs.glossaryProviderId &&
-      prefs.glossaryModel &&
-      scoutSeedText &&
-      (!savedScopePersona ||
-        (savedScopePersona.mode !== "manual" && savedScopePersona.status !== "ready"))
-    ) {
-      onAutoLaunchScout({
-        scopeKey,
-        mainThreadId,
-        projectId: resolvedProjectId,
-        companionThreadId: newId,
-        mode: "auto",
-        mainDraftText: scoutSeedText,
-        notifyLiveChat: true,
-        prefs,
+        return { retry: false, companionThreadId: newId, scout: nextScout };
       });
+
+      if (outcome.retry) {
+        lockedExistingId = outcome.nextExistingId;
+        continue;
+      }
+      resolvedCompanionId = outcome.companionThreadId;
+      scoutArgs = outcome.scout;
+      break;
     }
 
-    return { companionThreadId: newId };
+    if (!resolvedCompanionId) {
+      throw new Error(`Failed to acquire consistent start locks for scope ${scopeKey}.`);
+    }
+    if (scoutArgs && onAutoLaunchScout) {
+      onAutoLaunchScout(scoutArgs);
+    }
+    return { companionThreadId: resolvedCompanionId };
   };
 
   const resetCompanion: CompanionLifecycleService["resetCompanion"] = async ({
@@ -1059,6 +1191,13 @@ export function createCompanionLifecycleService(
           throw new Error("A service thread cannot be archived as a companion.");
         }
 
+        if (!isConfirmedProfiCompanion(threadObj, metaObj)) {
+          bb.log.warn(
+            `[companion.lifecycle] archive rejected non-profi thread=${companionThreadId}`,
+          );
+          throw new Error("Only a Profi companion thread can be archived.");
+        }
+
         const owner = await companionRepo.getCompanionOwner(companionThreadId);
         if (owner?.scopeKey && owner.scopeKey !== lockedScope && attempt === 0) {
           return { retry: true, nextScope: owner.scopeKey };
@@ -1088,6 +1227,12 @@ export function createCompanionLifecycleService(
           }
         }
 
+        if (owner?.scopeKey && onBeforeDetachScope) {
+          await onBeforeDetachScope(owner.scopeKey, companionThreadId, {
+            keepPendingTurns: false,
+          });
+        }
+
         await bb.sdk.threads.archive({ threadId: companionThreadId });
 
         let detachedScope: string | null = null;
@@ -1099,11 +1244,6 @@ export function createCompanionLifecycleService(
           }
         }
         await companionRepo.deleteCompanionOwner(companionThreadId, { cacheNull: true });
-        if (owner?.scopeKey) {
-          await safeBeforeDetach(owner.scopeKey, companionThreadId, {
-            keepPendingTurns: false,
-          });
-        }
 
         const projectId =
           owner?.projectId ??
