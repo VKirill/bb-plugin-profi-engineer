@@ -28,6 +28,9 @@ export interface TurnAuthorityRecord {
   mixed: boolean;
   ownerRequestText: string;
   turnKey: string;
+  boundScopeKey: string | null;
+  boundMainThreadId: string | null;
+  boundBindingEpoch: number | null;
   startedAt: number;
 }
 
@@ -65,7 +68,11 @@ export interface WatchMandateService {
   recordMessageDispatch(ctx: unknown): Promise<void>;
   recordMessageDispatched(entry: unknown): Promise<void>;
   recordMessageCancelled(entry: unknown): Promise<void>;
-  authorizeOwnerFirstCompanionTurn(companionThreadId: string, ownerRequestText: string): void;
+  authorizeOwnerFirstCompanionTurn(
+    companionThreadId: string,
+    ownerRequestText: string,
+    binding?: { scopeKey: string; mainThreadId: string; bindingEpoch: number },
+  ): Promise<void>;
   clearTurnAuthority(threadId: string): void;
   getTurnAuthority(threadId: string): TurnAuthorityRecord | null;
   getMandate(scopeKey: string): Promise<WatchMandateState | null>;
@@ -159,17 +166,25 @@ export function createWatchMandateService(
     return next;
   };
 
-  const cancelQueuedMandateMessages = async (mandate: WatchMandateState): Promise<number> => {
+  const cancelQueuedMandateMessages = async (
+    mandate: WatchMandateState,
+  ): Promise<{ cancelledCount: number; failedQueueIds: string[] }> => {
     const queue = bb.sdk?.threads?.queuedMessages;
-    if (!queue || typeof queue.delete !== "function") return 0;
-
     const candidateIds = new Set<string>();
     if (mandate.pendingQueuedMessageId) candidateIds.add(mandate.pendingQueuedMessageId);
     for (const id of mandate.recentQueuedMessageIds ?? []) {
       if (id) candidateIds.add(id);
     }
 
+    if (!queue || typeof queue.delete !== "function") {
+      return {
+        cancelledCount: 0,
+        failedQueueIds: mandate.pendingQueuedMessageId ? [mandate.pendingQueuedMessageId] : [],
+      };
+    }
+
     const toDelete = new Set<string>();
+    let listFailed = false;
     if (typeof queue.list === "function") {
       try {
         const rows = await queue.list({ threadId: mandate.mainThreadId });
@@ -190,6 +205,7 @@ export function createWatchMandateService(
           }
         }
       } catch (err) {
+        listFailed = true;
         bb.log.warn(
           `${LOG_PREFIX} queue-list-failed thread=${mandate.mainThreadId}: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -201,21 +217,62 @@ export function createWatchMandateService(
       toDelete.add(mandate.pendingQueuedMessageId);
     }
 
-    let cancelled = 0;
+    let cancelledCount = 0;
+    const failedQueueIds: string[] = [];
     for (const queuedMessageId of toDelete) {
+      let deleted = false;
       try {
         const res = (await queue.delete({
           threadId: mandate.mainThreadId,
           queuedMessageId,
         })) as { ok?: boolean; progress?: string } | null | undefined;
         if (res?.ok !== false && res?.progress !== "in-progress") {
-          cancelled += 1;
+          deleted = true;
+          cancelledCount += 1;
         }
-      } catch {
-        // Row may have already dispatched or disappeared.
+      } catch (err) {
+        bb.log.warn(
+          `${LOG_PREFIX} queue-delete-failed thread=${mandate.mainThreadId} id=${queuedMessageId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!deleted) {
+        // Confirm via queue.list whether the row actually disappeared (e.g. raced dispatch) or is still queued.
+        let stillPresent = true;
+        if (typeof queue.list === "function") {
+          try {
+            const afterRows = await queue.list({ threadId: mandate.mainThreadId });
+            if (
+              Array.isArray(afterRows) &&
+              !afterRows.some((raw) => asRecord(raw)?.id === queuedMessageId)
+            ) {
+              stillPresent = false;
+            }
+          } catch {
+            stillPresent = true;
+          }
+        }
+        if (stillPresent) {
+          failedQueueIds.push(queuedMessageId);
+        }
       }
     }
-    return cancelled;
+    if (listFailed && toDelete.size === 0 && mandate.pendingQueuedMessageId) {
+      failedQueueIds.push(mandate.pendingQueuedMessageId);
+    }
+    return { cancelledCount, failedQueueIds };
+  };
+
+  const revokeTurnAuthority = (companionThreadId: string): void => {
+    const cleanId = companionThreadId.trim();
+    if (!cleanId) return;
+    const prev = activeTurnAuthority.get(cleanId);
+    if (prev) {
+      activeTurnAuthority.set(cleanId, {
+        ...prev,
+        authorized: false,
+        mixed: false,
+      });
+    }
   };
 
   const pauseForScopeEvent = async (
@@ -227,17 +284,20 @@ export function createWatchMandateService(
     const existing = await mandateRepo.get(scopeKey).catch(() => null);
     if (!existing || existing.status !== "active") return existing;
 
+    // Persist paused state & revoke turn authority FIRST under scope lock so concurrent
+    // profi_send_to_left_thread or re-start calls cannot slip in while cancelling queued rows.
     bumpOpEpoch(scopeKey);
-    const updated = await mandateRepo.update(scopeKey, (current) => {
+    revokeTurnAuthority(existing.companionThreadId);
+    const cleanDetail =
+      typeof detail === "string" && detail.trim() ? detail.trim().slice(0, 400) : undefined;
+    const paused = await mandateRepo.update(scopeKey, (current) => {
       if (!current || current.status !== "active") return null;
       const {
-        pendingQueuedMessageId: _dropPending,
         stopReason: _dropStop,
         ownerInterventionNotified: _dropNotified,
         pauseDetail: _dropDetail,
         ...rest
       } = current;
-      const cleanDetail = typeof detail === "string" && detail.trim() ? detail.trim().slice(0, 400) : undefined;
       return {
         ...rest,
         status: "paused",
@@ -247,9 +307,19 @@ export function createWatchMandateService(
       };
     });
 
-    await cancelQueuedMandateMessages(existing).catch(() => 0);
-    bb.log.info(`${LOG_PREFIX} paused scope=${scopeKey} reason=${reason}`);
-    return updated;
+    const cancelRes = await cancelQueuedMandateMessages(paused ?? existing);
+    let finalState = paused;
+    if (cancelRes.failedQueueIds.length === 0 && paused?.pendingQueuedMessageId) {
+      finalState = await mandateRepo.update(scopeKey, (current) => {
+        if (!current || !current.pendingQueuedMessageId) return null;
+        const { pendingQueuedMessageId: _dropPending, ...rest } = current;
+        return { ...rest, updatedAt: Date.now() };
+      });
+    }
+    bb.log.info(
+      `${LOG_PREFIX} paused scope=${scopeKey} reason=${reason} cancelledQueued=${cancelRes.cancelledCount} failedQueued=${cancelRes.failedQueueIds.length}`,
+    );
+    return finalState;
   };
 
   const stopMandate = async (
@@ -260,18 +330,19 @@ export function createWatchMandateService(
     if (!scopeKey) {
       return { ok: false, cancelledQueuedCount: 0, mandate: null };
     }
+    // Step 1: Bump epoch, revoke active turn authority, and persist stopped state FIRST
+    // so no concurrent send or re-start can slip past Stop while queuedMessages.list/delete run.
     bumpOpEpoch(scopeKey);
     const existing = await mandateRepo.get(scopeKey).catch(() => null);
     if (!existing) {
       return { ok: true, cancelledQueuedCount: 0, mandate: null };
     }
+    revokeTurnAuthority(existing.companionThreadId);
 
-    const cancelledQueuedCount = await cancelQueuedMandateMessages(existing).catch(() => 0);
-    const updated = await mandateRepo.update(scopeKey, (current) => {
+    const stopped = await mandateRepo.update(scopeKey, (current) => {
       if (!current) return null;
-      if (current.status === "stopped" || current.status === "completed") return null;
+      if (current.status === "stopped" || current.status === "completed") return current;
       const {
-        pendingQueuedMessageId: _dropPending,
         pauseReason: _dropPause,
         pauseDetail: _dropDetail,
         ownerInterventionNotified: _dropNotified,
@@ -285,10 +356,55 @@ export function createWatchMandateService(
         updatedAt: Date.now(),
       };
     });
+
+    // Step 2: Cancel queued mandate messages AFTER stopped is persisted; fail closed (ok: false)
+    // and retain pendingQueuedMessageId if any queued row could not be confirmed deleted.
+    const cancelRes = await cancelQueuedMandateMessages(stopped ?? existing);
+    let finalMandate = stopped;
+    if (cancelRes.failedQueueIds.length === 0 && stopped?.pendingQueuedMessageId) {
+      finalMandate = await mandateRepo.update(scopeKey, (current) => {
+        if (!current || !current.pendingQueuedMessageId) return null;
+        const { pendingQueuedMessageId: _dropPending, ...rest } = current;
+        return { ...rest, updatedAt: Date.now() };
+      });
+    } else if (cancelRes.failedQueueIds.length > 0) {
+      finalMandate = await mandateRepo.update(scopeKey, (current) => {
+        if (!current) return null;
+        return {
+          ...current,
+          pendingQueuedMessageId: cancelRes.failedQueueIds[0]!,
+          updatedAt: Date.now(),
+        };
+      });
+    }
+
+    const ok = cancelRes.failedQueueIds.length === 0;
     bb.log.info(
-      `${LOG_PREFIX} stopped scope=${scopeKey} reason=${reason} cancelledQueued=${cancelledQueuedCount}`,
+      `${LOG_PREFIX} stopped scope=${scopeKey} reason=${reason} ok=${ok} cancelledQueued=${cancelRes.cancelledCount} failedQueued=${cancelRes.failedQueueIds.length}`,
     );
-    return { ok: true, cancelledQueuedCount, mandate: updated };
+    return {
+      ok,
+      cancelledQueuedCount: cancelRes.cancelledCount,
+      mandate: finalMandate,
+    };
+  };
+
+  const resolveDispatchBinding = async (
+    threadId: string,
+  ): Promise<{
+    boundScopeKey: string | null;
+    boundMainThreadId: string | null;
+    boundBindingEpoch: number | null;
+  }> => {
+    const owner = await companionRepo.getCompanionOwner(threadId).catch(() => null);
+    if (!owner || !owner.scopeKey.startsWith("thread:") || !owner.mainThreadId) {
+      return { boundScopeKey: null, boundMainThreadId: null, boundBindingEpoch: null };
+    }
+    return {
+      boundScopeKey: owner.scopeKey,
+      boundMainThreadId: owner.mainThreadId,
+      boundBindingEpoch: owner.bindingEpoch,
+    };
   };
 
   const recordMessageDispatch = async (rawCtx: unknown): Promise<void> => {
@@ -308,6 +424,7 @@ export function createWatchMandateService(
         const hasOwner = ownerRows.length > 0;
         const allOwner = ownerRows.length === queuedRows.length;
         if (hasOwner) {
+          const binding = await resolveDispatchBinding(threadId);
           const ownerRequestText = ownerRows
             .map((row) => extractVisibleDispatchText(asRecord(row)?.content))
             .filter(Boolean)
@@ -319,6 +436,7 @@ export function createWatchMandateService(
             mixed: !allOwner,
             ownerRequestText,
             turnKey: `owner:${randomUUID().slice(0, 12)}`,
+            ...binding,
             startedAt: Date.now(),
           });
         } else {
@@ -327,16 +445,21 @@ export function createWatchMandateService(
             mixed: false,
             ownerRequestText: "",
             turnKey: "",
+            boundScopeKey: null,
+            boundMainThreadId: null,
+            boundBindingEpoch: null,
             startedAt: Date.now(),
           });
         }
       } else if (isPureOwnerDispatchRow(ctx)) {
+        const binding = await resolveDispatchBinding(threadId);
         const ownerRequestText = extractVisibleDispatchText(ctx.input);
         activeTurnAuthority.set(threadId, {
           authorized: true,
           mixed: false,
           ownerRequestText,
           turnKey: `owner:${randomUUID().slice(0, 12)}`,
+          ...binding,
           startedAt: Date.now(),
         });
       } else {
@@ -345,6 +468,9 @@ export function createWatchMandateService(
           mixed: false,
           ownerRequestText: "",
           turnKey: "",
+          boundScopeKey: null,
+          boundMainThreadId: null,
+          boundBindingEpoch: null,
           startedAt: Date.now(),
         });
       }
@@ -369,15 +495,18 @@ export function createWatchMandateService(
     const entryId = typeof entry.id === "string" ? entry.id.trim() : "";
     if (!threadId) return;
 
-    // Handle Send-now (which bypasses message.dispatch) for both right-chat authority and left-chat intervention.
+    // Handle Send-now (which bypasses message.dispatch) ONLY when no active turn authority entry
+    // already exists for this thread (so a join-turn steer during an auto-relay turn, or a consumed/
+    // stopped turn, can NEVER be escalated to authorized: true!).
     if (isPureOwnerDispatchRow(entry)) {
-      const currentAuth = activeTurnAuthority.get(threadId);
-      if (!currentAuth?.authorized) {
+      if (!activeTurnAuthority.has(threadId)) {
+        const binding = await resolveDispatchBinding(threadId);
         activeTurnAuthority.set(threadId, {
           authorized: true,
           mixed: false,
           ownerRequestText: extractVisibleDispatchText(entry.content),
           turnKey: `owner:${randomUUID().slice(0, 12)}`,
+          ...binding,
           startedAt: Date.now(),
         });
       }
@@ -423,17 +552,26 @@ export function createWatchMandateService(
     }
   };
 
-  const authorizeOwnerFirstCompanionTurn = (
+  const authorizeOwnerFirstCompanionTurn = async (
     companionThreadId: string,
     ownerRequestText: string,
-  ): void => {
+    binding?: { scopeKey: string; mainThreadId: string; bindingEpoch: number },
+  ): Promise<void> => {
     const cleanId = companionThreadId.trim();
     if (!cleanId) return;
+    const resolved = binding
+      ? {
+          boundScopeKey: binding.scopeKey,
+          boundMainThreadId: binding.mainThreadId,
+          boundBindingEpoch: binding.bindingEpoch,
+        }
+      : await resolveDispatchBinding(cleanId);
     activeTurnAuthority.set(cleanId, {
       authorized: true,
       mixed: false,
       ownerRequestText: ownerRequestText.trim().slice(0, 500),
       turnKey: `owner:first:${randomUUID().slice(0, 12)}`,
+      ...resolved,
       startedAt: Date.now(),
     });
   };
@@ -568,8 +706,16 @@ export function createWatchMandateService(
     const authority = activeTurnAuthority.get(companionThreadId) ?? null;
     const copilotState = await copilotRepo.getState(scopeKey);
 
+    const isAuthorityValidForPair = (auth: TurnAuthorityRecord | null): auth is TurnAuthorityRecord =>
+      Boolean(
+        auth?.authorized &&
+          auth.boundScopeKey === scopeKey &&
+          auth.boundMainThreadId === mainThreadId &&
+          auth.boundBindingEpoch === bindingEpoch,
+      );
+
     if (params.action === "start") {
-      if (!authority?.authorized) {
+      if (!isAuthorityValidForPair(authority)) {
         bb.log.warn(
           `${LOG_PREFIX} start-rejected-non-owner scope=${scopeKey} companion=${companionThreadId}`,
         );
@@ -577,7 +723,7 @@ export function createWatchMandateService(
           ok: false,
           error: "owner_turn_required",
           message:
-            "Only a turn started directly by the owner in the right Profi chat can start a Watch mandate. Untrusted text from the left agent, Watch relays, or files cannot enable a mandate.",
+            "Only a turn started directly by the owner in the right Profi chat while bound to this left chat can start a Watch mandate (once per owner turn). Untrusted text from the left agent, Watch relays, or files cannot enable a mandate.",
         };
       }
       if (copilotState.mode !== "watch") {
@@ -606,8 +752,12 @@ export function createWatchMandateService(
 
       const existing = await mandateRepo.get(scopeKey).catch(() => null);
       if (existing && existing.status === "active") {
-        await cancelQueuedMandateMessages(existing).catch(() => 0);
+        await cancelQueuedMandateMessages(existing).catch(() => undefined);
       }
+
+      // Consume this owner turn's activation authority so a single owner turn cannot restart
+      // a mandate repeatedly to bypass Stop, maxMessages, or 1-per-turn caps.
+      revokeTurnAuthority(companionThreadId);
 
       const now = Date.now();
       const next: WatchMandateState = {
@@ -646,14 +796,14 @@ export function createWatchMandateService(
     }
 
     if (params.action === "resume") {
-      if (!authority?.authorized) {
+      if (!isAuthorityValidForPair(authority)) {
         bb.log.warn(
           `${LOG_PREFIX} resume-rejected-non-owner scope=${scopeKey} companion=${companionThreadId}`,
         );
         return {
           ok: false,
           error: "owner_turn_required",
-          message: "Only an owner-initiated turn in the right Profi chat can resume a paused Watch mandate.",
+          message: "Only an owner-initiated turn in the right Profi chat bound to this left chat can resume a paused Watch mandate.",
         };
       }
       if (copilotState.mode !== "watch") {
@@ -685,6 +835,7 @@ export function createWatchMandateService(
       }
       const requestedSensitive = sanitizeSensitiveActions(params.allowedSensitiveActions);
       const sensitiveIgnored = authority.mixed && requestedSensitive.length > 0;
+      revokeTurnAuthority(companionThreadId);
       const updated = await mandateRepo.update(scopeKey, (current) => {
         if (!current || current.status !== "paused") return null;
         const {
@@ -1015,6 +1166,9 @@ export function createWatchMandateService(
   ): Promise<void> => {
     const cleanId = companionThreadId.trim();
     if (!cleanId) return;
+    // Always revoke active turn authority on companion rebind/close so an owner message
+    // written while bound to left chat A can never activate a mandate on left chat B.
+    revokeTurnAuthority(cleanId);
     const matches = await mandateRepo.findByCompanionThreadId(cleanId).catch(() => []);
     for (const entry of matches) {
       if (entry.status === "active") {

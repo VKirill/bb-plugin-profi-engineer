@@ -4,11 +4,11 @@ import { clientReadContract } from "../../../client-contract";
 import type { rpcContract } from "../../../contract";
 import { COPILOT_CHANGED_EVENT } from "../../../events";
 import type { I18nKey } from "../../i18n/index";
-import { useProfiLocale } from "../../i18n/ui/use-locale";
 import type { WatchMandatePauseReason } from "../models/types";
 
 export interface WatchMandateBarProps {
   scopeKey: string;
+  tr: (key: I18nKey, vars?: Record<string, string | number>) => string;
 }
 
 const PAUSE_REASON_KEYS: Record<WatchMandatePauseReason, I18nKey> = {
@@ -20,8 +20,7 @@ const PAUSE_REASON_KEYS: Record<WatchMandatePauseReason, I18nKey> = {
   owner_paused: "copilot.mandate.pauseReason.ownerPaused",
 };
 
-export function WatchMandateBar({ scopeKey }: WatchMandateBarProps) {
-  const { tr } = useProfiLocale();
+export function WatchMandateBar({ scopeKey, tr }: WatchMandateBarProps) {
   const rpc = useRpc<typeof rpcContract>();
   const [stopping, setStopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,12 +46,15 @@ export function WatchMandateBar({ scopeKey }: WatchMandateBarProps) {
   const mandate = state?.watchMandate;
   if (!state || !mandate) return null;
 
+  const hasUnconfirmedQueuedCancel =
+    mandate.status === "stopped" && Boolean(mandate.pendingQueuedMessageId);
   const visible =
     mandate.status === "active" ||
-    (state.mode === "watch" && mandate.status === "paused");
+    (state.mode === "watch" && mandate.status === "paused") ||
+    hasUnconfirmedQueuedCancel;
   if (!visible) return null;
 
-  const isPaused = mandate.status === "paused";
+  const isPaused = mandate.status === "paused" || hasUnconfirmedQueuedCancel;
   const showOwnerRequest =
     Boolean(mandate.ownerRequestText.trim()) &&
     (mandate.activatedInMixedTurn === true ||
@@ -65,7 +67,10 @@ export function WatchMandateBar({ scopeKey }: WatchMandateBarProps) {
     setStopping(true);
     setError(null);
     try {
-      await rpc.call("stopWatchMandate", { scopeKey });
+      const res = await rpc.call("stopWatchMandate", { scopeKey });
+      if (!res.ok) {
+        setError(tr("copilot.mandate.stopQueueError"));
+      }
       void stateQuery.refetch();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

@@ -1008,7 +1008,7 @@ function ProfiEngineerSidebar(props: {
         progressSlot={
           props.mainThreadId ? (
             <>
-              <WatchMandateBar scopeKey={`thread:${props.mainThreadId}`} />
+              <WatchMandateBar scopeKey={`thread:${props.mainThreadId}`} tr={tr} />
               <LeadProgressBar scopeKey={`thread:${props.mainThreadId}`} />
             </>
           ) : undefined

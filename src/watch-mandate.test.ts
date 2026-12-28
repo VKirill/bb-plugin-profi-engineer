@@ -1453,3 +1453,310 @@ test("Watch mandate: passive Watch unchanged without mandate, pure helpers, and 
     host.cleanup();
   }
 });
+
+// ── Test 9: Regression tests for all 5 /aif-verify blockers ──────────────────
+
+test("Watch mandate verify regressions: Stop-first race, fail-closed queue delete, single-use owner turn authority, steer message.dispatched non-escalation, and rebind authority revocation", async () => {
+  // Blocker 1 & 2: Stop persists stopped state BEFORE queuedMessages.list/delete, and fails closed when delete throws
+  {
+    const host = createMandateHost({ sendMode: "queued" });
+    try {
+      await plugin(host.bb);
+      const rpc = host.getRpc();
+      const { companionThreadId: compId } = (await rpc.startCompanion({
+        scopeKey: "thread:thr_left",
+        mainThreadId: "thr_left",
+        projectId: "proj_1",
+        prompt: "Init",
+      })) as { companionThreadId: string };
+      await rpc.setCopilotMode({
+        scopeKey: "thread:thr_left",
+        mode: "watch",
+        mainThreadId: "thr_left",
+      });
+      await host.dispatch({
+        thread: host.threads[compId],
+        attempt: "start-turn",
+        initiator: "user",
+        senderThreadId: null,
+        origin: null,
+        originPluginId: null,
+        input: { blocks: [{ type: "text", text: "Do task" }] },
+        queuedMessages: [],
+        experimental_submission: null,
+      });
+      await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Task", doneCriteria: "Done" },
+        compId,
+      );
+
+      // Pause queuedMessages.list during Stop and attempt concurrent profi_send_to_left_thread
+      const origList = host.bb.sdk.threads.queuedMessages.list;
+      let releaseList!: () => void;
+      const listEntered = new Promise<void>((resolve) => {
+        host.bb.sdk.threads.queuedMessages.list = async (args) => {
+          resolve();
+          await new Promise<void>((r) => {
+            releaseList = r;
+          });
+          return origList(args);
+        };
+      });
+
+      const stopPromise = rpc.stopWatchMandate({ scopeKey: "thread:thr_left" });
+      await listEntered;
+      const raceSend = await host.callTool(
+        "profi_send_to_left_thread",
+        { message: "Must be blocked because Stop already persisted stopped" },
+        compId,
+      );
+      releaseList();
+      host.bb.sdk.threads.queuedMessages.list = origList;
+      const stopRes = (await stopPromise) as { ok: boolean; state: CopilotState };
+      assert.equal(raceSend.isError, true, "Send during Stop queue scan must be rejected");
+      assert.equal(raceSend.data.error, "no_active_mandate");
+      assert.equal(stopRes.ok, true);
+      assert.equal(host.queuedByThread.get("thr_left")?.length ?? 0, 0);
+
+      // Blocker 2: queuedMessages.delete throws -> Stop returns ok: false and retains pendingQueuedMessageId for retry
+      await host.dispatch({
+        thread: host.threads[compId],
+        attempt: "start-turn",
+        initiator: "user",
+        senderThreadId: null,
+        origin: null,
+        originPluginId: null,
+        input: { blocks: [{ type: "text", text: "Do task 2" }] },
+        queuedMessages: [],
+        experimental_submission: null,
+      });
+      await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Task 2", doneCriteria: "Done" },
+        compId,
+      );
+      await host.callTool(
+        "profi_send_to_left_thread",
+        { message: "Queued msg" },
+        compId,
+      );
+      assert.equal(host.queuedByThread.get("thr_left")?.length, 1);
+
+      const origDelete = host.bb.sdk.threads.queuedMessages.delete;
+      host.bb.sdk.threads.queuedMessages.delete = async () => {
+        throw new Error("Simulated delete failure");
+      };
+      const failedStop = (await rpc.stopWatchMandate({ scopeKey: "thread:thr_left" })) as {
+        ok: boolean;
+        cancelledQueuedCount: number;
+        state: CopilotState;
+      };
+      assert.equal(failedStop.ok, false, "Stop must fail closed when queued delete fails");
+      assert.equal(failedStop.cancelledQueuedCount, 0);
+      assert.equal(failedStop.state.watchMandate?.status, "stopped");
+      assert.ok(failedStop.state.watchMandate?.pendingQueuedMessageId, "Must retain pendingQueuedMessageId for retry");
+
+      // Retry Stop once delete recovers -> deletes row and returns ok: true
+      host.bb.sdk.threads.queuedMessages.delete = origDelete;
+      const retryStop = (await rpc.stopWatchMandate({ scopeKey: "thread:thr_left" })) as {
+        ok: boolean;
+        cancelledQueuedCount: number;
+        state: CopilotState;
+      };
+      assert.equal(retryStop.ok, true);
+      assert.equal(retryStop.cancelledQueuedCount, 1);
+      assert.equal(retryStop.state.watchMandate?.pendingQueuedMessageId, undefined);
+      assert.equal(host.queuedByThread.get("thr_left")?.length, 0);
+    } finally {
+      host.cleanup();
+    }
+  }
+
+  // Blocker 3: Single owner turn cannot start/send/start/send or restart after Stop
+  {
+    const host = createMandateHost();
+    try {
+      await plugin(host.bb);
+      const rpc = host.getRpc();
+      await rpc.setPrefs({ watchMandateMaxMessages: 1 });
+      const { companionThreadId: compId } = (await rpc.startCompanion({
+        scopeKey: "thread:thr_left",
+        mainThreadId: "thr_left",
+        projectId: "proj_1",
+        prompt: "Init",
+      })) as { companionThreadId: string };
+      await rpc.setCopilotMode({
+        scopeKey: "thread:thr_left",
+        mode: "watch",
+        mainThreadId: "thr_left",
+      });
+
+      await host.dispatch({
+        thread: host.threads[compId],
+        attempt: "start-turn",
+        initiator: "user",
+        senderThreadId: null,
+        origin: null,
+        originPluginId: null,
+        input: { blocks: [{ type: "text", text: "One turn only" }] },
+        queuedMessages: [],
+        experimental_submission: null,
+      });
+
+      const s1 = await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Goal 1", doneCriteria: "Done" },
+        compId,
+      );
+      assert.equal(s1.isError, false);
+      const send1 = await host.callTool("profi_send_to_left_thread", { message: "Msg 1" }, compId);
+      assert.equal(send1.isError, false);
+
+      // Re-calling start in the SAME owner turn MUST be rejected (authority consumed!)
+      const restartSameTurn = await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Goal 2 bypass", doneCriteria: "Done" },
+        compId,
+      );
+      assert.equal(restartSameTurn.isError, true);
+      assert.equal(restartSameTurn.data.error, "owner_turn_required");
+
+      // Even after Stop, restarting without a new owner message MUST be rejected
+      await rpc.stopWatchMandate({ scopeKey: "thread:thr_left" });
+      const restartAfterStop = await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Goal 3 after stop", doneCriteria: "Done" },
+        compId,
+      );
+      assert.equal(restartAfterStop.isError, true);
+      assert.equal(restartAfterStop.data.error, "owner_turn_required");
+      assert.equal(host.sends.filter((s) => s.threadId === "thr_left").length, 1);
+    } finally {
+      host.cleanup();
+    }
+  }
+
+  // Blocker 4: Auto-relay start -> owner join-turn -> message.dispatched MUST NOT grant authority
+  {
+    const host = createMandateHost();
+    try {
+      await plugin(host.bb);
+      const rpc = host.getRpc();
+      const { companionThreadId: compId } = (await rpc.startCompanion({
+        scopeKey: "thread:thr_left",
+        mainThreadId: "thr_left",
+        projectId: "proj_1",
+        prompt: "Init",
+      })) as { companionThreadId: string };
+      await rpc.setCopilotMode({
+        scopeKey: "thread:thr_left",
+        mode: "watch",
+        mainThreadId: "thr_left",
+      });
+
+      await host.dispatch({
+        thread: host.threads[compId],
+        attempt: "start-turn",
+        initiator: "user",
+        senderThreadId: null,
+        origin: "plugin",
+        originPluginId: "profi-engineer",
+        input: { blocks: [{ type: "text", text: "Auto relay", visibility: "agent-only" }] },
+        queuedMessages: [],
+        experimental_submission: null,
+      });
+      await host.dispatch({
+        thread: host.threads[compId],
+        attempt: "join-turn",
+        initiator: "user",
+        senderThreadId: null,
+        origin: null,
+        originPluginId: null,
+        input: { blocks: [{ type: "text", text: "Steer text" }] },
+        queuedMessages: [],
+        experimental_submission: null,
+      });
+      // Emit message.dispatched for that owner queued row while the auto-relay turn is active
+      host.emit("message.dispatched", {
+        entry: {
+          id: "q_steer_1",
+          threadId: compId,
+          initiator: "user",
+          senderThreadId: null,
+          origin: null,
+          originPluginId: null,
+          content: [{ type: "text", text: "Steer text" }],
+        },
+      });
+      await delay(20);
+
+      const deniedAfterDispatched = await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Escalated via steer dispatched", doneCriteria: "Done" },
+        compId,
+      );
+      assert.equal(deniedAfterDispatched.isError, true);
+      assert.equal(deniedAfterDispatched.data.error, "owner_turn_required");
+    } finally {
+      host.cleanup();
+    }
+  }
+
+  // Blocker 5: Active owner turn on left chat A rebound to left chat B (already in Watch) MUST NOT start on B
+  {
+    const host = createMandateHost();
+    try {
+      await plugin(host.bb);
+      const rpc = host.getRpc();
+      const { companionThreadId: compId } = (await rpc.startCompanion({
+        scopeKey: "thread:thr_left",
+        mainThreadId: "thr_left",
+        projectId: "proj_1",
+        prompt: "Init",
+      })) as { companionThreadId: string };
+      await rpc.setCopilotMode({
+        scopeKey: "thread:thr_left",
+        mode: "watch",
+        mainThreadId: "thr_left",
+      });
+      await rpc.setCopilotMode({
+        scopeKey: "thread:thr_left_2",
+        mode: "watch",
+        mainThreadId: "thr_left_2",
+      });
+
+      // Owner writes in compId while bound to thr_left
+      await host.dispatch({
+        thread: host.threads[compId],
+        attempt: "start-turn",
+        initiator: "user",
+        senderThreadId: null,
+        origin: null,
+        originPluginId: null,
+        input: { blocks: [{ type: "text", text: "Owner request meant ONLY for thr_left" }] },
+        queuedMessages: [],
+        experimental_submission: null,
+      });
+
+      // Rebind compId from thr_left -> thr_left_2 BEFORE compId calls start!
+      await rpc.selectCompanion({
+        scopeKey: "thread:thr_left_2",
+        companionThreadId: compId,
+        projectId: "proj_1",
+      });
+
+      // Attempting to start mandate now MUST be rejected (authority was bound to thr_left and revoked on rebind!)
+      const deniedOnB = await host.callTool(
+        "profi_manage_watch_mandate",
+        { action: "start", goal: "Hijacked to B", doneCriteria: "Done" },
+        compId,
+      );
+      assert.equal(deniedOnB.isError, true);
+      assert.equal(deniedOnB.data.error, "owner_turn_required");
+      assert.equal(host.sends.filter((s) => s.threadId === "thr_left_2").length, 0);
+    } finally {
+      host.cleanup();
+    }
+  }
+});

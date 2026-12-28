@@ -2463,7 +2463,7 @@ export default async function plugin(bb: BbPluginApi) {
         res.companionThreadId &&
         res.status !== "blocked_by_lead"
       ) {
-        watchMandateService.authorizeOwnerFirstCompanionTurn(
+        await watchMandateService.authorizeOwnerFirstCompanionTurn(
           res.companionThreadId,
           extractVisibleDispatchText(input.composerRequest.input),
         );
