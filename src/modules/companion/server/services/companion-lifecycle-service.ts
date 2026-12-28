@@ -165,42 +165,89 @@ export function createCompanionLifecycleService(
     }
   };
 
+function isThreadMissingOrClosedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /not\s*found|does not exist|deleted|archived|404|missing/i.test(msg);
+}
+
   const getCompanion: CompanionLifecycleService["getCompanion"] = async ({
     scopeKey,
     mainThreadId,
   }) => {
     if (companionRepo.hasCachedCompanionId(scopeKey)) {
-      return { companionThreadId: companionRepo.getCachedCompanionId(scopeKey) ?? null };
-    }
-    const saved = await companionRepo.getCompanionId(scopeKey);
-    if (saved) {
-      try {
-        const raw = await bb.sdk.threads.get({ threadId: saved });
-        const row =
-          raw && typeof raw === "object" ? (raw as unknown as Record<string, unknown>) : {};
-        if (isArchivedThreadRow(row)) {
-          bb.log.debug(
-            `[companion.lifecycle] Cleared archived companion binding ${saved} for scope=${scopeKey}`,
-          );
-          await Promise.all([
-            companionRepo.deleteCompanionId(scopeKey),
-            companionRepo.deleteCompanionOwner(saved, { cacheNull: true }),
-          ]);
-          companionRepo.invalidateProjectCache();
-        } else {
-          companionRepo.cacheCompanionId(scopeKey, saved);
-          return { companionThreadId: saved };
-        }
-      } catch {
-        bb.log.debug(
-          `[companion.lifecycle] Cleared stale companion binding ${saved} for scope=${scopeKey}`,
-        );
-        await Promise.all([
-          companionRepo.deleteCompanionId(scopeKey),
-          companionRepo.deleteCompanionOwner(saved, { cacheNull: true }),
-        ]);
-        companionRepo.invalidateProjectCache();
+      const cached = companionRepo.getCachedCompanionId(scopeKey) ?? null;
+      if (!cached) return { companionThreadId: null };
+      const cachedOwner = await companionRepo.getCompanionOwner(cached).catch(() => null);
+      if (!cachedOwner || cachedOwner.scopeKey === scopeKey) {
+        return { companionThreadId: cached };
       }
+      // Cached pointer belongs to another scope — fall through to locked verification.
+    }
+
+    let lockedSaved = await companionRepo.getCompanionId(scopeKey);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const lockKeys = [
+        `scope:${scopeKey}`,
+        ...(lockedSaved ? [`companion:${lockedSaved}`] : []),
+      ];
+      const outcome = await companionRepo.withRebindLock<
+        { retry: true; nextSaved: string | null } | { retry: false; companionThreadId: string | null }
+      >(lockKeys, async () => {
+        const saved = await companionRepo.getCompanionId(scopeKey);
+        if (saved !== lockedSaved && attempt === 0) {
+          return { retry: true, nextSaved: saved };
+        }
+        if (saved) {
+          const owner = await companionRepo.getCompanionOwner(saved);
+          if (owner && owner.scopeKey !== scopeKey) {
+            bb.log.debug(
+              `[companion.lifecycle] Cleared rebound companion binding ${saved} for scope=${scopeKey} (owned by ${owner.scopeKey})`,
+            );
+            await companionRepo.deleteCompanionId(scopeKey, { cacheNull: true });
+            return { retry: false, companionThreadId: null };
+          }
+          try {
+            const raw = await bb.sdk.threads.get({ threadId: saved });
+            const row =
+              raw && typeof raw === "object" ? (raw as unknown as Record<string, unknown>) : {};
+            if (isArchivedThreadRow(row)) {
+              bb.log.debug(
+                `[companion.lifecycle] Cleared archived companion binding ${saved} for scope=${scopeKey}`,
+              );
+              await companionRepo.deleteCompanionId(scopeKey, { cacheNull: true });
+              if (!owner || owner.scopeKey === scopeKey) {
+                await companionRepo.deleteCompanionOwner(saved, { cacheNull: true });
+              }
+              companionRepo.invalidateProjectCache();
+            } else {
+              companionRepo.cacheCompanionId(scopeKey, saved);
+              return { retry: false, companionThreadId: saved };
+            }
+          } catch (err) {
+            if (!isThreadMissingOrClosedError(err)) {
+              throw err;
+            }
+            bb.log.debug(
+              `[companion.lifecycle] Cleared stale companion binding ${saved} for scope=${scopeKey}`,
+            );
+            await companionRepo.deleteCompanionId(scopeKey, { cacheNull: true });
+            if (!owner || owner.scopeKey === scopeKey) {
+              await companionRepo.deleteCompanionOwner(saved, { cacheNull: true });
+            }
+            companionRepo.invalidateProjectCache();
+          }
+        }
+        return { retry: false, companionThreadId: null };
+      });
+
+      if (outcome.retry) {
+        lockedSaved = outcome.nextSaved;
+        continue;
+      }
+      if (outcome.companionThreadId) {
+        return { companionThreadId: outcome.companionThreadId };
+      }
+      break;
     }
 
     if (mainThreadId) {
@@ -210,26 +257,36 @@ export function createCompanionLifecycleService(
         projectId: parentCtx.projectId,
       });
       for (const child of children) {
-        const owner = await companionRepo.getCompanionOwner(child.id);
-        if (owner && owner.scopeKey !== scopeKey) {
-          continue;
-        }
-        await companionRepo.setCompanionId(scopeKey, child.id);
-        if (!owner) {
-          await companionRepo.setCompanionOwner({
-            companionThreadId: child.id,
-            scopeKey,
-            mainThreadId,
-            projectId: parentCtx.projectId,
-            sectionId: parentCtx.sectionId,
-            bindingEpoch: 1,
-            updatedAt: Date.now(),
-          });
-        }
-        bb.log.debug(
-          `[companion.lifecycle] Discovered existing companion ${child.id} for scope=${scopeKey}`,
+        const claimed = await companionRepo.withRebindLock(
+          [`scope:${scopeKey}`, `companion:${child.id}`],
+          async () => {
+            const existingForScope = await companionRepo.getCompanionId(scopeKey);
+            if (existingForScope) return existingForScope;
+            const owner = await companionRepo.getCompanionOwner(child.id);
+            if (owner && owner.scopeKey !== scopeKey) {
+              return null;
+            }
+            await companionRepo.setCompanionId(scopeKey, child.id);
+            if (!owner) {
+              await companionRepo.setCompanionOwner({
+                companionThreadId: child.id,
+                scopeKey,
+                mainThreadId,
+                projectId: parentCtx.projectId,
+                sectionId: parentCtx.sectionId,
+                bindingEpoch: 1,
+                updatedAt: Date.now(),
+              });
+            }
+            bb.log.debug(
+              `[companion.lifecycle] Discovered existing companion ${child.id} for scope=${scopeKey}`,
+            );
+            return child.id;
+          },
         );
-        return { companionThreadId: child.id };
+        if (claimed) {
+          return { companionThreadId: claimed };
+        }
       }
     }
 
@@ -779,22 +836,44 @@ export function createCompanionLifecycleService(
         }
 
         const existingId = forceFresh ? null : currentActiveId;
+        let currentOwnedByThisScope = Boolean(currentActiveId);
+        if (currentActiveId) {
+          const currentOwner = await companionRepo.getCompanionOwner(currentActiveId);
+          if (currentOwner && currentOwner.scopeKey !== scopeKey) {
+            currentOwnedByThisScope = false;
+          }
+        }
+
         if (existingId) {
-          const owner = await companionRepo.getCompanionOwner(existingId);
-          if (owner && owner.scopeKey !== scopeKey) {
+          if (!currentOwnedByThisScope) {
             bb.log.debug(
-              `[companion.lifecycle] Existing companion ${existingId} moved to ${owner.scopeKey}; spawning fresh for scope=${scopeKey}`,
+              `[companion.lifecycle] Existing companion ${existingId} moved to another scope; spawning fresh for scope=${scopeKey}`,
             );
           } else {
+            let existingAlive = false;
             try {
               const existingRaw = await bb.sdk.threads.get({ threadId: existingId });
               const existingRow =
                 existingRaw && typeof existingRaw === "object"
                   ? (existingRaw as unknown as Record<string, unknown>)
                   : {};
-              if (isArchivedThreadRow(existingRow)) {
-                throw new Error("archived");
+              if (!isArchivedThreadRow(existingRow)) {
+                existingAlive = true;
+              } else {
+                bb.log.debug(
+                  `[companion.lifecycle] Existing companion ${existingId} is archived; replacing for scope=${scopeKey}`,
+                );
               }
+            } catch (err) {
+              if (!isThreadMissingOrClosedError(err)) {
+                throw err;
+              }
+              bb.log.debug(
+                `[companion.lifecycle] Existing companion ${existingId} unavailable; replacing for scope=${scopeKey}`,
+              );
+            }
+
+            if (existingAlive) {
               const existingMeta = unwrapMetadata(
                 await bb.sdk.threads
                   .getPluginMetadata({ pluginId: bb.pluginId, threadId: existingId })
@@ -964,21 +1043,17 @@ export function createCompanionLifecycleService(
                 result: { companionThreadId: existingId },
                 scout: nextScout,
               };
-            } catch {
-              bb.log.debug(
-                `[companion.lifecycle] Existing companion ${existingId} unavailable; recreating for scope=${scopeKey}`,
-              );
             }
           }
         }
 
-        if (forceFresh && currentActiveId) {
+        if (currentActiveId && currentOwnedByThisScope) {
           if (checkLeadConflicts) {
             const blockingRuns = await checkLeadConflicts([scopeKey]);
             if (blockingRuns.length > 0) {
               if (leadConflictAction !== "stop-tracking") {
                 bb.log.info(
-                  `[companion.lifecycle] fresh start blocked-by-lead scope=${scopeKey} runs=${blockingRuns.length}`,
+                  `[companion.lifecycle] replacement start blocked-by-lead scope=${scopeKey} runs=${blockingRuns.length}`,
                 );
                 return {
                   retry: false,
@@ -992,7 +1067,7 @@ export function createCompanionLifecycleService(
               }
               await stopLeadConflicts?.([scopeKey]);
               bb.log.info(
-                `[companion.lifecycle] fresh start stopped-lead-conflicts scope=${scopeKey} runs=${blockingRuns.length}`,
+                `[companion.lifecycle] replacement start stopped-lead-conflicts scope=${scopeKey} runs=${blockingRuns.length}`,
               );
             }
           }
@@ -1068,13 +1143,10 @@ export function createCompanionLifecycleService(
 
         const newId = created.id;
 
-        if (currentActiveId && currentActiveId !== newId) {
+        if (currentActiveId && currentActiveId !== newId && currentOwnedByThisScope) {
           const prevOwner = await companionRepo.getCompanionOwner(currentActiveId);
           if (!prevOwner || prevOwner.scopeKey === scopeKey) {
             await companionRepo.deleteCompanionOwner(currentActiveId, { cacheNull: true });
-          }
-          if (!forceFresh) {
-            await safeBeforeDetach(scopeKey, currentActiveId, { keepPendingTurns: true });
           }
         }
 

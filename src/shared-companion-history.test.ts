@@ -3338,3 +3338,320 @@ test("Test 25: selectCompanion stays 100% silent (zero threads.send) even when t
     await host.cleanup();
   }
 });
+
+// ── Test 26: verify-get-companion-rebind-race ────────────────────────────────
+
+test("Test 26: concurrent getCompanion(A) and selectCompanion(B, X) never restore stale A->X binding or leak Watch A text to X", async () => {
+  let pauseGetX = false;
+  let getXStarted: () => void = () => undefined;
+  const getXStartedPromise = new Promise<void>((resolve) => {
+    getXStarted = resolve;
+  });
+  let releaseGetX: () => void = () => undefined;
+  const getXReleasePromise = new Promise<void>((resolve) => {
+    releaseGetX = resolve;
+  });
+
+  const sharedKv = new Map<string, unknown>([
+    ["companion:thread:thr_A", "thr_comp_x"],
+    [
+      "companion-owner:thr_comp_x",
+      {
+        companionThreadId: "thr_comp_x",
+        scopeKey: "thread:thr_A",
+        mainThreadId: "thr_A",
+        projectId: "proj_1",
+        sectionId: "sec_1",
+        bindingEpoch: 1,
+        updatedAt: Date.now() - 1000,
+      },
+    ],
+  ]);
+
+  const host = createSharedHistoryHost({
+    kv: sharedKv,
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_comp_x: {
+        id: "thr_comp_x",
+        title: "Profi X",
+        projectId: "proj_1",
+        sectionId: "sec_1",
+        visibility: "hidden",
+        originPluginId: "profi-engineer",
+        status: "idle",
+      },
+    },
+    metadata: {
+      thr_comp_x: {
+        role: "profi-companion",
+        scopeKey: "thread:thr_A",
+        mainThreadId: "thr_A",
+        projectId: "proj_1",
+        sectionId: "sec_1",
+        bindingEpoch: 1,
+      },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "Init A", assistant: "Ready A" }], 10),
+    },
+    onGetThread: async (tid) => {
+      if (pauseGetX && tid === "thr_comp_x") {
+        pauseGetX = false;
+        getXStarted();
+        await getXReleasePromise;
+      }
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch", mainThreadId: "thr_A" });
+
+    // Start getCompanion(A) and pause threads.get(thr_comp_x) while selectCompanion(B, thr_comp_x) runs concurrently.
+    pauseGetX = true;
+    const getAPromise = rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    }) as Promise<{ companionThreadId: string | null }>;
+    await getXStartedPromise;
+
+    const selectBPromise = rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: "thr_comp_x",
+    }) as Promise<SelectCompanionResult>;
+
+    await delay(20);
+    releaseGetX();
+
+    const [, selectBRes] = await Promise.all([getAPromise, selectBPromise]);
+    assert.equal(selectBRes.status, "selected");
+
+    // After both settle, exclusive 1:1 ownership MUST hold: A -> null, B -> thr_comp_x!
+    const afterA = (await rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    })) as { companionThreadId: string | null };
+    const afterB = (await rpc.getCompanion({
+      scopeKey: "thread:thr_B",
+      mainThreadId: "thr_B",
+    })) as { companionThreadId: string | null };
+    assert.equal(afterA.companionThreadId, null, "A must NOT retain stale X after rebind to B");
+    assert.equal(afterB.companionThreadId, "thr_comp_x");
+    assert.equal(host.kv.get("companion:thread:thr_A"), undefined);
+
+    // Watch turn on A MUST NOT send STALE_LEFT_A_TEXT to thr_comp_x
+    const sendsBefore = host.sentCalls.length;
+    host.eventsByThread.thr_A = [
+      ...makeTurnEvents([{ user: "STALE_LEFT_A_TEXT", assistant: "Done A" }], 100),
+      ...host.eventsByThread.thr_A,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_A });
+    await delay(50);
+    assert.equal(
+      host.sentCalls.slice(sendsBefore).length,
+      0,
+      "Watch on A must never send STALE_LEFT_A_TEXT into X owned by B",
+    );
+  } finally {
+    releaseGetX();
+    await host.cleanup();
+  }
+});
+
+// ── Test 27: verify-watch-owner-scope-check ──────────────────────────────────
+
+test("Test 27: Watch refuses to flush into a companion whose owner.scopeKey belongs to another scope even if companion:<scope> is stale", async () => {
+  const host = createSharedHistoryHost({
+    kv: new Map<string, unknown>([
+      ["companion:thread:thr_A", "thr_comp_x"],
+      ["companion:thread:thr_B", "thr_comp_x"],
+      [
+        "companion-owner:thr_comp_x",
+        {
+          companionThreadId: "thr_comp_x",
+          scopeKey: "thread:thr_B",
+          mainThreadId: "thr_B",
+          projectId: "proj_1",
+          sectionId: "sec_1",
+          bindingEpoch: 2,
+          updatedAt: Date.now(),
+        },
+      ],
+    ]),
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_comp_x: {
+        id: "thr_comp_x",
+        title: "Profi X",
+        projectId: "proj_1",
+        sectionId: "sec_1",
+        visibility: "hidden",
+        originPluginId: "profi-engineer",
+        status: "idle",
+      },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "Init A", assistant: "Ready" }], 10),
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch", mainThreadId: "thr_A" });
+
+    host.eventsByThread.thr_A = [
+      ...makeTurnEvents([{ user: "STALE_LEFT_A_TEXT", assistant: "Reply A" }], 100),
+      ...host.eventsByThread.thr_A,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_A });
+    await delay(50);
+    assert.equal(
+      host.sentCalls.length,
+      0,
+      "Watch must check owner.scopeKey and abort rather than leaking A into B's companion",
+    );
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 28: verify-recovery-replacement-guards ──────────────────────────────
+
+test("Test 28: normal startCompanion never silently replaces a live companion on transient send error, and guards archived-companion replacement with Lead & fail-closed detach", async () => {
+  let failSendTransient = false;
+  let failQueueDelete = false;
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "Init A", assistant: "Ready" }], 10),
+    },
+    onSend: async (args) => {
+      if (failSendTransient) {
+        throw new Error("Transient upstream send timeout");
+      }
+      const tid = String(args.threadId ?? "");
+      if (host.threads[tid]?.status === "working") {
+        const qId = `qA_rec_${host.sentCalls.length}`;
+        host.queuedByThread[tid] = [...(host.queuedByThread[tid] ?? []), { id: qId }];
+        return { ok: true, delivery: "queued", queuedMessage: { id: qId } };
+      }
+      return { ok: true, delivery: "dispatched" };
+    },
+    onQueuedDelete: async () => {
+      if (failQueueDelete) {
+        throw new Error("Queue delete failed during replacement");
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Start on A",
+    })) as { companionThreadId: string };
+
+    // Case 1: Active Lead run + transient threads.send failure on normal startCompanion -> MUST throw, NOT spawn a replacement!
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "lead", mainThreadId: "thr_A" });
+    const proposeTool = host.getTool("profi_propose_launch");
+    assert.ok(proposeTool);
+    const propRes = await proposeTool.execute(
+      { route: "left-thread", stage: "implement", reason: "Run active Lead step", prompt: "Implement step" },
+      { threadId: compX },
+    );
+    const cardId = extractCardId(propRes);
+    const cardData = (await rpc.getCard({ cardId })) as { card: ProfiCardPayload };
+    await rpc.confirmCopilotProposal({
+      scopeKey: "thread:thr_A",
+      proposalId: cardData.card.proposal!.proposalId,
+    });
+
+    const spawnsBefore = host.spawnCalls.length;
+    failSendTransient = true;
+    await assert.rejects(
+      () =>
+        rpc.startCompanion({
+          scopeKey: "thread:thr_A",
+          mainThreadId: "thr_A",
+          projectId: "proj_1",
+          prompt: "Normal follow-up during transient send error",
+        }),
+      /Transient upstream send timeout/i,
+    );
+    failSendTransient = false;
+    assert.equal(host.spawnCalls.length, spawnsBefore, "Transient send error must never spawn a replacement companion");
+    assert.equal(
+      ((await rpc.getCompanion({ scopeKey: "thread:thr_A", mainThreadId: "thr_A" })) as {
+        companionThreadId: string | null;
+      }).companionThreadId,
+      compX,
+    );
+
+    // Case 2: Companion is genuinely archived while Lead is active -> normal startCompanion MUST return blocked_by_lead!
+    host.threads[compX].archivedAt = Date.now();
+    host.threads[compX].status = "archived";
+    const blocked = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Recover after archived companion",
+    })) as StartCompanionResult;
+    assert.equal(blocked.status, "blocked_by_lead");
+    assert.equal(blocked.companionThreadId, null);
+    assert.equal(host.spawnCalls.length, spawnsBefore);
+
+    // Confirming stop-tracking allows replacing the archived companion cleanly!
+    const recovered = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Recover with stop-tracking",
+      leadConflictAction: "stop-tracking",
+    })) as StartCompanionResult;
+    assert.ok(recovered.companionThreadId);
+    const compY = recovered.companionThreadId;
+    assert.notEqual(compY, compX);
+
+    // Case 3: Queued Watch qA + transient send error + queue delete error -> normal startCompanion MUST fail closed without replacing compY!
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch", mainThreadId: "thr_A" });
+    host.threads[compY].status = "working";
+    host.eventsByThread.thr_A = [
+      ...makeTurnEvents([{ user: "Queued turn A", assistant: "Done A" }], 200),
+      ...host.eventsByThread.thr_A,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_A });
+    await waitFor(() => (host.queuedByThread[compY]?.length ?? 0) === 1);
+
+    const spawnsBefore3 = host.spawnCalls.length;
+    failSendTransient = true;
+    failQueueDelete = true;
+    await assert.rejects(
+      () =>
+        rpc.startCompanion({
+          scopeKey: "thread:thr_A",
+          mainThreadId: "thr_A",
+          projectId: "proj_1",
+          prompt: "Normal prompt during send + queue failure",
+        }),
+      /Transient upstream send timeout/i,
+    );
+    assert.equal(host.spawnCalls.length, spawnsBefore3);
+    assert.equal(host.queuedByThread[compY]?.length ?? 0, 1);
+    assert.ok(host.kv.get(`companion-owner:${compY}`));
+  } finally {
+    await host.cleanup();
+  }
+});

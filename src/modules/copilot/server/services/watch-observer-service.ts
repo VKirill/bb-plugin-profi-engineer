@@ -70,7 +70,12 @@ export interface WatchObserverServiceDeps {
   bb: BbPluginApi;
   copilotRepo: CopilotRepository;
   companionRepo?: Pick<CompanionRepository, "getCompanionId"> &
-    Partial<Pick<CompanionRepository, "getBindingEpoch" | "getOwnerBindingEpoch">>;
+    Partial<
+      Pick<
+        CompanionRepository,
+        "getBindingEpoch" | "getOwnerBindingEpoch" | "getCompanionOwner"
+      >
+    >;
   workerRunner: BackgroundWorkerRunner;
   mainThreadReader: MainThreadReader;
   getPrefs: () => Promise<ProfiPrefs>;
@@ -1150,6 +1155,33 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       }
       return 0;
     };
+    const checkCompanionOwnership = async (
+      targetScope: string,
+      targetCompanion: string,
+    ): Promise<"ok" | "mismatch" | "error"> => {
+      if (!companionRepo.getCompanionOwner) return "ok";
+      try {
+        const owner = await companionRepo.getCompanionOwner(targetCompanion);
+        if (owner && owner.scopeKey !== targetScope) {
+          return "mismatch";
+        }
+        return "ok";
+      } catch {
+        return "error";
+      }
+    };
+    const initialOwnership = await checkCompanionOwnership(scopeKey, companionThreadId);
+    if (initialOwnership === "error") {
+      scheduleRelayRetry(scopeKey);
+      return false;
+    }
+    if (initialOwnership === "mismatch") {
+      clearRelayRetry(scopeKey);
+      bb.log.debug(
+        `[copilot.watch] flush-aborted-owner-mismatch scope=${scopeKey} companion=${companionThreadId}`,
+      );
+      return false;
+    }
     const initialBindingEpoch = await readBindingEpoch(scopeKey, companionThreadId, 0);
     setScopeCompanionLink(scopeKey, companionThreadId);
 
@@ -1285,6 +1317,18 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         clearRelayRetry(scopeKey);
         bb.log.debug(
           `[copilot.watch] flush-aborted-rebind scope=${scopeKey} expectedCompanion=${targetCompanionId} currentCompanion=${preSendLookup.companionId ?? "none"}`,
+        );
+        return false;
+      }
+      const preSendOwnership = await checkCompanionOwnership(scopeKey, targetCompanionId);
+      if (preSendOwnership === "error") {
+        scheduleRelayRetry(scopeKey);
+        return false;
+      }
+      if (preSendOwnership === "mismatch") {
+        clearRelayRetry(scopeKey);
+        bb.log.debug(
+          `[copilot.watch] flush-aborted-owner-mismatch scope=${scopeKey} companion=${targetCompanionId}`,
         );
         return false;
       }
@@ -1762,6 +1806,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     const queue = bb.sdk?.threads?.queuedMessages;
     const deleteFailedIds = new Set<string>();
 
+    let threadConfirmedClosed = false;
     for (const receipt of matching) {
       try {
         const res = await queue?.delete?.({
@@ -1773,29 +1818,41 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         } else {
           deleteFailedIds.add(receipt.queuedMessageId);
         }
-      } catch {
-        deleteFailedIds.add(receipt.queuedMessageId);
+      } catch (err) {
+        if (isThreadClosedError(err)) {
+          threadConfirmedClosed = true;
+        } else {
+          deleteFailedIds.add(receipt.queuedMessageId);
+        }
       }
     }
 
     let survivingIds: Set<string> | null = null;
-    if (matching.length > 0 && typeof queue?.list === "function") {
-      const rows = await queue.list({ threadId: companionThreadId }).catch(() => null);
-      if (Array.isArray(rows)) {
-        survivingIds = new Set(
-          rows
-            .map((row) => asRecord(row))
-            .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
-            .filter(Boolean),
-        );
+    if (!threadConfirmedClosed && matching.length > 0 && typeof queue?.list === "function") {
+      try {
+        const rows = await queue.list({ threadId: companionThreadId });
+        if (Array.isArray(rows)) {
+          survivingIds = new Set(
+            rows
+              .map((row) => asRecord(row))
+              .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
+              .filter(Boolean),
+          );
+        }
+      } catch (err) {
+        if (isThreadClosedError(err)) {
+          threadConfirmedClosed = true;
+        }
       }
     }
 
-    const survivingReceipts = matching.filter(
-      (receipt) =>
-        deleteFailedIds.has(receipt.queuedMessageId) ||
-        Boolean(survivingIds?.has(receipt.queuedMessageId)),
-    );
+    const survivingReceipts = threadConfirmedClosed
+      ? []
+      : matching.filter(
+          (receipt) =>
+            deleteFailedIds.has(receipt.queuedMessageId) ||
+            Boolean(survivingIds?.has(receipt.queuedMessageId)),
+        );
 
     if (survivingReceipts.length > 0) {
       for (const receipt of survivingReceipts) {
