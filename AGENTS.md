@@ -14,7 +14,7 @@ BB plugin («Профи Инженер», v1.5.0) providing a personal dialog, C
 - **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 40 RPC methods: 31 original + 8 Copilot + `autofillPrompt`); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 12 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`)
 - **Storage:** BB KV storage (`prefs`, `companion:*`, `history:*`, `card:*`, `persona:*`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*`, `copilot:shared-handoff:*`) + BB plugin SQLite database (`bb.storage.database()`, `glossary_terms` table auto-migrated from legacy `glossary:v1`) + `0600` local fallback secret file
 - **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` & `aif-chat` (`handoffLaunchPlan`) plugin RPC
-- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts`, 228 tests: 30 in `src/profi.test.ts` + 165 in `src/copilot.test.ts` + 10 in `src/prompts-autofill.test.ts` + 2 in `src/prompts-markdown.test.ts` + 18 in `src/watch-relay.test.ts` + 3 in `src/glossary-db.test.ts`)
+- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts`, 227 tests: 30 in `src/profi.test.ts` + 165 in `src/copilot.test.ts` + 10 in `src/prompts-autofill.test.ts` + 1 in `src/prompts-markdown.test.ts` + 18 in `src/watch-relay.test.ts` + 3 in `src/glossary-db.test.ts`)
 
 ## Project Structure
 

@@ -168,18 +168,3 @@ export function preparePromptMarkdownForDisplay(raw: string): string {
 
   return out.join("\n");
 }
-
-/**
- * Returns true when a prompt should start collapsed with an expand/collapse toggle.
- */
-export function isLongPromptMarkdown(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  if (trimmed.length > 200) return true;
-  const lineCount = trimmed.split(/\r?\n/).length;
-  if (lineCount > 4) return true;
-  if (lineCount >= 3 && /^(?:#{1,6}\s|```|~~~|\s*[-*+]\s|\s*\d+\.\s|>|\|.+\|)/m.test(trimmed)) {
-    return trimmed.length > 100;
-  }
-  return false;
-}

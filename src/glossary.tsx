@@ -143,7 +143,6 @@ export function ProfiGlossaryTab(props: {
                 </div>
                 <div className="pe-glossary-meta">
                   <span className="pe-domain-chip">{item.domain}</span>
-                  {item.usedCount > 0 && <span className="pe-used-chip">{item.usedCount}×</span>}
                 </div>
               </div>
               <div className="pe-glossary-meaning">{item.meaning}</div>

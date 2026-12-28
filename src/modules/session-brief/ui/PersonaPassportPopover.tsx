@@ -55,7 +55,6 @@ export function PersonaPassportPopover(props: {
   const isFreshLoading =
     p?.status === "loading" && Date.now() - (p.updatedAt ?? 0) < 45_000;
   const isLoadingRubric = isFreshLoading || rebuilding;
-  const shortCompiledBy = formatShortModelLabel(p?.compiledBy);
   const shortFastModel = formatShortModelLabel(props.fastModelLabel);
 
   useEffect(() => {
@@ -238,15 +237,11 @@ export function PersonaPassportPopover(props: {
               <span className="pe-domain-chip">{p.domain}</span>
             </div>
             <div className="pe-passport-role-meta">
-              {isFreshLoading ? (
-                <span className="pe-ig-loading" title={p.compiledBy || ""}>
-                  ✨ {shortCompiledBy || tr("passportBuildingShort")}…
+              {isFreshLoading && (
+                <span className="pe-ig-loading">
+                  ✨ {tr("passportBuildingShort")}…
                 </span>
-              ) : shortCompiledBy ? (
-                <span className="pe-compiled-chip" title={p.compiledBy || ""}>
-                  {shortCompiledBy}
-                </span>
-              ) : null}
+              )}
               <button
                 type="button"
                 className="pe-link-btn"

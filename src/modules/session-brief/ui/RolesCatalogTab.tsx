@@ -5,12 +5,6 @@ import type { rpcContract } from "../../../contract";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
 import type { StoredRoleProfile } from "../models/types";
 
-function shortModel(raw?: string | null): string {
-  if (!raw) return "";
-  const last = raw.split("/").pop() || raw;
-  return last.replace(/-\d{4,}$/, "");
-}
-
 export function RolesCatalogTab(props: {
   scopeKey: string;
   companionId: string | null;
@@ -234,7 +228,6 @@ export function RolesCatalogTab(props: {
             const isActive =
               props.activeRoleName?.trim().toLowerCase() === item.role.trim().toLowerCase();
             const isExpanded = Boolean(expandedIds[item.id]);
-            const modelBadge = shortModel(item.compiledBy);
             return (
               <div key={item.id} className={`pe-glossary-card ${isActive ? "pe-role-card-active" : ""}`}>
                 <div className="pe-glossary-card-head">
@@ -243,20 +236,6 @@ export function RolesCatalogTab(props: {
                   </div>
                   <div className="pe-glossary-meta">
                     <span className="pe-domain-chip">{item.domain}</span>
-                    {(item.evolutionCount ?? 1) > 1 && (
-                      <span
-                        className="pe-used-chip"
-                        title={tr("rolesEvolvedTitle", { count: item.evolutionCount ?? 1 })}
-                      >
-                        🧬 ×{item.evolutionCount}
-                      </span>
-                    )}
-                    {item.usedCount > 0 && <span className="pe-used-chip">{item.usedCount}×</span>}
-                    {modelBadge && (
-                      <span className="pe-compiled-chip" title={item.compiledBy || ""}>
-                        {modelBadge}
-                      </span>
-                    )}
                   </div>
                 </div>
 

@@ -1,9 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  isLongPromptMarkdown,
-  preparePromptMarkdownForDisplay,
-} from "./modules/prompts/index.ts";
+import { preparePromptMarkdownForDisplay } from "./modules/prompts/index.ts";
 
 test("preparePromptMarkdownForDisplay: escapes unknown angle-bracket placeholders in prose while preserving Markdown, safe HTML, autolinks, inline code, and fenced blocks", () => {
   const raw = [
@@ -63,16 +60,4 @@ test("preparePromptMarkdownForDisplay: escapes unknown angle-bracket placeholder
   assert.ok(out.includes("<--provider ... --model ...>"));
   assert.ok(out.includes("     bb provider models <nested-provider-id> --json"));
   assert.ok(out.includes("<details><summary>Inside tilde fence <model></summary></details>"));
-});
-
-test("isLongPromptMarkdown: keeps short prompts open and collapses multi-line or structured long prompts", () => {
-  assert.equal(isLongPromptMarkdown(""), false);
-  assert.equal(isLongPromptMarkdown("Короткий промпт в одну строку."), false);
-  assert.equal(isLongPromptMarkdown("Строка 1\nСтрока 2\nСтрока 3"), false);
-  assert.equal(isLongPromptMarkdown("1\n2\n3\n4\n5"), true);
-  assert.equal(isLongPromptMarkdown("А".repeat(205)), true);
-  assert.equal(
-    isLongPromptMarkdown("### Заголовок\n- Пункт первый с достаточным описанием для сворачивания\n- Пункт второй с деталями и примерами реализации задачи"),
-    true,
-  );
 });

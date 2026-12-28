@@ -2701,59 +2701,17 @@
   overflow: hidden;
 }
 
-@supports (overflow-clip-margin: content-box) {
-  .pe-prompt-preview:not(.expanded) {
-    overflow: clip;
-    overflow-clip-margin: content-box;
-  }
-}
-
 .pe-prompt-preview-body {
   min-inline-size: 0;
-}
-
-.pe-prompt-preview.is-clipped .pe-prompt-preview-body {
-  max-block-size: 136px;
-  overflow: hidden;
-  mask-image: linear-gradient(to bottom, #000 0%, #000 62%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 62%, transparent 100%);
-}
-
-.pe-prompt-preview.expanded {
-  overflow: visible;
-}
-
-.pe-prompt-preview.expanded .pe-prompt-preview-body {
-  max-block-size: min(560px, 65vh);
+  max-block-size: 220px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
   padding-inline-end: 2px;
-  mask-image: none;
-  -webkit-mask-image: none;
 }
 
-.pe-prompt-expand-btn {
-  align-self: flex-start;
-  border: 1px solid var(--border, rgba(128, 128, 128, 0.22));
-  border-radius: 7px;
-  background: color-mix(in srgb, currentColor 5%, transparent);
-  color: var(--muted-foreground, inherit);
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.25;
-  padding: 3px 9px;
-  cursor: pointer;
-  transition: background 0.14s, color 0.14s, border-color 0.14s;
-}
-
-.pe-prompt-expand-btn:hover {
-  background: color-mix(in srgb, currentColor 10%, transparent);
-  color: var(--foreground, inherit);
-}
-
-.pe-prompt-expand-btn:focus-visible {
-  outline: 2px solid var(--ring, #6366f1);
-  outline-offset: 2px;
+.pe-prompt-form-preview .pe-prompt-preview-body {
+  min-block-size: 84px;
+  max-block-size: 320px;
 }
 
 .pe-prompt-actions {

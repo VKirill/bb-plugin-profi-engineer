@@ -8,10 +8,7 @@ import {
 import { clientReadContract } from "../../../client-contract";
 import type { rpcContract } from "../../../contract";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
-import {
-  isLongPromptMarkdown,
-  preparePromptMarkdownForDisplay,
-} from "../models/markdown-display";
+import { preparePromptMarkdownForDisplay } from "../models/markdown-display";
 import {
   DEFAULT_PROMPT_CATEGORY,
   buildPromptSavePayload,
@@ -356,7 +353,6 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
   const [form, setForm] = useState<PromptDraftForm>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [toast, setToast] = useState<{ text: string; undoDraft?: string | null } | null>(null);
 
   const showToast = useCallback((text: string, undoDraft?: string | null) => {
@@ -635,7 +631,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
               </div>
             )}
             {formPreview && form.prompt.trim().length > 0 ? (
-              <div className="pe-prompt-preview expanded pe-prompt-form-preview">
+              <div className="pe-prompt-preview pe-prompt-form-preview">
                 <div className="pe-prompt-preview-body">
                   <Markdown
                     content={preparePromptMarkdownForDisplay(form.prompt)}
@@ -770,8 +766,6 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
       ) : (
         <div className="pe-glossary-list">
           {filtered.map((item) => {
-            const isExpanded = Boolean(expandedIds[item.id]);
-            const isLong = isLongPromptMarkdown(item.prompt);
             const displayMarkdown = preparePromptMarkdownForDisplay(item.prompt);
             return (
               <article
@@ -803,7 +797,6 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                         🤖
                       </span>
                     )}
-                    {item.usedCount > 0 && <span className="pe-used-chip">{item.usedCount}×</span>}
                     <button
                       type="button"
                       className="pe-glossary-del-btn"
@@ -835,27 +828,11 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                   </div>
                 )}
 
-                <div
-                  className={`pe-prompt-preview ${isExpanded ? "expanded" : ""} ${
-                    isLong && !isExpanded ? "is-clipped" : ""
-                  }`}
-                >
+                <div className="pe-prompt-preview">
                   <div className="pe-prompt-preview-body">
                     <Markdown content={displayMarkdown} className="pe-md pe-prompt-md" />
                   </div>
                 </div>
-                {isLong && (
-                  <button
-                    type="button"
-                    className="pe-prompt-expand-btn"
-                    aria-expanded={isExpanded}
-                    onClick={() =>
-                      setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
-                    }
-                  >
-                    {isExpanded ? tr("cardCollapse") : tr("cardExpand")}
-                  </button>
-                )}
 
                 <div className="pe-prompt-actions">
                   <button
