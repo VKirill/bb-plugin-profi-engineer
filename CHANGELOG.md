@@ -2,6 +2,21 @@
 
 All notable changes to `bb-plugin-profi-engineer` are documented in this file.
 
+## [1.5.1] - 2026-12-28
+
+### Added
+- **SQLite personal glossary (`src/modules/glossary/`):** migrated `glossary:v1` from BB KV storage (which hit the 256 KB value cap at ~496 terms) to the plugin's own SQLite database (`bb.storage.database()` + append-only `bb.storage.migrate()`, table `glossary_terms`), with one-time transactional idempotent migration preserving all existing terms without a 500-item limit and deleting legacy `glossary:v1` only after SQLite commit.
+- **Native Markdown rendering in Saved Prompts (`src/modules/prompts/`):** prompt cards and notes now render through BB's native `Markdown` component with theme-safe typography (headings, nested lists, code fences, tables, blockquotes, `<details>`), automatic angle-bracket placeholder preservation (`<впиши модель...>`, `<model>`, `<file_path>`) outside code blocks and inline code, a bounded scrollable preview (`220px`), and an Edit/Preview toggle in the prompt form.
+
+### Changed
+- **Invisible Watch («Слежу») auto-relay:** Watch mode now delivers left-chat turn relays solely via `visibility: "agent-only"` so no extra incoming bubble clutters the right chat timeline while Profi still replies directly.
+- **Cleaner UI across Prompts, Roles, Glossary & Settings:** removed the «Проверить перед отправкой» banner above the left composer, the separate `2b` draft-check fast-model setting, the «показать / свернуть» prompt toggle, usage counter chips (`1×`, `🧬 ×N`), and raw model-name chips (`deepseek-v4.1-flash`) on role cards and passport.
+
+### Fixed
+- **Watch relay missing owner text (`(без текста)`) and duplicate `bb thread tell` relays:** switched left-turn reading (`readLatestLeftTurn`) and right-chat direct-tell / loop detection (`hasDirectTellFromLeftToCompanion`, `isCompanionAutoRelayLoop`) from unfiltered 25–30 event queries to server-filtered `types` queries with `beforeSeq` pagination (`ev.seq ?? ev.sequence`), preventing high-volume streaming delta events from pushing out `client/turn/requested`. Also skips `visibility: "agent-only"` input parts (e.g. `hindsight-memory`) and represents `localImage` screenshots cleanly instead of `(без текста)`.
+- **Watch relay hardening:** re-checks `mode === "watch"` immediately before `bb.sdk.threads.send` and schedules backoff retry instead of dropping queued turns on transient `getCompanionId` lookup failures.
+- Expanded the test suite to **227 tests** (`src/glossary-db.test.ts`, `src/prompts-markdown.test.ts`, and new `src/watch-relay.test.ts` regressions).
+
 ## [1.5.0] - 2026-12-28
 
 ### Added
