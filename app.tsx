@@ -31,6 +31,7 @@ import { ProfiGlossaryTab } from "./src/glossary";
 import { ContinueProfiBanner } from "./src/modules/companion/ui/ContinueProfiBanner";
 import { LeadConflictBanner } from "./src/modules/companion/ui/LeadConflictBanner";
 import {
+  clearStarterDraftIfUnchanged,
   runNativeComposerStart,
   runPullLatestStart,
   type PendingLeadConflictState,
@@ -521,11 +522,19 @@ function ProfiEngineerSidebar(props: {
             onSuccess: (newCompanionId) => {
               setPendingLeadConflict(null);
               if (opts?.clearStarterDraftOnSuccess) {
-                const starterComposer = composersRef.current.find(
-                  (c) => c !== mainComposerRef.current && c.scope?.kind === "new-thread",
-                );
+                const starterDraftKey = `${PROFI_DRAFT_KEY_PREFIX}${scopeKey}`;
+                const starterComposer =
+                  composersRef.current.find(
+                    (c) =>
+                      c !== mainComposerRef.current &&
+                      c.scope?.kind === "new-thread" &&
+                      c.key.includes(starterDraftKey),
+                  ) ??
+                  composersRef.current.find(
+                    (c) => c !== mainComposerRef.current && c.scope?.kind === "new-thread",
+                  );
                 if (starterComposer) {
-                  replaceComposerText(starterComposer, "");
+                  clearStarterDraftIfUnchanged(starterComposer, request.input);
                 }
               }
               writeCachedCompanion(scopeKey, newCompanionId);

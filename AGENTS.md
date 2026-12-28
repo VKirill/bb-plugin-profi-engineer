@@ -14,7 +14,7 @@ BB plugin («Профи Инженер», v1.5.1) providing a personal dialog, C
 - **Validation & Contracts:** Zod 4 on server (`src/contract.ts`, 45 RPC methods: 31 original + 8 Copilot + `autofillPrompt` + `importGlossary` + 3 continue-offer methods `getContinueOffer`, `registerContinueOffer`, `dismissContinueOffer` + `archiveCompanion`); zero-Zod Standard Schema V1 read contract on client (`src/client-contract.ts`, 13 read queries: 10 original + `getCopilotState`, `getCopilotProposalStatus`, `getContinueOffer`)
 - **Storage:** BB KV storage (`prefs`, `companion:*`, `companion-owner:*`, `continue-offer:*`, `history:*`, `card:*`, `persona:*`, `roles:v1`, `rubric:*`, `prompts:v1`, `copilot:mode:*`, `copilot:state:*`, `copilot:activation:*`, `copilot:shared-handoff:*`) + BB plugin SQLite database (`bb.storage.database()`, `glossary_terms` table auto-migrated from legacy `glossary:v1`) + `0600` local fallback secret file
 - **External APIs:** Gemini Live (`/live-ws` relay + ephemeral tokens), Gemini TTS (`gemini-3.8-flash-tts`), Wikimedia Commons image search, BB `env-catalog` & `aif-chat` (`handoffLaunchPlan`) plugin RPC
-- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts`, 262 tests across 7 files: 30 in `src/profi.test.ts` + 165 in `src/copilot.test.ts` + 10 in `src/prompts-autofill.test.ts` + 1 in `src/prompts-markdown.test.ts` + 18 in `src/watch-relay.test.ts` + 4 in `src/glossary-db.test.ts` + 34 in `src/shared-companion-history.test.ts`)
+- **Tests:** Node.js built-in test runner (`node --experimental-strip-types --test --test-timeout=15000 src/*.test.ts`, 263 tests across 7 files: 30 in `src/profi.test.ts` + 165 in `src/copilot.test.ts` + 10 in `src/prompts-autofill.test.ts` + 1 in `src/prompts-markdown.test.ts` + 18 in `src/watch-relay.test.ts` + 4 in `src/glossary-db.test.ts` + 35 in `src/shared-companion-history.test.ts`)
 
 ## Project Structure
 
@@ -49,7 +49,7 @@ bb-plugin-profi-engineer/
 │   ├── prompts-markdown.test.ts    # 1 prompt markdown display test
 │   ├── watch-relay.test.ts         # 18 Watch invisible relay tests
 │   ├── glossary-db.test.ts         # 4 SQLite glossary repository & migration tests
-│   ├── shared-companion-history.test.ts # 34 shared companion history, pagination, silent switch, rollback, archive & continue-offer tests
+│   ├── shared-companion-history.test.ts # 35 shared companion history, pagination, silent switch, rollback, archive & continue-offer tests
 │   └── modules/                    # Target Structured Modules feature directories
 │       ├── background-workers/     # Shared hidden worker runner (timeout, cancellation, token invalidation, guaranteed thread cleanup)
 │       ├── companion/              # Main-thread reader, paginated project discovery (offset, 15s invalidated cache), companion & continue-offer repos, exclusive 1:1 rebinding with transactional rollback, silent switch & archiveCompanion, 3-group history, bb.agents.configure routing, SidebarHeaderBar/ContinueProfiBanner/LeadConflictBanner UI & live card target store
@@ -70,7 +70,7 @@ bb-plugin-profi-engineer/
 | `app.tsx` | Registers BB slots (`experimental_tab`, `experimental_newThreadPanelAction`, `experimental_threadAction`, `composer.customize`, `messageDirective`, `settingsSection`) and hosts the 4-tab sidebar (`Chat`, `Prompts`, `Roles`, `Glossary`), 3-group searchable «Profi chats» history with inline archive, `ContinueProfiBanner`/`LeadConflictBanner`, Copilot mode/progress UI, and live voice call UI |
 | `src/contract.ts` & `src/client-contract.ts` | Server Zod RPC contract (45 methods) and zero-Zod browser read contract (13 queries) with matching BB cache tags |
 | `src/modules/` | Feature modules (`background-workers`, `companion`, `composer-bridge`, `copilot`, `glossary`, `i18n`, `prompts`, `session-brief`) exposing public APIs via `index.ts` |
-| `src/*.test.ts` | 262 unit and `server.ts` integration tests across 7 files (`profi.test.ts`, `copilot.test.ts`, `prompts-autofill.test.ts`, `prompts-markdown.test.ts`, `watch-relay.test.ts`, `glossary-db.test.ts`, `shared-companion-history.test.ts`) |
+| `src/*.test.ts` | 263 unit and `server.ts` integration tests across 7 files (`profi.test.ts`, `copilot.test.ts`, `prompts-autofill.test.ts`, `prompts-markdown.test.ts`, `watch-relay.test.ts`, `glossary-db.test.ts`, `shared-companion-history.test.ts`) |
 | `package.json` | Manifest (`bb.server`, `bb.app`, `bb.skills`), marketplace metadata, engines, dependencies, and verification scripts |
 
 ## Documentation

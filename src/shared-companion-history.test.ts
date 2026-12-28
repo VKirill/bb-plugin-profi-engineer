@@ -10,6 +10,8 @@ import { submitComposerAfterReplace } from "./live-draft.ts";
 import { buildCompanionInstructions } from "./prompts.ts";
 import {
   LeadConflictBlockedError,
+  clearStarterDraftIfUnchanged,
+  doesDraftMatchSubmittedInput,
   runNativeComposerStart,
   runPullLatestStart,
 } from "./modules/companion/ui/lead-conflict-flow.ts";
@@ -4271,4 +4273,182 @@ test("Test 34: handleThreadClosed isolates failure in onThreadArchivedOrDeleted 
     process.off("unhandledRejection", onUnhandled);
     await host.cleanup();
   }
+});
+
+// ── Test 35: starter composer conditional clear after Lead conflict confirm ──
+
+test("Test 35: clearStarterDraftIfUnchanged clears text, mentions, and attachments only when unchanged since submission", () => {
+  const submittedInput = [
+    {
+      type: "text",
+      text: "Проверь @app.tsx и приложенный макет",
+      mentions: [
+        {
+          start: 8,
+          end: 16,
+          resource: {
+            kind: "path",
+            source: "workspace",
+            entryKind: "file",
+            path: "app.tsx",
+            label: "@app.tsx",
+          },
+        },
+      ],
+    },
+    {
+      type: "localImage",
+      path: "/tmp/mockup.png",
+      sourceProjectId: "proj_1",
+    },
+    {
+      type: "localFile",
+      path: "/tmp/spec.md",
+      name: "spec.md",
+      mimeType: "text/markdown",
+      sizeBytes: 512,
+    },
+  ];
+
+  const matchingDraft = {
+    text: "  Проверь @app.tsx и приложенный макет\n",
+    mentions: [
+      {
+        from: 10,
+        to: 18,
+        label: "@app.tsx",
+        kind: "path",
+        source: "workspace",
+        entryKind: "file",
+        path: "app.tsx",
+      },
+    ],
+    attachments: [
+      {
+        type: "localImage",
+        path: "/tmp/mockup.png",
+        name: "mockup.png",
+        mimeType: "image/png",
+        sizeBytes: 12000,
+        sourceProjectId: "proj_1",
+      },
+      {
+        type: "localFile",
+        path: "/tmp/spec.md",
+        name: "spec.md",
+        mimeType: "text/markdown",
+        sizeBytes: 512,
+      },
+    ],
+  };
+
+  // 1. Unchanged draft (even with outer whitespace and extra localImage display metadata) -> clears text, mentions, AND attachments
+  let state: typeof matchingDraft | { text: string; mentions: readonly unknown[]; attachments: readonly unknown[] } = matchingDraft;
+  const composer = {
+    replace(
+      updater: (current: typeof matchingDraft) => typeof matchingDraft | { text: string; mentions: readonly never[]; attachments: readonly never[] },
+    ) {
+      state = updater(state as typeof matchingDraft);
+    },
+  };
+  assert.equal(clearStarterDraftIfUnchanged(composer, submittedInput), true);
+  assert.deepEqual(state, { text: "", mentions: [], attachments: [] });
+
+  // 2. User appended text while LeadConflictBanner was open -> MUST NOT clear, returns exact same snapshot reference
+  const editedTextDraft = {
+    ...matchingDraft,
+    text: `${matchingDraft.text} и добавь тёмную тему`,
+  };
+  let keptRef: unknown = null;
+  const editedTextComposer = {
+    replace(updater: (current: typeof editedTextDraft) => unknown) {
+      keptRef = updater(editedTextDraft);
+    },
+  };
+  assert.equal(clearStarterDraftIfUnchanged(editedTextComposer, submittedInput), false);
+  assert.equal(keptRef, editedTextDraft, "Edited text draft must stay completely untouched");
+
+  // 3. Same text & mentions, but user added another attachment -> MUST NOT clear
+  const addedAttachmentDraft = {
+    ...matchingDraft,
+    attachments: [
+      ...matchingDraft.attachments,
+      { type: "localImage", path: "/tmp/extra.png", name: "extra.png", sourceProjectId: "proj_1" },
+    ],
+  };
+  assert.equal(doesDraftMatchSubmittedInput(addedAttachmentDraft, submittedInput), false);
+  let keptAddedAtt: unknown = null;
+  assert.equal(
+    clearStarterDraftIfUnchanged(
+      {
+        replace(updater: (current: typeof addedAttachmentDraft) => unknown) {
+          keptAddedAtt = updater(addedAttachmentDraft);
+        },
+      },
+      submittedInput,
+    ),
+    false,
+  );
+  assert.equal(keptAddedAtt, addedAttachmentDraft);
+
+  // 4. Same text & mentions, but user removed or replaced an attachment -> MUST NOT clear
+  const removedAttachmentDraft = {
+    ...matchingDraft,
+    attachments: [matchingDraft.attachments[0]],
+  };
+  assert.equal(doesDraftMatchSubmittedInput(removedAttachmentDraft, submittedInput), false);
+
+  const replacedAttachmentDraft = {
+    ...matchingDraft,
+    attachments: [
+      { ...matchingDraft.attachments[0], path: "/tmp/mockup-v2.png" },
+      matchingDraft.attachments[1],
+    ],
+  };
+  assert.equal(doesDraftMatchSubmittedInput(replacedAttachmentDraft, submittedInput), false);
+
+  // 5. Same text & attachments, but mention changed -> MUST NOT clear
+  const changedMentionDraft = {
+    ...matchingDraft,
+    mentions: [{ ...matchingDraft.mentions[0], path: "server.ts" }],
+  };
+  assert.equal(doesDraftMatchSubmittedInput(changedMentionDraft, submittedInput), false);
+
+  // 6. Attachment-only submission (empty text): clears when unchanged, keeps when text added
+  const attachmentOnlyInput = [{ type: "localImage", path: "/tmp/only.png" }];
+  const attachmentOnlyDraft = {
+    text: "",
+    mentions: [],
+    attachments: [{ type: "localImage", path: "/tmp/only.png", name: "only.png" }],
+  };
+  let attOnlyState: unknown = attachmentOnlyDraft;
+  assert.equal(
+    clearStarterDraftIfUnchanged(
+      {
+        replace(updater: (current: typeof attachmentOnlyDraft) => unknown) {
+          attOnlyState = updater(attachmentOnlyDraft);
+        },
+      },
+      attachmentOnlyInput,
+    ),
+    true,
+  );
+  assert.deepEqual(attOnlyState, { text: "", mentions: [], attachments: [] });
+
+  assert.equal(
+    doesDraftMatchSubmittedInput(
+      { ...attachmentOnlyDraft, text: "Теперь с подписью" },
+      attachmentOnlyInput,
+    ),
+    false,
+  );
+
+  // 7. Unknown input/mention kind fails closed (never wipes unrecognized content)
+  assert.equal(
+    doesDraftMatchSubmittedInput(
+      { text: "Hello", mentions: [], attachments: [] },
+      [{ type: "image", url: "https://example.com/a.png" }],
+    ),
+    false,
+  );
 });
