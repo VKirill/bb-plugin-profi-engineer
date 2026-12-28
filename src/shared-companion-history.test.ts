@@ -127,6 +127,13 @@ function createSharedHistoryHost(opts?: {
   queuedByThread?: Record<string, Array<Record<string, unknown>>>;
   failMetadataFor?: Set<string>;
   onSend?: (args: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  onUpdatePluginMetadata?: (args: {
+    threadId: string;
+    set?: Record<string, unknown>;
+    remove?: string[];
+  }) => void;
+  onKvSet?: (key: string, value: unknown) => void;
+  onKvDelete?: (key: string) => void;
 }) {
   const kv = opts?.kv ?? new Map<string, unknown>();
   const dataDir = mkdtempSync(join(tmpdir(), "profi-shared-history-"));
@@ -142,6 +149,10 @@ function createSharedHistoryHost(opts?: {
   const spawnCalls: Array<Record<string, unknown>> = [];
   const sentCalls: Array<Record<string, unknown>> = [];
   const updateCalls: Array<Record<string, unknown>> = [];
+  const listCalls: Array<Record<string, unknown>> = [];
+  const archiveCalls: string[] = [];
+  const getPluginMetadataCalls: string[] = [];
+  const listPluginMetadataCalls: string[][] = [];
   const deletedQueued: Array<{ threadId: string; queuedMessageId: string }> = [];
   const pluginRpcCalls: Array<Record<string, unknown>> = [];
   const logs: Array<{ level: string; message: string }> = [];
@@ -189,9 +200,11 @@ function createSharedHistoryHost(opts?: {
         list: async (prefix = "") => [...kv.keys()].filter((k) => k.startsWith(prefix)),
         get: async (k: string) => kv.get(k),
         set: async (k: string, v: unknown) => {
+          opts?.onKvSet?.(k, v);
           kv.set(k, v);
         },
         delete: async (k: string) => {
+          opts?.onKvDelete?.(k);
           kv.delete(k);
         },
       },
@@ -226,12 +239,31 @@ function createSharedHistoryHost(opts?: {
         },
       },
       threads: {
-        list: async (filter?: { projectId?: string }) => {
-          const all = Object.values(threads);
+        list: async (filter?: {
+          projectId?: string;
+          parentThreadId?: string;
+          archived?: boolean;
+          limit?: number;
+          offset?: number;
+        }) => {
+          listCalls.push({ ...(filter ?? {}) });
+          let rows = Object.values(threads);
           if (filter?.projectId) {
-            return all.filter((t) => t.projectId === filter.projectId);
+            rows = rows.filter((t) => t.projectId === filter.projectId);
           }
-          return all;
+          if (filter?.parentThreadId) {
+            rows = rows.filter((t) => t.parentThreadId === filter.parentThreadId);
+          }
+          if (filter?.archived === false) {
+            rows = rows.filter((t) => !t.archivedAt && t.status !== "archived");
+          } else if (filter?.archived === true) {
+            rows = rows.filter((t) => Boolean(t.archivedAt) || t.status === "archived");
+          }
+          const offset = typeof filter?.offset === "number" && filter.offset > 0 ? filter.offset : 0;
+          if (typeof filter?.limit === "number" && filter.limit >= 0) {
+            return rows.slice(offset, offset + filter.limit);
+          }
+          return offset > 0 ? rows.slice(offset) : rows;
         },
         get: async ({ threadId }: { threadId: string }) => {
           const row = threads[threadId];
@@ -276,29 +308,53 @@ function createSharedHistoryHost(opts?: {
           if (opts?.onSend) return await opts.onSend(args);
           return { ok: true, delivery: "dispatched" };
         },
+        archive: async ({ threadId }: { threadId: string }) => {
+          archiveCalls.push(threadId);
+          if (threads[threadId]) {
+            threads[threadId] = {
+              ...threads[threadId],
+              archivedAt: Date.now(),
+              status: "archived",
+            };
+          }
+          return { ok: true };
+        },
         delete: async ({ threadId }: { threadId: string }) => {
           delete threads[threadId];
           return { ok: true };
         },
         getPluginMetadata: async ({ threadId }: { threadId: string }) => {
+          getPluginMetadataCalls.push(threadId);
           if (failMetadataFor.has(threadId)) {
             throw new Error(`Metadata unavailable for ${threadId}`);
           }
           return { metadata: metadata[threadId] ?? {} };
         },
-        experimental_listPluginMetadata: async ({ threadIds }: { threadIds: readonly string[] }) => ({
-          threads: threadIds
-            .filter((id) => !failMetadataFor.has(id))
-            .map((id) => ({ threadId: id, metadata: metadata[id] ?? {} })),
-        }),
+        experimental_listPluginMetadata: async ({ threadIds }: { threadIds: readonly string[] }) => {
+          listPluginMetadataCalls.push([...threadIds]);
+          return {
+            threads: threadIds
+              .filter((id) => !failMetadataFor.has(id))
+              .map((id) => ({ threadId: id, metadata: metadata[id] ?? {} })),
+          };
+        },
         updatePluginMetadata: async ({
           threadId,
           set,
+          remove,
         }: {
           threadId: string;
-          set: Record<string, unknown>;
+          set?: Record<string, unknown>;
+          remove?: string[];
         }) => {
-          metadata[threadId] = { ...(metadata[threadId] ?? {}), ...set };
+          opts?.onUpdatePluginMetadata?.({ threadId, set, remove });
+          const next = { ...(metadata[threadId] ?? {}), ...(set ?? {}) };
+          if (Array.isArray(remove)) {
+            for (const key of remove) {
+              delete next[key];
+            }
+          }
+          metadata[threadId] = next;
           return { metadata: metadata[threadId] };
         },
         events: {
@@ -359,6 +415,10 @@ function createSharedHistoryHost(opts?: {
     spawnCalls,
     sentCalls,
     updateCalls,
+    listCalls,
+    archiveCalls,
+    getPluginMetadataCalls,
+    listPluginMetadataCalls,
     deletedQueued,
     pluginRpcCalls,
     logs,
@@ -853,11 +913,10 @@ test("Test 3: exclusive 1:1 rebind, section/project grouping, return, new-thread
   }
 });
 
-// ── Test 4: Concurrency, busy rebind notice, syncMainDraft, profi_read_main_thread, + clean chat, reload ──
+// ── Test 4: Concurrency, silent switch, syncMainDraft, profi_read_main_thread, + clean chat, reload ──
 
-test("Test 4: concurrent rebind lock, busy queued notice superseding, syncMainDraft, profi_read_main_thread, + clean chat, and KV reload", async () => {
+test("Test 4: concurrent rebind lock, silent switch (zero sends), syncMainDraft, profi_read_main_thread one-shot note, + clean chat, and KV reload", async () => {
   const sharedKv = new Map<string, unknown>();
-  let queueSeq = 0;
 
   const baseThreads = {
     thr_A: { id: "thr_A", title: "Thread A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
@@ -874,16 +933,6 @@ test("Test 4: concurrent rebind lock, busy queued notice superseding, syncMainDr
     kv: sharedKv,
     threads: baseThreads,
     eventsByThread: baseEvents,
-    onSend: (args) => {
-      const threadId = String(args.threadId ?? "");
-      if (args.mode === "queue-if-active" && host.threads[threadId]?.status === "working") {
-        queueSeq += 1;
-        const id = `q_rebind_${queueSeq}`;
-        host.queuedByThread[threadId] = [...(host.queuedByThread[threadId] ?? []), { id, text: "queued" }];
-        return { ok: true, delivery: "queued", queuedMessage: { id } };
-      }
-      return { ok: true, delivery: "dispatched" };
-    },
   });
 
   let hostReload: ReturnType<typeof createSharedHistoryHost> | null = null;
@@ -898,11 +947,13 @@ test("Test 4: concurrent rebind lock, busy queued notice superseding, syncMainDr
       prompt: "Стартовый запрос",
     })) as { companionThreadId: string };
 
-    // 1. Concurrent selectCompanion(B, X) and selectCompanion(C, X): serialized, exactly ONE owner
+    // 1. Concurrent selectCompanion(B, X) and selectCompanion(C, X): serialized, exactly ONE owner, ZERO sends
+    host.sentCalls.length = 0;
     await Promise.all([
       rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX }),
       rpc.selectCompanion({ scopeKey: "thread:thr_C", companionThreadId: compX }),
     ]);
+    assert.equal(host.sentCalls.length, 0, "selectCompanion must stay silent (zero threads.send)");
     const ownerA = ((await rpc.getCompanion({ scopeKey: "thread:thr_A" })) as { companionThreadId: string | null })
       .companionThreadId;
     const ownerB = ((await rpc.getCompanion({ scopeKey: "thread:thr_B" })) as { companionThreadId: string | null })
@@ -912,11 +963,9 @@ test("Test 4: concurrent rebind lock, busy queued notice superseding, syncMainDr
     assert.equal(ownerA, null);
     assert.equal([ownerB, ownerC].filter((id) => id === compX).length, 1, "exactly one scope must own X");
 
-    // 2. Rebind while X is working: returns companionBusy=true, sends hidden agent-only queued notice,
-    //    rapid follow-up B -> C cancels superseded queued notice via queuedMessages.delete
+    // 2. Rebind while X is working: returns companionBusy=true and still performs ZERO threads.send
     await rpc.selectCompanion({ scopeKey: "thread:thr_A", companionThreadId: compX });
     host.sentCalls.length = 0;
-    host.deletedQueued.length = 0;
     host.threads[compX].status = "working";
 
     const busyB = (await rpc.selectCompanion({
@@ -924,28 +973,19 @@ test("Test 4: concurrent rebind lock, busy queued notice superseding, syncMainDr
       companionThreadId: compX,
     })) as SelectCompanionResult;
     assert.equal(busyB.companionBusy, true);
-    assert.equal(host.sentCalls.length, 1);
-    const noticeB = host.sentCalls[0];
-    assert.equal(noticeB.threadId, compX);
-    assert.equal(noticeB.mode, "queue-if-active");
-    const noticeBInput = noticeB.input as Array<{ visibility?: string; text?: string }>;
-    assert.equal(noticeBInput[0].visibility, "agent-only");
-    const firstQueuedId = `q_rebind_${queueSeq}`;
+    assert.equal(host.sentCalls.length, 0, "busy selectCompanion must not send an unsolicited turn");
 
-    // Rapid follow-up B -> C cancels firstQueuedId
     const busyC = (await rpc.selectCompanion({
       scopeKey: "thread:thr_C",
       companionThreadId: compX,
     })) as SelectCompanionResult;
     assert.equal(busyC.companionBusy, true);
-    assert.ok(
-      host.deletedQueued.some((d) => d.threadId === compX && d.queuedMessageId === firstQueuedId),
-      "rapid follow-up rebind must cancel superseded queued notice",
-    );
+    assert.equal(host.sentCalls.length, 0, "rapid follow-up selectCompanion must also remain silent");
 
     // Move back to B (idle) to verify profi_read_main_thread & syncMainDraft
     host.threads[compX].status = "idle";
     await rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX });
+    assert.equal(host.sentCalls.length, 0);
 
     // Stale syncMainDraft from thr_A is ignored; thr_B succeeds
     const staleDraft = (await rpc.syncMainDraft({
@@ -962,13 +1002,24 @@ test("Test 4: concurrent rebind lock, busy queued notice superseding, syncMainDr
     })) as { ok: boolean };
     assert.equal(freshDraft.ok, true);
 
-    // profi_read_main_thread reads strictly B's events (never A's)
+    // profi_read_main_thread reads strictly B's events (never A's) + includes one-shot rebind note once
     const readTool = host.getTool("profi_read_main_thread")!;
     const readRes = await readTool.execute({ limit: 5 }, { threadId: compX });
     const readText = readRes.content[0].text;
     assert.ok(readText.includes("Контекст строго из B"));
     assert.ok(readText.includes("актуальный черновик из B"));
     assert.equal(readText.includes("Секрет только из A"), false);
+    assert.ok(
+      readText.includes("Note: This Profi chat is now linked to") && readText.includes("thr_B"),
+      "first profi_read_main_thread after rebind must include one-shot rebind note",
+    );
+
+    const secondReadRes = await readTool.execute({ limit: 5 }, { threadId: compX });
+    assert.equal(
+      secondReadRes.content[0].text.includes("Note: This Profi chat is now linked to"),
+      false,
+      "second profi_read_main_thread must not repeat stamped rebind note",
+    );
 
     // Persist across fresh plugin(bb) reload over shared KV
     hostReload = createSharedHistoryHost({
@@ -1636,6 +1687,595 @@ test("Test 9: legacy v1.5.1 KV hydrates without companion-owner keys and bb.log 
     const allLogs = host.logs.map((l) => l.message).join("\n");
     assert.equal(allLogs.includes(secretKey), false, "bb.log must never contain raw secret keys");
     assert.equal(allLogs.includes(privateDraft), false, "bb.log must never contain private user draft bodies");
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 10: 1500 project threads via offset pagination + 230 companions + cache invalidation ──
+
+test("Test 10: 1500 project threads via offset pagination finds oldest Profi chat, skips left-thread metadata, caches reopen, and returns >200 companions", async () => {
+  const threads1500: Record<string, Record<string, unknown>> = {};
+  const baseTime = 1_700_000_000_000;
+  for (let i = 0; i < 1499; i += 1) {
+    threads1500[`thr_left_${i}`] = {
+      id: `thr_left_${i}`,
+      title: `Left Thread ${i}`,
+      projectId: "proj_big",
+      sectionId: "sec_1",
+      visibility: "visible",
+      status: "idle",
+      createdAt: baseTime + (2000 - i) * 1000,
+    };
+  }
+  threads1500.thr_comp_oldest = {
+    id: "thr_comp_oldest",
+    title: "🔥 Oldest Profi",
+    projectId: "proj_big",
+    sectionId: "sec_1",
+    visibility: "hidden",
+    originPluginId: "profi-engineer",
+    status: "idle",
+    createdAt: baseTime - 10_000,
+  };
+
+  const host = createSharedHistoryHost({
+    threads: threads1500,
+    metadata: {
+      thr_comp_oldest: {
+        role: "profi-companion",
+        projectId: "proj_big",
+      },
+    },
+  });
+
+  // Also test a project with 230 Profi companions (no 200 cap)
+  const threads230: Record<string, Record<string, unknown>> = {
+    thr_left_main: {
+      id: "thr_left_main",
+      title: "Main Left",
+      projectId: "proj_230",
+      sectionId: "sec_1",
+      visibility: "visible",
+      status: "idle",
+      createdAt: baseTime + 500_000,
+    },
+  };
+  const meta230: Record<string, Record<string, unknown>> = {};
+  for (let i = 0; i < 230; i += 1) {
+    const id = `thr_comp_many_${i}`;
+    threads230[id] = {
+      id,
+      title: `🔥 Profi #${i}`,
+      projectId: "proj_230",
+      sectionId: "sec_1",
+      visibility: "hidden",
+      originPluginId: "profi-engineer",
+      status: "idle",
+      createdAt: baseTime + i * 1000,
+    };
+    meta230[id] = { role: "profi-companion", projectId: "proj_230" };
+  }
+  const host230 = createSharedHistoryHost({
+    threads: threads230,
+    metadata: meta230,
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const firstList = (await rpc.listCompanions({
+      scopeKey: "thread:thr_left_0",
+      mainThreadId: "thr_left_0",
+      projectId: "proj_big",
+    })) as { items: CompanionSummary[] };
+
+    // 1. Oldest Profi companion at index 1499 is found and returned
+    assert.equal(firstList.items.length, 1);
+    assert.equal(firstList.items[0].id, "thr_comp_oldest");
+
+    // 2. threads.list paged across offset = 0, 200, ..., 1400 (8 calls)
+    assert.equal(host.listCalls.length, 8);
+    assert.deepEqual(
+      host.listCalls.map((c) => c.offset),
+      [0, 200, 400, 600, 800, 1000, 1200, 1400],
+    );
+    assert.ok(host.listCalls.every((c) => c.limit === 200 && c.archived === false));
+
+    // 3. Metadata lookups ONLY ran for the 1 Profi candidate (never the 1,499 left threads)
+    const queriedMetaIds = [
+      ...host.getPluginMetadataCalls,
+      ...host.listPluginMetadataCalls.flat(),
+    ];
+    assert.deepEqual(queriedMetaIds, ["thr_comp_oldest"]);
+
+    // 4. Second listCompanions hits the 15s per-project cache (listCalls stays 8)
+    const secondList = (await rpc.listCompanions({
+      scopeKey: "thread:thr_left_0",
+      mainThreadId: "thr_left_0",
+      projectId: "proj_big",
+    })) as { items: CompanionSummary[] };
+    assert.equal(secondList.items.length, 1);
+    assert.equal(host.listCalls.length, 8, "second listCompanions must hit in-memory project cache");
+
+    // Mutating via selectCompanion invalidates the cache
+    await rpc.selectCompanion({
+      scopeKey: "thread:thr_left_0",
+      companionThreadId: "thr_comp_oldest",
+    });
+    const afterSelectList = (await rpc.listCompanions({
+      scopeKey: "thread:thr_left_0",
+      mainThreadId: "thr_left_0",
+      projectId: "proj_big",
+    })) as { items: CompanionSummary[] };
+    assert.equal(afterSelectList.items.length, 1);
+    assert.equal(host.listCalls.length, 16, "selectCompanion must invalidate project cache");
+
+    // Mutating via startCompanion invalidates the cache
+    const countBeforeStart = host.listCalls.length;
+    await rpc.startCompanion({
+      scopeKey: "thread:thr_left_1",
+      mainThreadId: "thr_left_1",
+      projectId: "proj_big",
+      prompt: "New Profi chat",
+    });
+    const afterStartList = (await rpc.listCompanions({
+      scopeKey: "thread:thr_left_1",
+      mainThreadId: "thr_left_1",
+      projectId: "proj_big",
+    })) as { items: CompanionSummary[] };
+    assert.equal(afterStartList.items.length, 2);
+    assert.ok(
+      host.listCalls.length > countBeforeStart,
+      "startCompanion must invalidate project cache",
+    );
+
+    // 5. Project with 230 Profi companions returns all 230 (no 200 cap)
+    await plugin(host230.bb);
+    const list230 = (await host230.getRpc().listCompanions({
+      scopeKey: "thread:thr_left_main",
+      mainThreadId: "thr_left_main",
+      projectId: "proj_230",
+    })) as { items: CompanionSummary[] };
+    assert.equal(list230.items.length, 230, "must return all 230 companions without 200 truncation");
+  } finally {
+    await host230.cleanup();
+    await host.cleanup();
+  }
+});
+
+// ── Test 11: Silent switch + deferred hidden agent-only notice on next startCompanion & Watch turn ──
+
+test("Test 11: silent switch sends zero unsolicited turns, then attaches one-shot hidden agent-only rebind notice to next startCompanion and Watch relay turn", async () => {
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Alpha Left", projectId: "proj_1", sectionId: "sec_1", visibility: "visible", status: "idle" },
+      thr_B: { id: "thr_B", title: "Beta Left", projectId: "proj_1", sectionId: "sec_1", visibility: "visible", status: "idle" },
+      thr_C: { id: "thr_C", title: "Gamma Left", projectId: "proj_1", sectionId: "sec_1", visibility: "visible", status: "idle" },
+    },
+    eventsByThread: {
+      thr_C: [],
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Initial prompt on A",
+    })) as { companionThreadId: string };
+
+    // 1. Move X from A -> B via selectCompanion -> ZERO unsolicited sends
+    host.sentCalls.length = 0;
+    const movedB = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(movedB.status, "selected");
+    assert.equal(host.sentCalls.length, 0, "selectCompanion must NOT trigger an unsolicited LLM turn");
+
+    // 2. Next startCompanion(B, prompt) attaches hidden agent-only rebind notice + user text in ONE send
+    await rpc.startCompanion({
+      scopeKey: "thread:thr_B",
+      mainThreadId: "thr_B",
+      projectId: "proj_1",
+      prompt: "Look at the left chat",
+    });
+    assert.equal(host.sentCalls.length, 1);
+    const firstInput = host.sentCalls[0].input as Array<{
+      type?: string;
+      visibility?: string;
+      text?: string;
+    }>;
+    assert.equal(firstInput.length, 2);
+    assert.equal(firstInput[0].type, "text");
+    assert.equal(firstInput[0].visibility, "agent-only");
+    assert.ok(firstInput[0].text?.includes("<rebind_notice>"));
+    assert.ok(firstInput[0].text?.includes("thr_B"));
+    assert.equal(firstInput[1].type, "text");
+    assert.ok(firstInput[1].text?.includes("Look at the left chat"));
+
+    // 3. Follow-up startCompanion(B) does NOT repeat rebind notice (deliveredAt stamped)
+    await rpc.startCompanion({
+      scopeKey: "thread:thr_B",
+      mainThreadId: "thr_B",
+      projectId: "proj_1",
+      prompt: "Follow-up",
+    });
+    assert.equal(host.sentCalls.length, 2);
+    const secondInput = host.sentCalls[1].input as Array<{
+      type?: string;
+      visibility?: string;
+      text?: string;
+    }>;
+    assert.equal(secondInput.length, 1);
+    assert.equal(JSON.stringify(secondInput).includes("<rebind_notice>"), false);
+    assert.ok(secondInput[0].text?.includes("Follow-up"));
+
+    // 4. Move X from B -> C silently, enable Watch on C, and verify Watch relay delivers rebind notice once
+    host.sentCalls.length = 0;
+    await rpc.selectCompanion({ scopeKey: "thread:thr_C", companionThreadId: compX });
+    assert.equal(host.sentCalls.length, 0);
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_C", mode: "watch" });
+
+    const t1 = Date.now() + 50;
+    host.eventsByThread.thr_C = makeTurnEvents([
+      { user: "First C user prompt", assistant: "First C agent reply", startAt: t1, replyAt: t1 + 10 },
+    ]);
+    await host.emit("thread.idle", { thread: host.threads.thr_C });
+    await waitFor(() => host.sentCalls.length === 1);
+
+    const watchFirstInput = host.sentCalls[0].input as Array<{
+      type?: string;
+      visibility?: string;
+      text?: string;
+    }>;
+    assert.ok(watchFirstInput.length >= 2);
+    assert.equal(watchFirstInput[0].type, "text");
+    assert.equal(watchFirstInput[0].visibility, "agent-only");
+    assert.ok(watchFirstInput[0].text?.includes("<rebind_notice>"));
+    assert.ok(watchFirstInput[0].text?.includes("thr_C"));
+
+    // Second Watch turn on C must NOT repeat the rebind notice
+    host.eventsByThread.thr_C = makeTurnEvents([
+      { user: "First C user prompt", assistant: "First C agent reply", startAt: t1, replyAt: t1 + 10 },
+      { user: "Second C user prompt", assistant: "Second C agent reply", startAt: t1 + 20, replyAt: t1 + 30 },
+    ]);
+    await host.emit("thread.idle", { thread: host.threads.thr_C });
+    await waitFor(() => host.sentCalls.length === 2);
+
+    const watchSecondInput = host.sentCalls[1].input as Array<{
+      type?: string;
+      visibility?: string;
+      text?: string;
+    }>;
+    assert.equal(
+      JSON.stringify(watchSecondInput).includes("<rebind_notice>"),
+      false,
+      "subsequent Watch relay turn must not repeat stamped rebindNotice",
+    );
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 12: Transactional rollback on mid-transfer failure ──────────────────
+
+test("Test 12: transactional rollback restores A->X, B->Y, owners, and metadata on all 4 mid-transfer failure points", async () => {
+  let failOnUpdateMeta = false;
+  let failOnKvSetKey: string | null = null;
+  let failOnKvDeleteKey: string | null = null;
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Thread A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Thread B", projectId: "proj_1", sectionId: "sec_2", status: "idle" },
+    },
+    onUpdatePluginMetadata: ({ threadId }) => {
+      if (failOnUpdateMeta && threadId === compX) {
+        failOnUpdateMeta = false;
+        throw new Error("Injected updatePluginMetadata failure");
+      }
+    },
+    onKvSet: (key) => {
+      if (failOnKvSetKey && key === failOnKvSetKey) {
+        failOnKvSetKey = null;
+        throw new Error(`Injected kv.set failure on ${key}`);
+      }
+    },
+    onKvDelete: (key) => {
+      if (failOnKvDeleteKey && key === failOnKvDeleteKey) {
+        failOnKvDeleteKey = null;
+        throw new Error(`Injected kv.delete failure on ${key}`);
+      }
+    },
+  });
+
+  let compX = "";
+  let compY = "";
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    compX = (
+      (await rpc.startCompanion({
+        scopeKey: "thread:thr_A",
+        mainThreadId: "thr_A",
+        projectId: "proj_1",
+        prompt: "Companion X on A",
+      })) as { companionThreadId: string }
+    ).companionThreadId;
+
+    compY = (
+      (await rpc.startCompanion({
+        scopeKey: "thread:thr_B",
+        mainThreadId: "thr_B",
+        projectId: "proj_1",
+        prompt: "Companion Y on B",
+      })) as { companionThreadId: string }
+    ).companionThreadId;
+
+    const assertRestoredState = async (label: string) => {
+      const a = (await rpc.getCompanion({ scopeKey: "thread:thr_A" })) as {
+        companionThreadId: string | null;
+      };
+      const b = (await rpc.getCompanion({ scopeKey: "thread:thr_B" })) as {
+        companionThreadId: string | null;
+      };
+      assert.equal(a.companionThreadId, compX, `${label}: getCompanion(A) must still be X`);
+      assert.equal(b.companionThreadId, compY, `${label}: getCompanion(B) must still be Y`);
+
+      const ownerX = host.kv.get(`companion-owner:${compX}`) as { scopeKey?: string } | undefined;
+      const ownerY = host.kv.get(`companion-owner:${compY}`) as { scopeKey?: string } | undefined;
+      assert.equal(ownerX?.scopeKey, "thread:thr_A", `${label}: companion-owner:X must point to thread:thr_A`);
+      assert.equal(ownerY?.scopeKey, "thread:thr_B", `${label}: companion-owner:Y must point to thread:thr_B`);
+
+      assert.equal(
+        host.metadata[compX]?.mainThreadId,
+        "thr_A",
+        `${label}: X pluginMetadata.mainThreadId must still be thr_A`,
+      );
+      assert.equal(
+        host.metadata[compX]?.scopeKey,
+        "thread:thr_A",
+        `${label}: X pluginMetadata.scopeKey must still be thread:thr_A`,
+      );
+    };
+
+    // Failure point 1: updatePluginMetadata throws
+    failOnUpdateMeta = true;
+    await assert.rejects(
+      () => rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX }),
+      /Injected updatePluginMetadata failure/,
+    );
+    await assertRestoredState("failure-1-updatePluginMetadata");
+
+    // Failure point 2: kv.set throws on "companion:thread:thr_B"
+    failOnKvSetKey = "companion:thread:thr_B";
+    await assert.rejects(
+      () => rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX }),
+      /Injected kv\.set failure/,
+    );
+    await assertRestoredState("failure-2-kv-set-target");
+
+    // Failure point 3: kv.set throws on "companion-owner:<compX>"
+    failOnKvSetKey = `companion-owner:${compX}`;
+    await assert.rejects(
+      () => rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX }),
+      /Injected kv\.set failure/,
+    );
+    await assertRestoredState("failure-3-kv-set-owner");
+
+    // Failure point 4: kv.delete throws on "companion:thread:thr_A"
+    failOnKvDeleteKey = "companion:thread:thr_A";
+    await assert.rejects(
+      () => rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX }),
+      /Injected kv\.delete failure/,
+    );
+    await assertRestoredState("failure-4-kv-delete-prev");
+
+    // Clean selectCompanion(B, X) after clearing fault injection succeeds cleanly
+    const cleanMove = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(cleanMove.status, "selected");
+    assert.equal(cleanMove.companionThreadId, compX);
+    assert.equal(cleanMove.transferredFromScopeKey, "thread:thr_A");
+    assert.equal(
+      ((await rpc.getCompanion({ scopeKey: "thread:thr_B" })) as { companionThreadId: string | null })
+        .companionThreadId,
+      compX,
+    );
+    assert.equal(
+      ((await rpc.getCompanion({ scopeKey: "thread:thr_A" })) as { companionThreadId: string | null })
+        .companionThreadId,
+      null,
+    );
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 13: archiveCompanion RPC (success, Lead conflict guard, worker fail-closed, cache invalidation) ──
+
+test("Test 13: archiveCompanion archives and detaches cleanly, enforces Lead conflict guard, fails closed on worker/metadata errors, and invalidates cache", async () => {
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Thread A", projectId: "proj_1", sectionId: "sec_1", visibility: "visible", status: "idle" },
+      thr_B: { id: "thr_B", title: "Thread B", projectId: "proj_1", sectionId: "sec_1", visibility: "visible", status: "idle" },
+      thr_worker: {
+        id: "thr_worker",
+        title: "📚 Словарь · card_1",
+        projectId: "proj_1",
+        originPluginId: "profi-engineer",
+        status: "idle",
+      },
+      thr_meta_err: {
+        id: "thr_meta_err",
+        title: "🔥 Broken Meta Profi",
+        projectId: "proj_1",
+        originPluginId: "profi-engineer",
+        status: "idle",
+      },
+    },
+    metadata: {
+      thr_worker: { role: "profi-glossary-worker" },
+    },
+    failMetadataFor: new Set(["thr_meta_err"]),
+    eventsByThread: {
+      thr_A: [],
+      thr_B: makeTurnEvents([{ user: "Start B", assistant: "Ready B" }], 10),
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    await rpc.setPrefs({ uiLocale: "en" });
+
+    // 1. Active companion with Watch pending queue -> archiveCompanion archives, detaches, clears Watch, invalidates cache
+    const { companionThreadId: compA } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Watch companion A",
+    })) as { companionThreadId: string };
+
+    // Warm project cache via listCompanions
+    const beforeArchiveList = (await rpc.listCompanions({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+    })) as { items: CompanionSummary[] };
+    assert.ok(beforeArchiveList.items.some((i) => i.id === compA));
+    const listCallsAfterWarm = host.listCalls.length;
+
+    // Buffer a Watch pending turn while compA is busy
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch" });
+    host.threads[compA].status = "active";
+    const t1 = Date.now() + 50;
+    host.eventsByThread.thr_A = makeTurnEvents([
+      { user: "Pending watch turn", assistant: "Pending watch reply", startAt: t1, replyAt: t1 + 10 },
+    ]);
+    await host.emit("thread.idle", { thread: host.threads.thr_A });
+    await waitFor(
+      async () =>
+        (((await rpc.getCopilotState({ scopeKey: "thread:thr_A" })) as CopilotState)
+          .watchPendingCount ?? 0) === 1,
+    );
+
+    const archivedRes = (await rpc.archiveCompanion({
+      companionThreadId: compA,
+    })) as { ok: boolean; status: string; companionThreadId: string };
+    assert.equal(archivedRes.ok, true);
+    assert.equal(archivedRes.status, "archived");
+    assert.equal(archivedRes.companionThreadId, compA);
+    assert.deepEqual(host.archiveCalls, [compA]);
+    assert.equal(
+      ((await rpc.getCompanion({ scopeKey: "thread:thr_A" })) as { companionThreadId: string | null })
+        .companionThreadId,
+      null,
+    );
+    assert.equal(host.kv.has(`companion-owner:${compA}`), false);
+    assert.equal(
+      ((await rpc.getCopilotState({ scopeKey: "thread:thr_A" })) as CopilotState).watchPendingCount ?? 0,
+      0,
+      "Watch pending queue must be cleared on archive",
+    );
+
+    // Project cache was invalidated and compA is gone from listCompanions
+    const afterArchiveList = (await rpc.listCompanions({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+    })) as { items: CompanionSummary[] };
+    assert.ok(host.listCalls.length > listCallsAfterWarm, "archiveCompanion must invalidate project cache");
+    assert.equal(afterArchiveList.items.some((i) => i.id === compA), false);
+
+    // 2. Lead conflict guard on archiveCompanion
+    const { companionThreadId: compB } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_B",
+      mainThreadId: "thr_B",
+      projectId: "proj_1",
+      prompt: "Lead companion B",
+    })) as { companionThreadId: string };
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_B", mode: "lead" });
+
+    const proposeTool = host.getTool("profi_propose_launch")!;
+    const cardId = extractCardId(
+      await proposeTool.execute(
+        {
+          route: "left-thread",
+          stage: "plan",
+          reason: "Run Lead plan on B",
+          prompt: "Draft plan on B",
+        },
+        { threadId: compB },
+      ),
+    );
+    const card = ((await rpc.getCard({ cardId })) as { card: ProfiCardPayload }).card;
+    const confirmed = (await rpc.confirmCopilotProposal({
+      scopeKey: "thread:thr_B",
+      proposalId: card.proposal!.proposalId,
+    })) as { ok: boolean; proposal?: CopilotProposal };
+    assert.equal(confirmed.ok, true);
+    assert.equal(confirmed.proposal?.status, "running");
+
+    // Without leadConflictAction -> blocked_by_lead, threads.archive NOT called
+    const blockedArchive = (await rpc.archiveCompanion({
+      companionThreadId: compB,
+    })) as {
+      ok: boolean;
+      status: string;
+      companionThreadId: string;
+      blockingRuns?: Array<{ proposalId: string }>;
+    };
+    assert.equal(blockedArchive.ok, false);
+    assert.equal(blockedArchive.status, "blocked_by_lead");
+    assert.ok((blockedArchive.blockingRuns?.length ?? 0) >= 1);
+    assert.equal(host.archiveCalls.includes(compB), false);
+
+    // With leadConflictAction: "stop-tracking" -> stops tracking, archives, delivers zero late Lead summaries
+    const forcedArchive = (await rpc.archiveCompanion({
+      companionThreadId: compB,
+      leadConflictAction: "stop-tracking",
+    })) as { ok: boolean; status: string; companionThreadId: string };
+    assert.equal(forcedArchive.ok, true);
+    assert.equal(forcedArchive.status, "archived");
+    assert.ok(host.archiveCalls.includes(compB));
+
+    const sendsBeforeLateIdle = host.sentCalls.length;
+    host.eventsByThread.thr_B = [
+      ...makeTurnEvents([{ user: "Draft plan on B", assistant: "Plan on B finished." }], 100),
+      ...host.eventsByThread.thr_B,
+    ];
+    await host.emit("thread.idle", { thread: { id: "thr_B", status: "idle" } });
+    await delay(50);
+    const lateSummaries = host.sentCalls
+      .slice(sendsBeforeLateIdle)
+      .filter((c) => c.threadId === compB);
+    assert.equal(lateSummaries.length, 0, "archived Lead companion must receive zero late summaries");
+
+    // 3. Worker thread and metadata lookup failure reject fail-closed without calling threads.archive
+    const archiveCountBeforeGuards = host.archiveCalls.length;
+    await assert.rejects(() =>
+      rpc.archiveCompanion({ companionThreadId: "thr_worker" }),
+    );
+    await assert.rejects(() =>
+      rpc.archiveCompanion({ companionThreadId: "thr_meta_err" }),
+    );
+    assert.equal(
+      host.archiveCalls.length,
+      archiveCountBeforeGuards,
+      "fail-closed guards must never call threads.archive",
+    );
   } finally {
     await host.cleanup();
   }

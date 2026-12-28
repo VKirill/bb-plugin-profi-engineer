@@ -469,6 +469,18 @@ export const rpcContract = defineRpcContract({
       blockingRuns: z.array(leadBlockingRunSchema).optional(),
     }),
   },
+  archiveCompanion: {
+    input: z.object({
+      companionThreadId: z.string().min(1),
+      leadConflictAction: leadConflictActionSchema.optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      status: z.enum(["archived", "blocked_by_lead"]),
+      companionThreadId: z.string(),
+      blockingRuns: z.array(leadBlockingRunSchema).optional(),
+    }),
+  },
   getContinueOffer: {
     input: getContinueOfferInputSchema,
     output: getContinueOfferOutputSchema,

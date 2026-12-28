@@ -20,6 +20,7 @@ export interface SidebarHeaderBarProps {
   hasMainThread: boolean;
   activeCompanionId: string | null;
   onSelectCompanion: (id: string) => void;
+  onArchiveCompanion?: (id: string) => Promise<void> | void;
   onReset: () => void;
   settingsOpen: boolean;
   onOpenSettings: () => void;
@@ -61,9 +62,9 @@ export function SidebarHeaderBar({
   historyOpen,
   onToggleHistory,
   historyItems,
-  hasMainThread,
   activeCompanionId,
   onSelectCompanion,
+  onArchiveCompanion,
   onReset,
   settingsOpen,
   onOpenSettings,
@@ -75,12 +76,15 @@ export function SidebarHeaderBar({
   progressSlot,
 }: SidebarHeaderBarProps) {
   const [searchQuery, setSearchQuery] = useState("");
+  const [confirmArchiveId, setConfirmArchiveId] = useState<string | null>(null);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const historyAnchorRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!historyOpen) {
       setSearchQuery("");
+      setConfirmArchiveId(null);
       return;
     }
     searchInputRef.current?.focus();
@@ -108,6 +112,17 @@ export function SidebarHeaderBar({
     const filtered = filterGroupedCompanions(historyItems, searchQuery);
     return partitionCompanionGroups(filtered);
   }, [historyItems, searchQuery]);
+
+  const handleConfirmArchive = async (id: string) => {
+    if (!onArchiveCompanion || archivingId) return;
+    setArchivingId(id);
+    try {
+      await onArchiveCompanion(id);
+      setConfirmArchiveId((prev) => (prev === id ? null : prev));
+    } finally {
+      setArchivingId((prev) => (prev === id ? null : prev));
+    }
+  };
 
   return (
     <>
@@ -186,7 +201,7 @@ export function SidebarHeaderBar({
             {historyOpen && (
               <div className="pe-history-menu">
                 <div className="pe-history-head">
-                  <span>{hasMainThread ? tr("historySubthreads") : tr("historyProjectDialogs")}</span>
+                  <span>{tr("historyMenuHeader")}</span>
                   <button
                     type="button"
                     className="pe-link-btn"
@@ -203,7 +218,10 @@ export function SidebarHeaderBar({
                       className="pe-history-search-input"
                       placeholder={tr("historySearchPlaceholder")}
                       value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        setConfirmArchiveId(null);
+                      }}
                     />
                     {searchQuery && (
                       <button
@@ -212,6 +230,7 @@ export function SidebarHeaderBar({
                         aria-label={tr("historySearchClearAria")}
                         onClick={() => {
                           setSearchQuery("");
+                          setConfirmArchiveId(null);
                           searchInputRef.current?.focus();
                         }}
                       >
@@ -250,36 +269,101 @@ export function SidebarHeaderBar({
                             item.legacyLifecycleOwnerId !== "" &&
                             item.legacyLifecycleOwnerId !== currentMainThreadId;
 
+                          const isConfirming = confirmArchiveId === item.id;
+                          const isArchiving = archivingId === item.id;
+
                           return (
-                            <button
+                            <div
                               key={item.id}
-                              type="button"
-                              className={`pe-history-item ${item.id === activeCompanionId ? "active" : ""}`}
-                              onClick={() => onSelectCompanion(item.id)}
+                              className={`pe-history-row ${item.id === activeCompanionId ? "active" : ""} ${isConfirming ? "is-confirming" : ""}`}
                             >
-                              <div className="pe-history-item-top">
-                                <span className="pe-history-title">{item.title}</span>
-                                <span className="pe-history-time">
-                                  {formatShortTime(item.updatedAt ?? item.createdAt, locale)}
-                                </span>
-                              </div>
-                              <div className="pe-history-item-meta">
-                                <span
-                                  className={`pe-history-bound-chip ${isHere ? "is-here" : ""}`}
-                                  title={boundLabel}
-                                >
-                                  {boundLabel}
-                                </span>
-                                {showLegacyBadge && (
-                                  <span
-                                    className="pe-history-legacy-badge"
-                                    title={tr("historyLegacyOwnerHint")}
-                                  >
-                                    ⚠ {tr("historyLegacyOwnerBadge")}
+                              <button
+                                type="button"
+                                className={`pe-history-item ${item.id === activeCompanionId ? "active" : ""}`}
+                                onClick={() => onSelectCompanion(item.id)}
+                              >
+                                <div className="pe-history-item-top">
+                                  <span className="pe-history-title">{item.title}</span>
+                                  <span className="pe-history-time">
+                                    {formatShortTime(item.updatedAt ?? item.createdAt, locale)}
                                   </span>
-                                )}
-                              </div>
-                            </button>
+                                </div>
+                                <div className="pe-history-item-meta">
+                                  <span
+                                    className={`pe-history-bound-chip ${isHere ? "is-here" : ""}`}
+                                    title={boundLabel}
+                                  >
+                                    {boundLabel}
+                                  </span>
+                                  {showLegacyBadge && (
+                                    <span
+                                      className="pe-history-legacy-badge"
+                                      title={tr("historyLegacyOwnerHint")}
+                                    >
+                                      ⚠ {tr("historyLegacyOwnerBadge")}
+                                    </span>
+                                  )}
+                                </div>
+                              </button>
+                              {onArchiveCompanion && (
+                                <button
+                                  type="button"
+                                  className={`pe-history-archive-btn ${isConfirming ? "active" : ""}`}
+                                  title={tr("historyArchiveBtn")}
+                                  aria-label={tr("historyArchiveAria", { title: item.title })}
+                                  aria-expanded={isConfirming}
+                                  disabled={isArchiving}
+                                  onClick={() =>
+                                    setConfirmArchiveId((prev) =>
+                                      prev === item.id ? null : item.id,
+                                    )
+                                  }
+                                >
+                                  <svg
+                                    width="14"
+                                    height="14"
+                                    viewBox="0 0 24 24"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.9"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    aria-hidden="true"
+                                  >
+                                    <rect x="2" y="4" width="20" height="5" rx="1" />
+                                    <path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9" />
+                                    <path d="M10 13h4" />
+                                  </svg>
+                                </button>
+                              )}
+                              {isConfirming && (
+                                <div className="pe-history-archive-confirm" role="group" aria-label={tr("historyArchiveConfirmPrompt")}>
+                                  <span className="pe-history-archive-confirm-text">
+                                    {tr("historyArchiveConfirmPrompt")}
+                                  </span>
+                                  <div className="pe-history-archive-confirm-actions">
+                                    <button
+                                      type="button"
+                                      className="pe-history-archive-confirm-yes"
+                                      disabled={isArchiving}
+                                      onClick={() => void handleConfirmArchive(item.id)}
+                                    >
+                                      {isArchiving
+                                        ? tr("historyArchiveBusy")
+                                        : tr("historyArchiveConfirmYes")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="pe-history-archive-confirm-cancel"
+                                      disabled={isArchiving}
+                                      onClick={() => setConfirmArchiveId(null)}
+                                    >
+                                      {tr("historyArchiveConfirmCancel")}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           );
                         })}
                       </div>

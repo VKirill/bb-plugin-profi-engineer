@@ -2284,6 +2284,9 @@ export default async function plugin(bb: BbPluginApi) {
       return stripUndefined(res);
     },
 
+    archiveCompanion: async (input) =>
+      stripUndefined(await companionLifecycle.archiveCompanion(input)),
+
     getContinueOffer: async ({ scopeKey }) => {
       const offer = await continueOfferRepo.get(scopeKey);
       return { offer: offer ? stripUndefined(offer) : null };

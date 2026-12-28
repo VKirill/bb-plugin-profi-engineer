@@ -2,7 +2,7 @@ import type { LeadBlockingRunSummary } from "../../../client-contract";
 import type { I18nKey } from "../../i18n/index";
 
 export interface LeadConflictBannerProps {
-  action: "select" | "reset";
+  action: "select" | "reset" | "archive";
   runs: readonly LeadBlockingRunSummary[];
   busy?: boolean;
   onWait: () => void;
@@ -71,7 +71,9 @@ export function LeadConflictBanner({
         >
           {action === "reset"
             ? tr("leadConflictStopResetBtn")
-            : tr("leadConflictStopBtn")}
+            : action === "archive"
+              ? tr("leadConflictStopArchiveBtn")
+              : tr("leadConflictStopBtn")}
         </button>
       </div>
     </div>

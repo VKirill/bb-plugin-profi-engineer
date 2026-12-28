@@ -107,6 +107,13 @@ export interface ResetCompanionResult {
   blockingRuns?: LeadBlockingRunSummary[];
 }
 
+export interface ArchiveCompanionResult {
+  ok: boolean;
+  status: "archived" | "blocked_by_lead";
+  companionThreadId: string;
+  blockingRuns?: LeadBlockingRunSummary[];
+}
+
 export interface MainThreadReadResult {
   status: MainThreadContextStatus;
   messages: ExtractedMessage[];

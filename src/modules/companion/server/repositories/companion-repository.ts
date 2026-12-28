@@ -5,7 +5,6 @@ import {
   COMPANION_PREFIX,
   HISTORY_PREFIX,
   MAX_COMPANION_CACHE,
-  MAX_HISTORY_ENTRIES,
   hasCompanionMarker,
   isArchivedThreadRow,
   isProfiThreadRow,
@@ -35,11 +34,19 @@ export interface CompanionRepository {
     mainThreadId?: string | null;
     projectId?: string | null;
   }): Promise<StoredHistoryEntry[]>;
-  listProjectCompanions(opts: { projectId: string }): Promise<CompanionCandidate[]>;
+  listProjectCompanions(opts: {
+    projectId: string;
+    bypassCache?: boolean;
+  }): Promise<CompanionCandidate[]>;
+  invalidateProjectCache(projectId?: string | null): void;
 }
 
 const DEFAULT_COMPANION_TITLE = "🔥 Профи Инженер";
 const METADATA_BATCH_SIZE = 16;
+const METADATA_LIST_CHUNK_SIZE = 200;
+const PAGE_SIZE = 200;
+const MAX_SCAN_PAGES = 100; // up to 20,000 threads safety guard
+const PROJECT_COMPANIONS_CACHE_TTL_MS = 15_000;
 const MAX_FALLBACK_TITLE_LOOKUPS = 20;
 
 function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
@@ -87,6 +94,19 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
   const companionCache = new Map<string, string | null>();
   const ownerCache = new Map<string, CompanionOwnerBinding | null>();
   const lockChains = new Map<string, Promise<void>>();
+  const projectCompanionsCache = new Map<
+    string,
+    { items: CompanionCandidate[]; expiresAt: number }
+  >();
+
+  const invalidateProjectCache = (projectId?: string | null): void => {
+    const clean = asNonEmptyString(projectId);
+    if (clean) {
+      projectCompanionsCache.delete(clean);
+    } else {
+      projectCompanionsCache.clear();
+    }
+  };
 
   const hasCachedCompanionId = (scopeKey: string): boolean => companionCache.has(scopeKey);
 
@@ -309,7 +329,7 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     entry: StoredHistoryEntry,
   ): Promise<void> => {
     const prev = await readHistoryEntries(scopeKey);
-    const next = [entry, ...prev.filter((e) => e.id !== entry.id)].slice(0, MAX_HISTORY_ENTRIES);
+    const next = [entry, ...prev.filter((e) => e.id !== entry.id)];
     await bb.storage.kv.set(`${HISTORY_PREFIX}${scopeKey}`, next);
   };
 
@@ -323,26 +343,33 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     }
 
     const listMetaFn = bb.sdk.threads.experimental_listPluginMetadata;
+    const fallbackIds: string[] = [];
+
     if (typeof listMetaFn === "function") {
-      try {
-        const res = await listMetaFn({ pluginId: bb.pluginId, threadIds });
-        const entries = Array.isArray(res?.threads) ? res.threads : [];
-        for (const item of entries) {
-          if (item && typeof item.threadId === "string") {
-            metadataMap.set(item.threadId, unwrapMetadata(item.metadata));
-            loadedIds.add(item.threadId);
+      for (let i = 0; i < threadIds.length; i += METADATA_LIST_CHUNK_SIZE) {
+        const chunk = threadIds.slice(i, i + METADATA_LIST_CHUNK_SIZE);
+        try {
+          const res = await listMetaFn({ pluginId: bb.pluginId, threadIds: chunk });
+          const entries = Array.isArray(res?.threads) ? res.threads : [];
+          for (const item of entries) {
+            if (item && typeof item.threadId === "string") {
+              metadataMap.set(item.threadId, unwrapMetadata(item.metadata));
+              loadedIds.add(item.threadId);
+            }
           }
+        } catch (err) {
+          bb.log.debug(
+            `[companion.repository] experimental_listPluginMetadata failed for chunk size=${chunk.length}, falling back to batched getPluginMetadata: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          fallbackIds.push(...chunk);
         }
-        return { metadataMap, loadedIds };
-      } catch (err) {
-        bb.log.debug(
-          `[companion.repository] experimental_listPluginMetadata failed, falling back to batched getPluginMetadata: ${err instanceof Error ? err.message : String(err)}`,
-        );
       }
+    } else {
+      fallbackIds.push(...threadIds);
     }
 
-    for (let i = 0; i < threadIds.length; i += METADATA_BATCH_SIZE) {
-      const chunk = threadIds.slice(i, i + METADATA_BATCH_SIZE);
+    for (let i = 0; i < fallbackIds.length; i += METADATA_BATCH_SIZE) {
+      const chunk = fallbackIds.slice(i, i + METADATA_BATCH_SIZE);
       await Promise.all(
         chunk.map(async (threadId) => {
           try {
@@ -362,6 +389,45 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     return { metadataMap, loadedIds };
   };
 
+  const listAllPages = async (
+    query: Omit<Parameters<BbPluginApi["sdk"]["threads"]["list"]>[0], "limit" | "offset">,
+  ): Promise<{ rows: Record<string, unknown>[]; pages: number; totalRows: number }> => {
+    const collected: Record<string, unknown>[] = [];
+    const seenIds = new Set<string>();
+    let offset = 0;
+    let pages = 0;
+    let totalRows = 0;
+
+    for (let page = 0; page < MAX_SCAN_PAGES; page += 1) {
+      const listRes = await bb.sdk.threads.list({
+        ...query,
+        limit: PAGE_SIZE,
+        offset,
+      });
+      const rows = Array.isArray(listRes)
+        ? listRes
+        : ((listRes as unknown as { threads?: unknown[] })?.threads ?? []);
+      pages += 1;
+      totalRows += rows.length;
+      let addedThisPage = 0;
+
+      for (const raw of rows) {
+        if (!raw || typeof raw !== "object") continue;
+        const r = raw as Record<string, unknown>;
+        if (typeof r.id !== "string" || !r.id) continue;
+        if (seenIds.has(r.id)) continue;
+        seenIds.add(r.id);
+        addedThisPage += 1;
+        collected.push(r);
+      }
+
+      if (rows.length < PAGE_SIZE || addedThisPage === 0) break;
+      offset += rows.length;
+    }
+
+    return { rows: collected, pages, totalRows };
+  };
+
   const listSubthreadCompanions = async (opts: {
     mainThreadId?: string | null;
     projectId?: string | null;
@@ -369,14 +435,11 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     try {
       const merged = new Map<string, StoredHistoryEntry>();
       const ambiguous = new Set<string>();
-      const ingest = (listRes: unknown, filterMode: "match-parent" | "root-only" | "all") => {
-        if (!listRes) return;
-        const rows = Array.isArray(listRes)
-          ? listRes
-          : ((listRes as unknown as { threads?: unknown[] }).threads ?? []);
-        for (const raw of rows) {
-          if (!raw || typeof raw !== "object") continue;
-          const r = raw as Record<string, unknown>;
+      const ingestRows = (
+        rows: readonly Record<string, unknown>[],
+        filterMode: "match-parent" | "root-only" | "all",
+      ) => {
+        for (const r of rows) {
           if (!isProfiThreadRow(r) || typeof r.id !== "string") continue;
           if (
             filterMode === "match-parent" &&
@@ -402,28 +465,28 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
 
       if (opts.mainThreadId) {
         const [childrenRes, projectRes] = await Promise.all([
-          bb.sdk.threads.list({
+          listAllPages({
             parentThreadId: opts.mainThreadId,
             includeHidden: true,
-            limit: 200,
+            archived: false,
           }),
           opts.projectId
-            ? bb.sdk.threads.list({
+            ? listAllPages({
                 projectId: opts.projectId,
                 includeHidden: true,
-                limit: 200,
+                archived: false,
               })
             : Promise.resolve(null),
         ]);
-        ingest(childrenRes, "all");
-        ingest(projectRes, "match-parent");
+        ingestRows(childrenRes.rows, "all");
+        if (projectRes) ingestRows(projectRes.rows, "match-parent");
       } else if (opts.projectId) {
-        const projectRes = await bb.sdk.threads.list({
+        const projectRes = await listAllPages({
           projectId: opts.projectId,
           includeHidden: true,
-          limit: 200,
+          archived: false,
         });
-        ingest(projectRes, "root-only");
+        ingestRows(projectRes.rows, "root-only");
       }
 
       const ids = [...ambiguous];
@@ -445,17 +508,24 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
 
   const listProjectCompanions = async (opts: {
     projectId: string;
+    bypassCache?: boolean;
   }): Promise<CompanionCandidate[]> => {
     if (!opts.projectId) return [];
+    const now = Date.now();
+    if (!opts.bypassCache) {
+      const cached = projectCompanionsCache.get(opts.projectId);
+      if (cached && cached.expiresAt > now) {
+        return cached.items.map((item) => ({ ...item }));
+      }
+    }
+
+    const startedAt = Date.now();
     try {
-      const listRes = await bb.sdk.threads.list({
+      const { rows, pages, totalRows } = await listAllPages({
         projectId: opts.projectId,
         includeHidden: true,
-        limit: 200,
+        archived: false,
       });
-      const rows = Array.isArray(listRes)
-        ? listRes
-        : ((listRes as unknown as { threads?: unknown[] })?.threads ?? []);
 
       const leftThreadMap = new Map<
         string,
@@ -463,9 +533,7 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
       >();
       const candidateRows = new Map<string, Record<string, unknown>>();
 
-      for (const raw of rows) {
-        if (!raw || typeof raw !== "object") continue;
-        const r = raw as Record<string, unknown>;
+      for (const r of rows) {
         if (typeof r.id !== "string" || !r.id) continue;
 
         const isHidden = r.visibility === "hidden" || r.hidden === true;
@@ -585,8 +653,13 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
         candidates.push(candidate);
       }
 
+      projectCompanionsCache.set(opts.projectId, {
+        items: candidates.map((item) => ({ ...item })),
+        expiresAt: Date.now() + PROJECT_COMPANIONS_CACHE_TTL_MS,
+      });
+
       bb.log.debug(
-        `[companion.repository] list-project-companions projectId=${opts.projectId} totalRows=${rows.length} companions=${candidates.length}`,
+        `[companion.repository] list-project-companions projectId=${opts.projectId} pages=${pages} totalRows=${totalRows} companions=${candidates.length} durationMs=${Date.now() - startedAt}`,
       );
       return candidates;
     } catch (err) {
@@ -615,5 +688,6 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     recordHistoryEntry,
     listSubthreadCompanions,
     listProjectCompanions,
+    invalidateProjectCache,
   };
 }

@@ -1,5 +1,6 @@
 import type { StandardSchemaV1 } from "@get-bb/plugin-sdk/app";
 import type {
+  ArchiveCompanionResult,
   CompanionHistoryGroup,
   CompanionSummary,
   ContinueOffer,
@@ -28,6 +29,7 @@ export interface SetupOptionsData {
 }
 
 export type {
+  ArchiveCompanionResult,
   CompanionHistoryGroup,
   CompanionSummary,
   ContinueOffer,

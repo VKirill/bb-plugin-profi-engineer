@@ -10,10 +10,13 @@ import {
   PROMPT_AUTOFILL_WORKER_TITLE_PREFIX,
   RUBRIC_SCOUT_TITLE_PREFIX,
   WATCH_WORKER_TITLE_PREFIX,
+  formatRebindPromptBlock,
   isProfiThreadRow,
   isProfiWorkerRow,
+  unwrapMetadata,
   type CompanionRepository,
   type MainThreadReader,
+  type RebindNoticeMetadata,
 } from "../../../companion/index.ts";
 import {
   boundWatchPendingTurns,
@@ -1279,11 +1282,33 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         }
       }
 
+      const compMeta = unwrapMetadata(
+        await bb.sdk.threads
+          .getPluginMetadata({ pluginId: bb.pluginId, threadId: targetCompanionId })
+          .catch(() => ({})),
+      );
+      const pendingRebind = compMeta.rebindNotice as RebindNoticeMetadata | undefined;
+      const rebindNoticeBlock =
+        pendingRebind && typeof pendingRebind === "object" && !pendingRebind.deliveredAt
+          ? formatRebindPromptBlock(pendingRebind)
+          : "";
+      const sendInput = rebindNoticeBlock
+        ? ([
+            {
+              type: "text" as const,
+              text: rebindNoticeBlock,
+              visibility: "agent-only" as const,
+              mentions: [],
+            },
+            ...built.input,
+          ] as Parameters<typeof bb.sdk.threads.send>[0]["input"])
+        : built.input;
+
       let sendRes: Awaited<ReturnType<typeof bb.sdk.threads.send>>;
       try {
         sendRes = await bb.sdk.threads.send({
           threadId: targetCompanionId,
-          input: built.input,
+          input: sendInput,
           originPluginId: bb.pluginId,
           mode: "queue-if-active",
         });
@@ -1306,6 +1331,23 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         }
         scheduleRelayRetry(scopeKey);
         return false;
+      }
+
+      if (rebindNoticeBlock && pendingRebind) {
+        await bb.sdk.threads
+          .updatePluginMetadata({
+            pluginId: bb.pluginId,
+            threadId: targetCompanionId,
+            set: {
+              rebindNotice: JSON.parse(
+                JSON.stringify({ ...pendingRebind, deliveredAt: Date.now() }),
+              ) as unknown as Record<string, never>,
+            },
+          })
+          .catch(() => undefined);
+        bb.log.debug(
+          `[companion.rebind] attached-notice-to-watch-relay companion=${targetCompanionId} scope=${scopeKey}`,
+        );
       }
 
       if (sendRes.delivery === "queued" && sendRes.queuedMessage?.id) {

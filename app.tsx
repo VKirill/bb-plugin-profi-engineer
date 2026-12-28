@@ -170,6 +170,7 @@ function ProfiEngineerSidebar(props: {
   const [pendingLeadConflict, setPendingLeadConflict] = useState<
     | { action: "select"; targetThreadId: string; runs: LeadBlockingRunSummary[] }
     | { action: "reset"; runs: LeadBlockingRunSummary[] }
+    | { action: "archive"; targetThreadId: string; runs: LeadBlockingRunSummary[] }
     | null
   >(null);
   const [conflictBusy, setConflictBusy] = useState(false);
@@ -580,6 +581,37 @@ function ProfiEngineerSidebar(props: {
     [companionQuery, continueOfferQuery, historyQuery, props.projectId, props.sectionId, rpc, scopeKey],
   );
 
+  const handleArchiveCompanion = useCallback(
+    async (threadId: string, opts?: { leadConflictAction?: "stop-tracking" }) => {
+      setStartError(null);
+      try {
+        const res = await rpc.call("archiveCompanion", {
+          companionThreadId: threadId,
+          ...(opts?.leadConflictAction ? { leadConflictAction: opts.leadConflictAction } : {}),
+        });
+        if (res.status === "blocked_by_lead") {
+          setHistoryOpen(false);
+          setPendingLeadConflict({
+            action: "archive",
+            targetThreadId: threadId,
+            runs: res.blockingRuns ?? [],
+          });
+          return;
+        }
+        setPendingLeadConflict(null);
+        if (threadId === companionId) {
+          writeCachedCompanion(scopeKey, null);
+          setLocalOverride({ scopeKey, threadId: null });
+        }
+        void historyQuery.refetch();
+        void companionQuery.refetch();
+      } catch (err) {
+        setStartError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [companionId, companionQuery, historyQuery, rpc, scopeKey],
+  );
+
   const handleAcceptContinueOffer = useCallback(async () => {
     if (!continueOffer || offerBusy) return;
     setOfferBusy(true);
@@ -609,6 +641,10 @@ function ProfiEngineerSidebar(props: {
     try {
       if (pendingLeadConflict.action === "reset") {
         await handleReset({ leadConflictAction: "stop-tracking" });
+      } else if (pendingLeadConflict.action === "archive") {
+        await handleArchiveCompanion(pendingLeadConflict.targetThreadId, {
+          leadConflictAction: "stop-tracking",
+        });
       } else {
         await handleSelectCompanion(pendingLeadConflict.targetThreadId, {
           leadConflictAction: "stop-tracking",
@@ -617,7 +653,7 @@ function ProfiEngineerSidebar(props: {
     } finally {
       setConflictBusy(false);
     }
-  }, [conflictBusy, handleReset, handleSelectCompanion, pendingLeadConflict]);
+  }, [conflictBusy, handleArchiveCompanion, handleReset, handleSelectCompanion, pendingLeadConflict]);
 
   const toLiveComposer = useCallback((): LiveComposerLike | null => {
     const c = mainComposerRef.current;
@@ -817,6 +853,7 @@ function ProfiEngineerSidebar(props: {
         hasMainThread={Boolean(props.mainThreadId)}
         activeCompanionId={companionId}
         onSelectCompanion={(id) => void handleSelectCompanion(id)}
+        onArchiveCompanion={(id) => handleArchiveCompanion(id)}
         onReset={() => void handleReset()}
         settingsOpen={settingsOpen}
         onOpenSettings={() => setSettingsOpen(true)}

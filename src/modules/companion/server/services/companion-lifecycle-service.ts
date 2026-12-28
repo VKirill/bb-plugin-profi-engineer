@@ -10,14 +10,14 @@ import {
   groupAndSortCompanions,
   type CompanionCandidate,
 } from "../../models/history-grouping.ts";
-import { buildAgentRebindNoticeMessage } from "../../models/rebind-notice.ts";
+import { formatRebindPromptBlock } from "../../models/rebind-notice.ts";
 import {
   COMPANION_REBIND_LOG,
-  MAX_HISTORY_ENTRIES,
   extractFirstTextFromInput,
   isArchivedThreadRow,
   isProfiWorkerRow,
   unwrapMetadata,
+  type ArchiveCompanionResult,
   type CompanionScoutLaunchArgs,
   type CompanionSummary,
   type LeadBlockingRunSummary,
@@ -71,6 +71,10 @@ export interface CompanionLifecycleService {
     scopeKey: string;
     leadConflictAction?: LeadConflictAction;
   }): Promise<ResetCompanionResult>;
+  archiveCompanion(input: {
+    companionThreadId: string;
+    leadConflictAction?: LeadConflictAction;
+  }): Promise<ArchiveCompanionResult>;
   onThreadArchivedOrDeleted(threadId: string): Promise<void>;
 }
 
@@ -113,8 +117,6 @@ export function createCompanionLifecycleService(
     checkLeadConflicts,
     stopLeadConflicts,
   } = deps;
-
-  const pendingRebindReceipts = new Map<string, string>();
 
   const safeBeforeDetach = async (
     scopeKey: string,
@@ -163,6 +165,7 @@ export function createCompanionLifecycleService(
             companionRepo.deleteCompanionId(scopeKey),
             companionRepo.deleteCompanionOwner(saved, { cacheNull: true }),
           ]);
+          companionRepo.invalidateProjectCache();
         } else {
           companionRepo.cacheCompanionId(scopeKey, saved);
           return { companionThreadId: saved };
@@ -175,6 +178,7 @@ export function createCompanionLifecycleService(
           companionRepo.deleteCompanionId(scopeKey),
           companionRepo.deleteCompanionOwner(saved, { cacheNull: true }),
         ]);
+        companionRepo.invalidateProjectCache();
       }
     }
 
@@ -298,7 +302,7 @@ export function createCompanionLifecycleService(
       scopeHistoryIds: new Set(scopeHistory.map((e) => e.id)),
     });
 
-    return { items: stripUndefined(grouped.slice(0, MAX_HISTORY_ENTRIES)) };
+    return { items: stripUndefined(grouped) };
   };
 
   const selectCompanion: CompanionLifecycleService["selectCompanion"] = async ({
@@ -437,25 +441,32 @@ export function createCompanionLifecycleService(
         const detachedPrevScope =
           prevScopeKey && prevScopeKey !== scopeKey ? prevScopeKey : null;
 
-        if (detachedPrevScope) {
-          await companionRepo.recordHistoryEntry(detachedPrevScope, {
-            id: companionThreadId,
-            title: companionTitle,
-            createdAt: companionCreatedAt,
-            updatedAt: now,
-            projectId: effectiveProjectId,
-            sectionId: prevOwner?.sectionId ?? asNonEmptyString(threadObj.sectionId),
-          });
-          await companionRepo.deleteCompanionId(detachedPrevScope, { cacheNull: true });
-          await safeBeforeDetach(detachedPrevScope, companionThreadId, {
-            keepPendingTurns: false,
-          });
+        // Snapshot full pre-mutation state for transactional rollback on mid-transfer failure.
+        const prevMetaKeys = [
+          "role",
+          "mainThreadId",
+          "scopeKey",
+          "projectId",
+          "sectionId",
+          "bindingEpoch",
+          "lastMainDraft",
+          "lastMainDraftAt",
+          "rebindNotice",
+        ] as const;
+        const prevMetaSet: Record<string, unknown> = {};
+        const prevMetaRemove: string[] = [];
+        for (const key of prevMetaKeys) {
+          if (metaObj[key] !== undefined) {
+            prevMetaSet[key] = metaObj[key];
+          } else {
+            prevMetaRemove.push(key);
+          }
         }
-
-        if (currentTargetCompId && currentTargetCompId !== companionThreadId) {
-          await companionRepo.deleteCompanionOwner(currentTargetCompId, { cacheNull: true });
-          await safeBeforeDetach(scopeKey, currentTargetCompId, { keepPendingTurns: true });
-        }
+        const prevTargetCompId = currentTargetCompId;
+        const prevTargetCompOwner =
+          prevTargetCompId && prevTargetCompId !== companionThreadId
+            ? await companionRepo.getCompanionOwner(prevTargetCompId)
+            : null;
 
         const metaEpoch =
           typeof metaObj.bindingEpoch === "number" && Number.isFinite(metaObj.bindingEpoch)
@@ -479,21 +490,127 @@ export function createCompanionLifecycleService(
             }
           : undefined;
 
-        await bb.sdk.threads.updatePluginMetadata({
-          pluginId: bb.pluginId,
-          threadId: companionThreadId,
-          set: stripUndefined({
-            role: "profi-companion",
-            mainThreadId: targetMainId,
-            scopeKey,
+        const nextOwner = {
+          companionThreadId,
+          scopeKey,
+          mainThreadId: targetMainId,
+          projectId: effectiveProjectId,
+          sectionId: targetSectionId,
+          bindingEpoch: nextEpoch,
+          updatedAt: now,
+        };
+
+        let metaUpdated = false;
+        let targetBindingUpdated = false;
+        let ownerUpdated = false;
+        let prevScopeDeleted = false;
+        let prevTargetOwnerDeleted = false;
+
+        try {
+          await bb.sdk.threads.updatePluginMetadata({
+            pluginId: bb.pluginId,
+            threadId: companionThreadId,
+            set: stripUndefined({
+              role: "profi-companion",
+              mainThreadId: targetMainId,
+              scopeKey,
+              projectId: effectiveProjectId,
+              sectionId: targetSectionId,
+              bindingEpoch: nextEpoch,
+              lastMainDraft: "",
+              lastMainDraftAt: 0,
+              ...(rebindNotice ? { rebindNotice } : {}),
+            }) as unknown as Record<string, never>,
+          });
+          metaUpdated = true;
+
+          await companionRepo.setCompanionId(scopeKey, companionThreadId);
+          targetBindingUpdated = true;
+
+          await companionRepo.setCompanionOwner(nextOwner);
+          ownerUpdated = true;
+
+          if (detachedPrevScope) {
+            await companionRepo.recordHistoryEntry(detachedPrevScope, {
+              id: companionThreadId,
+              title: companionTitle,
+              createdAt: companionCreatedAt,
+              updatedAt: now,
+              projectId: effectiveProjectId,
+              sectionId: prevOwner?.sectionId ?? asNonEmptyString(threadObj.sectionId),
+            });
+            await companionRepo.deleteCompanionId(detachedPrevScope, { cacheNull: true });
+            prevScopeDeleted = true;
+          }
+
+          if (prevTargetCompId && prevTargetCompId !== companionThreadId) {
+            await companionRepo.deleteCompanionOwner(prevTargetCompId, { cacheNull: true });
+            prevTargetOwnerDeleted = true;
+          }
+
+          await companionRepo.recordHistoryEntry(scopeKey, {
+            id: companionThreadId,
+            title: companionTitle,
+            createdAt: companionCreatedAt,
+            updatedAt: now,
             projectId: effectiveProjectId,
             sectionId: targetSectionId,
-            bindingEpoch: nextEpoch,
-            lastMainDraft: "",
-            lastMainDraftAt: 0,
-            ...(rebindNotice ? { rebindNotice } : {}),
-          }) as unknown as Record<string, never>,
-        });
+          });
+        } catch (err) {
+          if (prevTargetOwnerDeleted && prevTargetCompOwner) {
+            await companionRepo.setCompanionOwner(prevTargetCompOwner).catch(() => undefined);
+          }
+          if (prevScopeDeleted && detachedPrevScope) {
+            await companionRepo
+              .setCompanionId(detachedPrevScope, companionThreadId)
+              .catch(() => undefined);
+          }
+          if (ownerUpdated) {
+            if (prevOwner) {
+              await companionRepo.setCompanionOwner(prevOwner).catch(() => undefined);
+            } else {
+              await companionRepo
+                .deleteCompanionOwner(companionThreadId, { cacheNull: true })
+                .catch(() => undefined);
+            }
+          }
+          if (targetBindingUpdated) {
+            if (prevTargetCompId) {
+              await companionRepo
+                .setCompanionId(scopeKey, prevTargetCompId)
+                .catch(() => undefined);
+            } else {
+              await companionRepo
+                .deleteCompanionId(scopeKey, { cacheNull: true })
+                .catch(() => undefined);
+            }
+          }
+          if (metaUpdated) {
+            await bb.sdk.threads
+              .updatePluginMetadata({
+                pluginId: bb.pluginId,
+                threadId: companionThreadId,
+                ...(Object.keys(prevMetaSet).length > 0
+                  ? { set: stripUndefined(prevMetaSet) as unknown as Record<string, never> }
+                  : {}),
+                ...(prevMetaRemove.length > 0 ? { remove: prevMetaRemove } : {}),
+              })
+              .catch(() => undefined);
+          }
+          companionRepo.invalidateProjectCache(effectiveProjectId);
+          bb.rpc.experimental_invalidate([
+            "companion",
+            `companion:${scopeKey}`,
+            `history:${scopeKey}`,
+            ...(detachedPrevScope
+              ? [`companion:${detachedPrevScope}`, `history:${detachedPrevScope}`]
+              : []),
+          ]);
+          bb.log.warn(
+            `${COMPANION_REBIND_LOG} rollback-restored companion=${companionThreadId} from=${detachedPrevScope ?? "none"} to=${scopeKey} error=${err instanceof Error ? err.message : String(err)}`,
+          );
+          throw err;
+        }
 
         const threadsWithUpdate = bb.sdk.threads as unknown as {
           update?: (args: { threadId: string; sectionId: string | null }) => Promise<unknown>;
@@ -511,70 +628,13 @@ export function createCompanionLifecycleService(
           }
         }
 
-        await Promise.all([
-          companionRepo.setCompanionId(scopeKey, companionThreadId),
-          companionRepo.setCompanionOwner({
-            companionThreadId,
-            scopeKey,
-            mainThreadId: targetMainId,
-            projectId: effectiveProjectId,
-            sectionId: targetSectionId,
-            bindingEpoch: nextEpoch,
-            updatedAt: now,
-          }),
-          companionRepo.recordHistoryEntry(scopeKey, {
-            id: companionThreadId,
-            title: companionTitle,
-            createdAt: companionCreatedAt,
-            updatedAt: now,
-            projectId: effectiveProjectId,
-            sectionId: targetSectionId,
-          }),
-        ]);
-
-        if (rebindNotice) {
-          const priorQueuedId = pendingRebindReceipts.get(companionThreadId);
-          if (priorQueuedId) {
-            pendingRebindReceipts.delete(companionThreadId);
-            await bb.sdk.threads.queuedMessages
-              ?.delete?.({ threadId: companionThreadId, queuedMessageId: priorQueuedId })
-              .catch(() => undefined);
-          }
-
-          try {
-            const prefs = await readPrefs().catch(() => null);
-            const locale = prefs?.uiLocale === "en" ? "en" : "ru";
-            const sent = (await bb.sdk.threads.send({
-              threadId: companionThreadId,
-              input: [
-                {
-                  type: "text",
-                  text: buildAgentRebindNoticeMessage({
-                    toScopeKey: scopeKey,
-                    toMainThreadId: targetMainId,
-                    toMainTitle: targetSummary?.title ?? null,
-                    locale,
-                  }),
-                  visibility: "agent-only",
-                  mentions: [],
-                },
-              ],
-              mode: "queue-if-active",
-              originPluginId: bb.pluginId,
-            })) as { delivery?: string; queuedMessage?: { id?: string } } | undefined;
-
-            if (
-              sent?.delivery === "queued" &&
-              typeof sent.queuedMessage?.id === "string" &&
-              sent.queuedMessage.id
-            ) {
-              pendingRebindReceipts.set(companionThreadId, sent.queuedMessage.id);
-            }
-          } catch (err) {
-            bb.log.warn(
-              `${COMPANION_REBIND_LOG} rebind-notice-send-failed companion=${companionThreadId}: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
+        if (detachedPrevScope) {
+          await safeBeforeDetach(detachedPrevScope, companionThreadId, {
+            keepPendingTurns: false,
+          });
+        }
+        if (prevTargetCompId && prevTargetCompId !== companionThreadId) {
+          await safeBeforeDetach(scopeKey, prevTargetCompId, { keepPendingTurns: true });
         }
 
         const companionBusy =
@@ -591,6 +651,7 @@ export function createCompanionLifecycleService(
         );
 
         await safeAfterAttach(scopeKey, companionThreadId);
+        companionRepo.invalidateProjectCache(effectiveProjectId);
 
         bb.rpc.experimental_invalidate([
           "companion",
@@ -713,17 +774,51 @@ export function createCompanionLifecycleService(
             .catch(() => undefined);
         }
 
-        const nextInput = composerRequest?.input
+        const baseInput = composerRequest?.input
           ? (composerRequest.input as Parameters<typeof bb.sdk.threads.send>[0]["input"])
           : prompt
             ? [{ type: "text" as const, text: `${personaPrefix}${prompt}`, mentions: [] }]
             : null;
+        const rebindNotice = existingMeta.rebindNotice as RebindNoticeMetadata | undefined;
+        const rebindNoticeBlock =
+          rebindNotice && typeof rebindNotice === "object" && !rebindNotice.deliveredAt
+            ? formatRebindPromptBlock(rebindNotice)
+            : "";
+        const nextInput =
+          baseInput && rebindNoticeBlock
+            ? ([
+                {
+                  type: "text" as const,
+                  text: rebindNoticeBlock,
+                  visibility: "agent-only" as const,
+                  mentions: [],
+                },
+                ...baseInput,
+              ] as Parameters<typeof bb.sdk.threads.send>[0]["input"])
+            : baseInput;
         if (nextInput) {
           await bb.sdk.threads.send({
             threadId: existingId,
             input: nextInput,
             mode: "auto",
           });
+          if (rebindNoticeBlock && rebindNotice) {
+            await bb.sdk.threads
+              .updatePluginMetadata({
+                pluginId: bb.pluginId,
+                threadId: existingId,
+                set: {
+                  rebindNotice: stripUndefined({
+                    ...rebindNotice,
+                    deliveredAt: Date.now(),
+                  }) as unknown as Record<string, never>,
+                },
+              })
+              .catch(() => undefined);
+            bb.log.debug(
+              `${COMPANION_REBIND_LOG} attached-notice-to-next-turn companion=${existingId} scope=${scopeKey}`,
+            );
+          }
         }
         companionRepo.cacheCompanionId(scopeKey, existingId);
         bb.log.debug(
@@ -853,6 +948,7 @@ export function createCompanionLifecycleService(
     ]);
 
     await safeAfterAttach(scopeKey, newId);
+    companionRepo.invalidateProjectCache(resolvedProjectId);
 
     bb.rpc.experimental_invalidate(["companion", `companion:${scopeKey}`, `history:${scopeKey}`]);
     bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: newId });
@@ -910,16 +1006,148 @@ export function createCompanionLifecycleService(
       }
 
       const prevCompId = await companionRepo.getCompanionId(scopeKey);
+      const prevOwner = prevCompId
+        ? await companionRepo.getCompanionOwner(prevCompId)
+        : null;
       await companionRepo.deleteCompanionId(scopeKey, { cacheNull: true });
       if (prevCompId) {
         await companionRepo.deleteCompanionOwner(prevCompId, { cacheNull: true });
         await safeBeforeDetach(scopeKey, prevCompId, { keepPendingTurns: false });
       }
+      companionRepo.invalidateProjectCache(
+        prevOwner?.projectId ?? parseScopeProjectId(scopeKey),
+      );
       bb.rpc.experimental_invalidate(["companion", `companion:${scopeKey}`, `history:${scopeKey}`]);
       bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: null });
       bb.log.info(`[companion.lifecycle] Reset companion for scope=${scopeKey}`);
       return { ok: true, status: "reset" as const };
     });
+  };
+
+  const archiveCompanion: CompanionLifecycleService["archiveCompanion"] = async ({
+    companionThreadId,
+    leadConflictAction,
+  }) => {
+    const initialOwner = await companionRepo.getCompanionOwner(companionThreadId);
+    let lockedScope = initialOwner?.scopeKey ?? null;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const lockKeys = [
+        `companion:${companionThreadId}`,
+        ...(lockedScope ? [`scope:${lockedScope}`] : []),
+      ];
+
+      const outcome = await companionRepo.withRebindLock<
+        { retry: true; nextScope: string } | { retry: false; result: ArchiveCompanionResult }
+      >(lockKeys, async () => {
+        const [threadRaw, metaRaw] = await Promise.all([
+          bb.sdk.threads.get({ threadId: companionThreadId }),
+          bb.sdk.threads.getPluginMetadata({
+            pluginId: bb.pluginId,
+            threadId: companionThreadId,
+          }),
+        ]);
+        const threadObj = (
+          threadRaw && typeof threadRaw === "object" ? threadRaw : {}
+        ) as Record<string, unknown>;
+        const metaObj = unwrapMetadata(metaRaw);
+
+        if (isProfiWorkerRow(threadObj, metaObj)) {
+          bb.log.warn(
+            `[companion.lifecycle] archive rejected worker thread=${companionThreadId}`,
+          );
+          throw new Error("A service thread cannot be archived as a companion.");
+        }
+
+        const owner = await companionRepo.getCompanionOwner(companionThreadId);
+        if (owner?.scopeKey && owner.scopeKey !== lockedScope && attempt === 0) {
+          return { retry: true, nextScope: owner.scopeKey };
+        }
+
+        if (owner?.scopeKey && checkLeadConflicts) {
+          const blockingRuns = await checkLeadConflicts([owner.scopeKey]);
+          if (blockingRuns.length > 0) {
+            if (leadConflictAction !== "stop-tracking") {
+              bb.log.info(
+                `[companion.lifecycle] archive blocked-by-lead companion=${companionThreadId} scope=${owner.scopeKey} runs=${blockingRuns.length}`,
+              );
+              return {
+                retry: false,
+                result: stripUndefined({
+                  ok: false,
+                  status: "blocked_by_lead" as const,
+                  companionThreadId,
+                  blockingRuns,
+                }),
+              };
+            }
+            await stopLeadConflicts?.([owner.scopeKey]);
+            bb.log.info(
+              `[companion.lifecycle] archive stopped-lead-conflicts companion=${companionThreadId} scope=${owner.scopeKey} runs=${blockingRuns.length}`,
+            );
+          }
+        }
+
+        await bb.sdk.threads.archive({ threadId: companionThreadId });
+
+        let detachedScope: string | null = null;
+        if (owner?.scopeKey) {
+          const currentActive = await companionRepo.getCompanionId(owner.scopeKey);
+          if (currentActive === companionThreadId) {
+            await companionRepo.deleteCompanionId(owner.scopeKey, { cacheNull: true });
+            detachedScope = owner.scopeKey;
+          }
+        }
+        await companionRepo.deleteCompanionOwner(companionThreadId, { cacheNull: true });
+        if (owner?.scopeKey) {
+          await safeBeforeDetach(owner.scopeKey, companionThreadId, {
+            keepPendingTurns: false,
+          });
+        }
+
+        const projectId =
+          owner?.projectId ??
+          asNonEmptyString(threadObj.projectId) ??
+          asNonEmptyString(metaObj.projectId);
+        companionRepo.invalidateProjectCache(projectId);
+
+        bb.rpc.experimental_invalidate([
+          "companion",
+          ...(owner?.scopeKey
+            ? [`companion:${owner.scopeKey}`, `history:${owner.scopeKey}`]
+            : []),
+        ]);
+        if (detachedScope) {
+          bb.realtime.publish(COMPANION_CHANGED_EVENT, {
+            scopeKey: detachedScope,
+            companionThreadId: null,
+          });
+        }
+
+        bb.log.info(
+          `[companion.lifecycle] archived companion=${companionThreadId} detachedScope=${detachedScope ?? owner?.scopeKey ?? "none"}`,
+        );
+
+        return {
+          retry: false,
+          result: {
+            ok: true,
+            status: "archived" as const,
+            companionThreadId,
+          },
+        };
+      });
+
+      if (outcome.retry) {
+        lockedScope = outcome.nextScope;
+        continue;
+      }
+      return outcome.result;
+    }
+
+    throw new Error(
+      `Failed to acquire consistent archive locks for companion ${companionThreadId}.`,
+    );
   };
 
   const onThreadArchivedOrDeleted: CompanionLifecycleService["onThreadArchivedOrDeleted"] = async (
@@ -932,10 +1160,12 @@ export function createCompanionLifecycleService(
     await companionRepo.withRebindLock([`scope:${leftScopeKey}`], async () => {
       const compId = await companionRepo.getCompanionId(leftScopeKey);
       if (!compId) return;
+      const compOwner = await companionRepo.getCompanionOwner(compId);
 
       await companionRepo.deleteCompanionId(leftScopeKey, { cacheNull: true });
       await companionRepo.deleteCompanionOwner(compId, { cacheNull: true });
       await safeBeforeDetach(leftScopeKey, compId, { keepPendingTurns: false });
+      companionRepo.invalidateProjectCache(compOwner?.projectId);
       bb.rpc.experimental_invalidate([
         "companion",
         `companion:${leftScopeKey}`,
@@ -959,15 +1189,14 @@ export function createCompanionLifecycleService(
           const ownerScope = currentOwner?.scopeKey ?? owner.scopeKey;
           const currentActive = await companionRepo.getCompanionId(ownerScope);
           if (!currentOwner && currentActive !== cleanId) {
-            pendingRebindReceipts.delete(cleanId);
             return;
           }
           if (currentActive === cleanId) {
             await companionRepo.deleteCompanionId(ownerScope, { cacheNull: true });
           }
           await companionRepo.deleteCompanionOwner(cleanId, { cacheNull: true });
-          pendingRebindReceipts.delete(cleanId);
           await safeBeforeDetach(ownerScope, cleanId, { keepPendingTurns: false });
+          companionRepo.invalidateProjectCache(currentOwner?.projectId ?? owner.projectId);
           bb.rpc.experimental_invalidate([
             "companion",
             `companion:${ownerScope}`,
@@ -982,6 +1211,8 @@ export function createCompanionLifecycleService(
           );
         },
       );
+    } else {
+      companionRepo.invalidateProjectCache();
     }
   };
 
@@ -991,6 +1222,7 @@ export function createCompanionLifecycleService(
     selectCompanion,
     startCompanion,
     resetCompanion,
+    archiveCompanion,
     onThreadArchivedOrDeleted,
   };
 }
