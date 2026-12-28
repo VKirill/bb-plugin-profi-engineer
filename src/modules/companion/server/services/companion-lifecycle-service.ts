@@ -290,8 +290,14 @@ function isThreadMissingOrClosedError(err: unknown): boolean {
       }
     }
 
-    companionRepo.cacheCompanionId(scopeKey, null);
-    return { companionThreadId: null };
+    return companionRepo.withRebindLock([`scope:${scopeKey}`], async () => {
+      const latest = await companionRepo.getCompanionId(scopeKey);
+      if (latest) {
+        return { companionThreadId: latest };
+      }
+      companionRepo.cacheCompanionId(scopeKey, null);
+      return { companionThreadId: null };
+    });
   };
 
   const listCompanions: CompanionLifecycleService["listCompanions"] = async ({
@@ -1047,33 +1053,31 @@ function isThreadMissingOrClosedError(err: unknown): boolean {
           }
         }
 
-        if (currentActiveId && currentOwnedByThisScope) {
-          if (checkLeadConflicts) {
-            const blockingRuns = await checkLeadConflicts([scopeKey]);
-            if (blockingRuns.length > 0) {
-              if (leadConflictAction !== "stop-tracking") {
-                bb.log.info(
-                  `[companion.lifecycle] replacement start blocked-by-lead scope=${scopeKey} runs=${blockingRuns.length}`,
-                );
-                return {
-                  retry: false,
-                  result: stripUndefined({
-                    companionThreadId: null,
-                    status: "blocked_by_lead" as const,
-                    blockingRuns,
-                  }),
-                  scout: null,
-                };
-              }
-              await stopLeadConflicts?.([scopeKey]);
+        if (checkLeadConflicts) {
+          const blockingRuns = await checkLeadConflicts([scopeKey]);
+          if (blockingRuns.length > 0) {
+            if (leadConflictAction !== "stop-tracking") {
               bb.log.info(
-                `[companion.lifecycle] replacement start stopped-lead-conflicts scope=${scopeKey} runs=${blockingRuns.length}`,
+                `[companion.lifecycle] replacement start blocked-by-lead scope=${scopeKey} runs=${blockingRuns.length}`,
               );
+              return {
+                retry: false,
+                result: stripUndefined({
+                  companionThreadId: null,
+                  status: "blocked_by_lead" as const,
+                  blockingRuns,
+                }),
+                scout: null,
+              };
             }
+            await stopLeadConflicts?.([scopeKey]);
+            bb.log.info(
+              `[companion.lifecycle] replacement start stopped-lead-conflicts scope=${scopeKey} runs=${blockingRuns.length}`,
+            );
           }
-          if (onBeforeDetachScope) {
-            await onBeforeDetachScope(scopeKey, currentActiveId, { keepPendingTurns: true });
-          }
+        }
+        if (currentActiveId && currentOwnedByThisScope && onBeforeDetachScope) {
+          await onBeforeDetachScope(scopeKey, currentActiveId, { keepPendingTurns: true });
         }
 
         const firstText = prompt ?? extractFirstTextFromInput(composerRequest?.input);

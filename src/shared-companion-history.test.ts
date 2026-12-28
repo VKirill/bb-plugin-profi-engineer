@@ -3655,3 +3655,250 @@ test("Test 28: normal startCompanion never silently replaces a live companion on
     await host.cleanup();
   }
 });
+
+// ── Test 29: negative-cache-race in getCompanion ─────────────────────────────
+
+test("Test 29: slow cold getCompanion(A) finishing after concurrent startCompanion(A) never poisons cache with null or causes duplicate spawn", async () => {
+  let pauseList = false;
+  let listEntered: () => void = () => undefined;
+  const listEnteredPromise = new Promise<void>((resolve) => {
+    listEntered = resolve;
+  });
+  let releaseList: () => void = () => undefined;
+  const listReleasePromise = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+  });
+
+  const origList = host.bb.sdk.threads.list;
+  host.bb.sdk.threads.list = async (args) => {
+    if (pauseList && (args as { parentThreadId?: string })?.parentThreadId === "thr_A") {
+      pauseList = false;
+      listEntered();
+      await listReleasePromise;
+      return [];
+    }
+    return origList(args);
+  };
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    pauseList = true;
+    const pendingGet = rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    }) as Promise<{ companionThreadId: string | null }>;
+    await listEnteredPromise;
+
+    const started = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "First message",
+    })) as StartCompanionResult;
+    assert.ok(started.companionThreadId);
+
+    releaseList();
+    const oldRead = await pendingGet;
+    assert.equal(
+      oldRead.companionThreadId,
+      started.companionThreadId,
+      "Completing getCompanion must observe newly bound companion instead of caching null",
+    );
+
+    const nextRead = (await rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    })) as { companionThreadId: string | null };
+    assert.equal(nextRead.companionThreadId, started.companionThreadId);
+
+    const followup = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Follow-up",
+    })) as StartCompanionResult;
+    assert.equal(followup.companionThreadId, started.companionThreadId);
+    assert.equal(host.spawnCalls.length, 1, "Must NOT spawn a duplicate companion");
+  } finally {
+    releaseList();
+    await host.cleanup();
+  }
+});
+
+// ── Test 30: stale-owner-cache-after-select ──────────────────────────────────
+
+test("Test 30: cold legacy owner hydration racing selectCompanion(B, X) never poisons ownerCache with stale scope A", async () => {
+  let pauseHydrationMeta = false;
+  let hydrationStarted: () => void = () => undefined;
+  const hydrationStartedPromise = new Promise<void>((resolve) => {
+    hydrationStarted = resolve;
+  });
+  let releaseHydration: () => void = () => undefined;
+  const hydrationReleasePromise = new Promise<void>((resolve) => {
+    releaseHydration = resolve;
+  });
+
+  const host = createSharedHistoryHost({
+    kv: new Map<string, unknown>([["companion:thread:thr_A", "thr_X"]]),
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_X: {
+        id: "thr_X",
+        title: "Legacy Profi X",
+        projectId: "proj_1",
+        sectionId: "sec_1",
+        visibility: "hidden",
+        originPluginId: "profi-engineer",
+        status: "idle",
+      },
+    },
+    metadata: {
+      thr_X: {
+        role: "profi-companion",
+        scopeKey: "thread:thr_A",
+        mainThreadId: "thr_A",
+        projectId: "proj_1",
+        sectionId: "sec_1",
+      },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "SECRET_OLD_A_MSG", assistant: "Old A reply" }], 10),
+      thr_B: makeTurnEvents([{ user: "FRESH_NEW_B_MSG", assistant: "New B reply" }], 10),
+    },
+  });
+
+  const origGetMeta = host.bb.sdk.threads.getPluginMetadata;
+  let getMetaCallCount = 0;
+  host.bb.sdk.threads.getPluginMetadata = async (args: { pluginId: string; threadId: string }) => {
+    getMetaCallCount += 1;
+    // Pause the 2nd getPluginMetadata call on thr_X (the one from profi_read_main_thread -> getCompanionOwner)
+    if (pauseHydrationMeta && args.threadId === "thr_X" && getMetaCallCount === 2) {
+      pauseHydrationMeta = false;
+      hydrationStarted();
+      await hydrationReleasePromise;
+    }
+    return origGetMeta(args);
+  };
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+    const readTool = host.getTool("profi_read_main_thread");
+    assert.ok(readTool);
+
+    // Start profi_read_main_thread (which triggers cold legacy owner hydration for thr_X) and pause it mid-hydration
+    pauseHydrationMeta = true;
+    const staleToolPromise = readTool.execute({ limit: 4 }, { threadId: "thr_X" });
+    await hydrationStartedPromise;
+
+    // Concurrently move thr_X to B via selectCompanion
+    const moved = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: "thr_X",
+    })) as SelectCompanionResult;
+    assert.equal(moved.status, "selected");
+
+    // Release the stale hydration read -> must NOT overwrite ownerCache with stale scope A!
+    releaseHydration();
+    await staleToolPromise;
+
+    // Subsequent profi_read_main_thread MUST read B (NOT old A)!
+    const freshOut = await readTool.execute({ limit: 4 }, { threadId: "thr_X" });
+    const text = freshOut.content[0]?.text ?? "";
+    assert.match(text, /FRESH_NEW_B_MSG/, "profi_read_main_thread must read new target thread B");
+    assert.doesNotMatch(text, /SECRET_OLD_A_MSG/, "profi_read_main_thread must NEVER read old thread A after rebind");
+  } finally {
+    releaseHydration();
+    await host.cleanup();
+  }
+});
+
+// ── Test 31: lead-recovery-after-get ─────────────────────────────────────────
+
+test("Test 31: startCompanion still blocks on active Lead run even after getCompanion cleared an archived companion binding", async () => {
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init on A",
+    })) as { companionThreadId: string };
+
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "lead", mainThreadId: "thr_A" });
+    const proposeTool = host.getTool("profi_propose_launch");
+    assert.ok(proposeTool);
+    const propRes = await proposeTool.execute(
+      { route: "left-thread", stage: "implement", reason: "Active Lead step", prompt: "Implement" },
+      { threadId: compX },
+    );
+    const cardId = extractCardId(propRes);
+    const cardData = (await rpc.getCard({ cardId })) as { card: ProfiCardPayload };
+    await rpc.confirmCopilotProposal({
+      scopeKey: "thread:thr_A",
+      proposalId: cardData.card.proposal!.proposalId,
+    });
+
+    // Archive compX externally, then call getCompanion(A) which clears companion:A to null
+    host.threads[compX].archivedAt = Date.now();
+    host.threads[compX].status = "archived";
+    // Simulate cold lookup via fresh plugin reload over same KV
+    const host2 = createSharedHistoryHost({
+      kv: host.kv,
+      threads: host.threads,
+      metadata: host.metadata,
+    });
+    try {
+      await plugin(host2.bb);
+      const rpc2 = host2.getRpc();
+      const cleared = (await rpc2.getCompanion({
+        scopeKey: "thread:thr_A",
+        mainThreadId: "thr_A",
+      })) as { companionThreadId: string | null };
+      assert.equal(cleared.companionThreadId, null);
+
+      // Now startCompanion(A) MUST STILL return blocked_by_lead without spawning!
+      const spawnsBefore = host2.spawnCalls.length;
+      const blocked = (await rpc2.startCompanion({
+        scopeKey: "thread:thr_A",
+        mainThreadId: "thr_A",
+        projectId: "proj_1",
+        prompt: "Start after archived companion cleared by getCompanion",
+      })) as StartCompanionResult;
+      assert.equal(blocked.status, "blocked_by_lead");
+      assert.equal(blocked.companionThreadId, null);
+      assert.equal(host2.spawnCalls.length, spawnsBefore);
+
+      // Confirming stop-tracking succeeds cleanly
+      const allowed = (await rpc2.startCompanion({
+        scopeKey: "thread:thr_A",
+        mainThreadId: "thr_A",
+        projectId: "proj_1",
+        prompt: "Confirmed replacement",
+        leadConflictAction: "stop-tracking",
+      })) as StartCompanionResult;
+      assert.ok(allowed.companionThreadId);
+    } finally {
+      await host2.cleanup();
+    }
+  } finally {
+    await host.cleanup();
+  }
+});

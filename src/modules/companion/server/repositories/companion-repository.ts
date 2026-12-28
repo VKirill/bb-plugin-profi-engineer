@@ -93,6 +93,7 @@ function normalizeOwnerBinding(
 export function createCompanionRepository(bb: BbPluginApi): CompanionRepository {
   const companionCache = new Map<string, string | null>();
   const ownerCache = new Map<string, CompanionOwnerBinding | null>();
+  let ownerWriteGen = 0;
   const lockChains = new Map<string, Promise<void>>();
   const projectCompanionsCache = new Map<
     string,
@@ -166,25 +167,33 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
   const hydrateLegacyOwnerFromMetadata = async (
     companionThreadId: string,
     meta: Record<string, unknown>,
-    threadRow?: Record<string, unknown> | null,
+    threadRow: Record<string, unknown> | null | undefined,
+    startGen: number,
   ): Promise<CompanionOwnerBinding | null> => {
+    const commitIfFresh = (
+      val: CompanionOwnerBinding | null,
+    ): CompanionOwnerBinding | null => {
+      if (ownerWriteGen !== startGen) {
+        return ownerCache.has(companionThreadId) ? (ownerCache.get(companionThreadId) ?? null) : null;
+      }
+      setBoundedEntry(ownerCache, companionThreadId, val, MAX_COMPANION_CACHE);
+      return val;
+    };
+
     if (isProfiWorkerRow({ pluginMetadata: meta }, meta)) {
-      setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
-      return null;
+      return commitIfFresh(null);
     }
 
     const fallbackMainId = asNonEmptyString(meta.mainThreadId);
     const scopeKey =
       asNonEmptyString(meta.scopeKey) ?? (fallbackMainId ? `thread:${fallbackMainId}` : null);
     if (!scopeKey) {
-      setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
-      return null;
+      return commitIfFresh(null);
     }
 
     const forwardId = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
     if (forwardId !== companionThreadId) {
-      setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
-      return null;
+      return commitIfFresh(null);
     }
 
     const binding: CompanionOwnerBinding = {
@@ -197,6 +206,9 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
       bindingEpoch: asPositiveEpoch(meta.bindingEpoch, 1),
       updatedAt: Date.now(),
     };
+    if (ownerWriteGen !== startGen) {
+      return ownerCache.has(companionThreadId) ? (ownerCache.get(companionThreadId) ?? null) : null;
+    }
     setBoundedEntry(ownerCache, companionThreadId, binding, MAX_COMPANION_CACHE);
     bb.log.debug(
       `[companion.repository] hydrated-legacy-owner companion=${companionThreadId} scope=${scopeKey}`,
@@ -212,9 +224,19 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
       return ownerCache.get(companionThreadId) ?? null;
     }
 
+    const startGen = ownerWriteGen;
     const saved = await bb.storage.kv.get<CompanionOwnerBinding>(
       `${COMPANION_OWNER_PREFIX}${companionThreadId}`,
     );
+    if (ownerWriteGen !== startGen) {
+      if (ownerCache.has(companionThreadId)) {
+        return ownerCache.get(companionThreadId) ?? null;
+      }
+      const fresh = await bb.storage.kv.get<CompanionOwnerBinding>(
+        `${COMPANION_OWNER_PREFIX}${companionThreadId}`,
+      );
+      return normalizeOwnerBinding(fresh, companionThreadId);
+    }
     const normalized = normalizeOwnerBinding(saved, companionThreadId);
     if (normalized) {
       setBoundedEntry(ownerCache, companionThreadId, normalized, MAX_COMPANION_CACHE);
@@ -227,12 +249,21 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
         bb.sdk.threads.getPluginMetadata({ pluginId: bb.pluginId, threadId: companionThreadId }),
         bb.sdk.threads.get({ threadId: companionThreadId }).catch(() => null),
       ]);
+      if (ownerWriteGen !== startGen) {
+        if (ownerCache.has(companionThreadId)) {
+          return ownerCache.get(companionThreadId) ?? null;
+        }
+        const fresh = await bb.storage.kv.get<CompanionOwnerBinding>(
+          `${COMPANION_OWNER_PREFIX}${companionThreadId}`,
+        );
+        return normalizeOwnerBinding(fresh, companionThreadId);
+      }
       const meta = unwrapMetadata(rawMeta);
       const threadRow =
         rawThread && typeof rawThread === "object"
           ? (rawThread as unknown as Record<string, unknown>)
           : null;
-      return await hydrateLegacyOwnerFromMetadata(companionThreadId, meta, threadRow);
+      return await hydrateLegacyOwnerFromMetadata(companionThreadId, meta, threadRow, startGen);
     } catch (err) {
       bb.log.debug(
         `[companion.repository] legacy-owner-hydration-failed companion=${companionThreadId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -254,7 +285,9 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
           ? binding.updatedAt
           : Date.now(),
     };
+    ownerWriteGen += 1;
     await bb.storage.kv.set(`${COMPANION_OWNER_PREFIX}${normalized.companionThreadId}`, normalized);
+    ownerWriteGen += 1;
     setBoundedEntry(ownerCache, normalized.companionThreadId, normalized, MAX_COMPANION_CACHE);
   };
 
@@ -262,7 +295,9 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     companionThreadId: string,
     opts?: { cacheNull?: boolean },
   ): Promise<void> => {
+    ownerWriteGen += 1;
     await bb.storage.kv.delete(`${COMPANION_OWNER_PREFIX}${companionThreadId}`);
+    ownerWriteGen += 1;
     if (opts?.cacheNull) {
       setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
     } else {
@@ -607,7 +642,7 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
           if (owner) {
             setBoundedEntry(ownerCache, id, owner, MAX_COMPANION_CACHE);
           } else if (meta) {
-            owner = await hydrateLegacyOwnerFromMetadata(id, meta, r);
+            owner = await hydrateLegacyOwnerFromMetadata(id, meta, r, ownerWriteGen);
           }
         }
 

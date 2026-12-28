@@ -85,7 +85,7 @@ Server and pure shared files use explicit `.ts` extensions on relative imports (
 
 ```sh
 npm run typecheck    # tsc --noEmit
-npm test             # node --experimental-strip-types --test src/*.test.ts (256 tests across 7 files: 30 profi + 165 copilot + 10 prompts-autofill + 1 prompts-markdown + 18 watch-relay + 4 glossary-db + 28 shared-companion-history)
+npm test             # node --experimental-strip-types --test src/*.test.ts (259 tests across 7 files: 30 profi + 165 copilot + 10 prompts-autofill + 1 prompts-markdown + 18 watch-relay + 4 glossary-db + 31 shared-companion-history)
 npm run build        # npm run typecheck && npm test && bb plugin build .
 ```
 
