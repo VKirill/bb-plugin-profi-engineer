@@ -18,7 +18,20 @@ interface CopilotModeServiceDeps {
   getPrefs: () => Promise<Pick<ProfiPrefs, "uiLocale">>;
 }
 
-export function createCopilotModeService(deps: CopilotModeServiceDeps) {
+export interface CopilotModeService {
+  setMode: (input: {
+    scopeKey: string;
+    mode: CopilotMode;
+    mainThreadId?: string;
+  }) => Promise<CopilotState>;
+  onQueueEntrySettled: (threadId: string, queuedMessageId: string) => void;
+  syncLeadModeToAttachedCompanion: (
+    scopeKey: string,
+    companionThreadId: string,
+  ) => Promise<void>;
+}
+
+export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotModeService {
   const { bb, copilotRepo, companionRepo, watchObserver, leadOrchestrator, getPrefs } = deps;
   const modePushEpochs = new Map<string, number>();
   const pending = new Set<ActivationReceipt>();
@@ -329,5 +342,118 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps) {
     return nextState;
   };
 
-  return { setMode, onQueueEntrySettled };
+  const syncLeadModeToAttachedCompanion = async (
+    scopeKey: string,
+    companionThreadId: string,
+  ): Promise<void> => {
+    if (!scopeKey || !companionThreadId) return;
+    const startEpoch = modePushEpochs.get(scopeKey);
+    const state = await leadOrchestrator.getStateWithAvailability(scopeKey);
+    if (state.mode !== "lead") return;
+    if (modePushEpochs.get(scopeKey) !== startEpoch) return;
+
+    try {
+      const threadRow = (await bb.sdk.threads.get({
+        threadId: companionThreadId,
+      })) as unknown as Record<string, unknown> | null;
+      if (
+        !threadRow ||
+        threadRow.archivedAt != null ||
+        threadRow.deletedAt != null ||
+        threadRow.status === "archived" ||
+        threadRow.status === "deleted"
+      ) {
+        return;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/not\s*found|does not exist|deleted|archived/i.test(msg)) {
+        bb.log.warn(
+          `[copilot.mode] lead-sync-lookup-failed scope=${scopeKey} companion=${companionThreadId}`,
+        );
+      }
+      return;
+    }
+
+    if (modePushEpochs.get(scopeKey) !== startEpoch) return;
+    await restore();
+    const prefs = await getPrefs();
+    if (modePushEpochs.get(scopeKey) !== startEpoch) return;
+
+    const latestState = await copilotRepo.getState(scopeKey);
+    if (latestState.mode !== "lead") return;
+
+    const locale: "en" | "ru" = prefs.uiLocale === "en" ? "en" : "ru";
+    const cycle = latestState.leadCycle ?? state.leadCycle;
+    const text = buildLiveLeadActivationMessage({
+      currentStage: cycle?.currentStage ?? "explore",
+      completedStages: cycle?.completedStages ?? [],
+      aifChatAvailable: Boolean(state.aifChatAvailable),
+      locale,
+    });
+
+    let sent: Awaited<ReturnType<typeof bb.sdk.threads.send>>;
+    try {
+      sent = await bb.sdk.threads.send({
+        threadId: companionThreadId,
+        input: [{ type: "text", text, mentions: [] }],
+        mode: "queue-if-active",
+      });
+    } catch {
+      bb.log.warn(
+        `[copilot.mode] lead-sync-send-failed scope=${scopeKey} companion=${companionThreadId}`,
+      );
+      return;
+    }
+
+    if (!sent || !(sent as { ok?: boolean }).ok) {
+      bb.log.warn(
+        `[copilot.mode] lead-sync-send-rejected scope=${scopeKey} companion=${companionThreadId}`,
+      );
+      return;
+    }
+
+    const queuedId =
+      sent.delivery === "queued" && sent.queuedMessage?.id
+        ? sent.queuedMessage.id
+        : null;
+
+    if (queuedId) {
+      const receipt = { scopeKey, threadId: companionThreadId, queuedMessageId: queuedId };
+      pending.add(receipt);
+      if (modePushEpochs.get(scopeKey) !== startEpoch) {
+        await cancelActivation(receipt).catch(() => undefined);
+        return;
+      }
+      try {
+        await copilotRepo.saveActivation(receipt);
+      } catch {
+        bb.log.warn(`${MODE_LOG} activation-receipt-save-failed scope=${scopeKey}`);
+        await cancelActivation(receipt).catch(() => undefined);
+        return;
+      }
+      if (!pending.has(receipt)) {
+        await copilotRepo.removeActivation(receipt).catch(() => undefined);
+        return;
+      }
+    }
+
+    if (modePushEpochs.get(scopeKey) !== startEpoch) return;
+    await bb.sdk.threads
+      .updatePluginMetadata({
+        pluginId: bb.pluginId,
+        threadId: companionThreadId,
+        set: {
+          deliveredCopilotMode: "lead",
+          pendingLeadActivationQueuedId: queuedId,
+        },
+      })
+      .catch(() => undefined);
+
+    bb.log.info(
+      `[copilot.mode] lead-synced-to-attached-companion scope=${scopeKey} companion=${companionThreadId}`,
+    );
+  };
+
+  return { setMode, onQueueEntrySettled, syncLeadModeToAttachedCompanion };
 }

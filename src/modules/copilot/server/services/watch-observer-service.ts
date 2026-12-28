@@ -25,12 +25,15 @@ import {
   resolveObserverModelTriple,
 } from "../../models/mode-state.ts";
 import {
+  MAX_WATCH_RELAY_RECEIPTS,
   MAX_WATCH_RELAYED_TURN_KEYS,
+  WATCH_RECEIPTS_PREFIX,
   type CopilotHint,
   type CopilotState,
   type WatchDraftCheckOutcome,
   type WatchMessageSource,
   type WatchPendingTurn,
+  type WatchRelayReceipt,
 } from "../../models/types.ts";
 import {
   buildWatchDraftCheckPrompt,
@@ -63,7 +66,8 @@ export interface WatchDraftCheckResult {
 export interface WatchObserverServiceDeps {
   bb: BbPluginApi;
   copilotRepo: CopilotRepository;
-  companionRepo?: Pick<CompanionRepository, "getCompanionId">;
+  companionRepo?: Pick<CompanionRepository, "getCompanionId"> &
+    Partial<Pick<CompanionRepository, "getBindingEpoch" | "getOwnerBindingEpoch">>;
   workerRunner: BackgroundWorkerRunner;
   mainThreadReader: MainThreadReader;
   getPrefs: () => Promise<ProfiPrefs>;
@@ -84,6 +88,11 @@ export interface WatchObserverService {
   onCompanionThreadSettled(companionThreadId: string): Promise<void>;
   onCompanionThreadClosed(companionThreadId: string): Promise<void>;
   onCompanionChanged(scopeKey: string): Promise<void>;
+  onScopeDetached(
+    scopeKey: string,
+    companionThreadId: string,
+    opts?: { keepPendingTurns?: boolean },
+  ): Promise<void>;
   onDirectTellObserved(entry: {
     id?: string;
     threadId?: string;
@@ -400,6 +409,29 @@ function appendCappedKeys(existing: readonly string[] | undefined, keys: readonl
     : next;
 }
 
+function normalizeWatchRelayReceipts(raw: unknown): WatchRelayReceipt[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WatchRelayReceipt[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const scopeKey = typeof rec.scopeKey === "string" ? rec.scopeKey.trim() : "";
+    const threadId = typeof rec.threadId === "string" ? rec.threadId.trim() : "";
+    const queuedMessageId =
+      typeof rec.queuedMessageId === "string" ? rec.queuedMessageId.trim() : "";
+    if (!scopeKey || !threadId || !queuedMessageId) continue;
+    const turnKeys = Array.isArray(rec.turnKeys)
+      ? rec.turnKeys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+      : [];
+    const createdAt =
+      typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)
+        ? rec.createdAt
+        : Date.now();
+    out.push({ scopeKey, threadId, queuedMessageId, turnKeys, createdAt });
+  }
+  return out.length > MAX_WATCH_RELAY_RECEIPTS ? out.slice(-MAX_WATCH_RELAY_RECEIPTS) : out;
+}
+
 export function createWatchObserverService(deps: WatchObserverServiceDeps): WatchObserverService {
   const { bb, copilotRepo, workerRunner, mainThreadReader, getPrefs } = deps;
   const companionRepo = deps.companionRepo ?? { getCompanionId: async () => null };
@@ -422,8 +454,110 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
   // Live tracking of direct `bb thread tell` messages (`${senderThreadId}:${targetThreadId}` -> recent entries).
   const directTellEntries = new Map<string, Array<{ createdAt: number; key: string }>>();
   const consumedTellKeys = new Set<string>();
+  // In-memory mirror of persisted Watch queued-message receipts (`copilot:watch-receipts:<scopeKey>`).
+  const watchRelayReceipts = new Map<string, WatchRelayReceipt[]>();
   let restorePromise: Promise<void> | null = null;
   let disposed = false;
+
+  const watchReceiptsKey = (scopeKey: string): string => `${WATCH_RECEIPTS_PREFIX}${scopeKey}`;
+
+  const mergeWatchReceipts = (
+    primary: readonly WatchRelayReceipt[],
+    secondary: readonly WatchRelayReceipt[],
+  ): WatchRelayReceipt[] => {
+    const byId = new Map<string, WatchRelayReceipt>();
+    for (const item of [...primary, ...secondary]) {
+      const key = `${item.threadId}:${item.queuedMessageId}`;
+      byId.set(key, item);
+    }
+    const merged = [...byId.values()];
+    return merged.length > MAX_WATCH_RELAY_RECEIPTS
+      ? merged.slice(-MAX_WATCH_RELAY_RECEIPTS)
+      : merged;
+  };
+
+  const loadWatchReceipts = async (scopeKey: string): Promise<WatchRelayReceipt[]> => {
+    const inMem = watchRelayReceipts.get(scopeKey) ?? [];
+    const persistedRaw = await bb.storage.kv
+      .get<WatchRelayReceipt[]>(watchReceiptsKey(scopeKey))
+      .catch(() => null);
+    const persisted = normalizeWatchRelayReceipts(persistedRaw);
+    const merged = mergeWatchReceipts(persisted, inMem);
+    if (merged.length > 0) {
+      watchRelayReceipts.set(scopeKey, merged);
+    }
+    return merged;
+  };
+
+  const saveWatchReceipts = async (
+    scopeKey: string,
+    receipts: WatchRelayReceipt[],
+  ): Promise<void> => {
+    const capped =
+      receipts.length > MAX_WATCH_RELAY_RECEIPTS
+        ? receipts.slice(-MAX_WATCH_RELAY_RECEIPTS)
+        : receipts;
+    if (capped.length === 0) {
+      watchRelayReceipts.delete(scopeKey);
+      await bb.storage.kv.delete(watchReceiptsKey(scopeKey)).catch(() => undefined);
+      return;
+    }
+    watchRelayReceipts.set(scopeKey, capped);
+    await bb.storage.kv.set(watchReceiptsKey(scopeKey), capped).catch(() => undefined);
+  };
+
+  const recordWatchReceipt = async (receipt: WatchRelayReceipt): Promise<void> => {
+    const existing = watchRelayReceipts.get(receipt.scopeKey) ?? [];
+    const next = mergeWatchReceipts(existing, [receipt]);
+    await saveWatchReceipts(receipt.scopeKey, next);
+  };
+
+  const pruneSettledReceiptsForCompanion = async (
+    companionThreadId: string,
+    opts?: { checkQueueList?: boolean },
+  ): Promise<void> => {
+    const candidateScopes = new Set<string>();
+    for (const [scopeKey, list] of watchRelayReceipts.entries()) {
+      if (list.some((r) => r.threadId === companionThreadId)) {
+        candidateScopes.add(scopeKey);
+      }
+    }
+    const linked = companionToScopes.get(companionThreadId);
+    if (linked) {
+      for (const scopeKey of linked) candidateScopes.add(scopeKey);
+    }
+    if (candidateScopes.size === 0) return;
+
+    let activeQueuedIds: Set<string> | null = null;
+    if (opts?.checkQueueList && typeof bb.sdk?.threads?.queuedMessages?.list === "function") {
+      try {
+        const rows = await bb.sdk.threads.queuedMessages.list({ threadId: companionThreadId });
+        if (Array.isArray(rows)) {
+          activeQueuedIds = new Set(
+            rows
+              .map((row) => asRecord(row))
+              .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
+              .filter(Boolean),
+          );
+        }
+      } catch {
+        activeQueuedIds = null;
+      }
+    }
+
+    for (const scopeKey of candidateScopes) {
+      const current = await loadWatchReceipts(scopeKey);
+      if (current.length === 0) continue;
+      const remaining = current.filter((r) => {
+        if (r.threadId !== companionThreadId) return true;
+        if (activeQueuedIds !== null) return activeQueuedIds.has(r.queuedMessageId);
+        return false;
+      });
+      if (remaining.length !== current.length) {
+        await saveWatchReceipts(scopeKey, remaining);
+      }
+    }
+  };
 
   const getScopeEpoch = (scopeKey: string): number => scopeEpochs.get(scopeKey) ?? 0;
   const getModeEpoch = (scopeKey: string): number => modeEpochs.get(scopeKey) ?? 0;
@@ -944,6 +1078,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
    */
   const flushPendingTurnsOnce = async (scopeKey: string): Promise<boolean> => {
     if (disposed) return false;
+    const startModeEpoch = getModeEpoch(scopeKey);
     const state = await copilotRepo.getState(scopeKey).catch(() => null);
     if (!state || state.mode !== "watch" || !state.watchPendingTurns?.length) {
       clearRelayRetry(scopeKey);
@@ -982,6 +1117,20 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
       await dropPendingQueue(scopeKey, "no-companion");
       return false;
     }
+    const readBindingEpoch = async (
+      targetScope: string,
+      targetCompanion: string,
+      fallback: number,
+    ): Promise<number> => {
+      if (companionRepo.getOwnerBindingEpoch) {
+        return companionRepo.getOwnerBindingEpoch(targetCompanion).catch(() => fallback);
+      }
+      if (companionRepo.getBindingEpoch) {
+        return companionRepo.getBindingEpoch(targetScope).catch(() => fallback);
+      }
+      return 0;
+    };
+    const initialBindingEpoch = await readBindingEpoch(scopeKey, companionThreadId, 0);
     setScopeCompanionLink(scopeKey, companionThreadId);
 
     let companionState: "idle" | "busy" | "closed";
@@ -1079,7 +1228,20 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
 
     if (toSend.length > 0) {
-      // Re-verify mode is still "watch" immediately before calling threads.send so a concurrent switch to off/lead never leaks a relay.
+      const prefs = await getPrefs().catch(() => null);
+      const sampleText = toSend.map((t) => `${t.ownerMessage}\n${t.agentReply}`).join("\n");
+      const locale = resolveWatchLocale(prefs ?? ({ uiLocale: "auto" } as ProfiPrefs), sampleText);
+      const built = buildWatchRelayMessage({ turns: toSend, locale });
+
+      // Re-verify mode, companion binding, and binding epoch immediately before calling threads.send
+      // so a concurrent mode switch, detach, or companion rebind never leaks a relay.
+      if (disposed || getModeEpoch(scopeKey) !== startModeEpoch) {
+        clearRelayRetry(scopeKey);
+        bb.log.debug(
+          `[copilot.watch] flush-aborted-rebind scope=${scopeKey} companion=${targetCompanionId} reason=mode-epoch-changed`,
+        );
+        return false;
+      }
       let latestModeState: CopilotState;
       try {
         latestModeState = await copilotRepo.getState(scopeKey);
@@ -1094,14 +1256,32 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         );
         return false;
       }
+      const preSendLookup = await resolveCompanionIdSafe(scopeKey);
+      if (!preSendLookup.ok) {
+        scheduleRelayRetry(scopeKey);
+        return false;
+      }
+      if (preSendLookup.companionId !== targetCompanionId) {
+        clearRelayRetry(scopeKey);
+        bb.log.debug(
+          `[copilot.watch] flush-aborted-rebind scope=${scopeKey} expectedCompanion=${targetCompanionId} currentCompanion=${preSendLookup.companionId ?? "none"}`,
+        );
+        return false;
+      }
+      if (initialBindingEpoch > 0) {
+        const currentBindingEpoch = await readBindingEpoch(scopeKey, targetCompanionId, -1);
+        if (currentBindingEpoch !== initialBindingEpoch) {
+          clearRelayRetry(scopeKey);
+          bb.log.debug(
+            `[copilot.watch] flush-aborted-rebind scope=${scopeKey} companion=${targetCompanionId} initialEpoch=${initialBindingEpoch} currentEpoch=${currentBindingEpoch}`,
+          );
+          return false;
+        }
+      }
 
-      const prefs = await getPrefs().catch(() => null);
-      const sampleText = toSend.map((t) => `${t.ownerMessage}\n${t.agentReply}`).join("\n");
-      const locale = resolveWatchLocale(prefs ?? ({ uiLocale: "auto" } as ProfiPrefs), sampleText);
-      const built = buildWatchRelayMessage({ turns: toSend, locale });
-
+      let sendRes: Awaited<ReturnType<typeof bb.sdk.threads.send>>;
       try {
-        const sendRes = await bb.sdk.threads.send({
+        sendRes = await bb.sdk.threads.send({
           threadId: targetCompanionId,
           input: built.input,
           originPluginId: bb.pluginId,
@@ -1126,6 +1306,16 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
         }
         scheduleRelayRetry(scopeKey);
         return false;
+      }
+
+      if (sendRes.delivery === "queued" && sendRes.queuedMessage?.id) {
+        await recordWatchReceipt({
+          scopeKey,
+          threadId: targetCompanionId,
+          queuedMessageId: sendRes.queuedMessage.id,
+          turnKeys: toSend.map((t) => t.turnKey),
+          createdAt: Date.now(),
+        });
       }
 
       activeAutoRelayCompanions.add(targetCompanionId);
@@ -1424,6 +1614,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     if (disposed || !companionThreadId) return;
     activeAutoRelayCompanions.delete(companionThreadId);
     if (restorePromise) await restorePromise.catch(() => undefined);
+    await pruneSettledReceiptsForCompanion(companionThreadId, { checkQueueList: true });
     const scopes = companionToScopes.get(companionThreadId);
     if (!scopes || scopes.size === 0) return;
     for (const scopeKey of [...scopes]) {
@@ -1439,6 +1630,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     if (!companionThreadId) return;
     activeAutoRelayCompanions.delete(companionThreadId);
     if (restorePromise) await restorePromise.catch(() => undefined);
+    await pruneSettledReceiptsForCompanion(companionThreadId, { checkQueueList: false });
     const scopes = companionToScopes.get(companionThreadId);
     if (!scopes || scopes.size === 0) return;
     companionToScopes.delete(companionThreadId);
@@ -1466,6 +1658,98 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     if (currentCompanionId) {
       await flushPendingTurns(scopeKey);
     }
+  };
+
+  const onScopeDetached = async (
+    scopeKey: string,
+    companionThreadId: string,
+    opts?: { keepPendingTurns?: boolean },
+  ): Promise<void> => {
+    if (!scopeKey) return;
+    const keepPendingTurns = Boolean(opts?.keepPendingTurns);
+    if (!keepPendingTurns) {
+      bumpScopeEpoch(scopeKey, "scope-detached");
+      bumpModeEpoch(scopeKey);
+      clearRelayRetry(scopeKey);
+      flushRescanRequested.delete(scopeKey);
+    }
+
+    if (companionThreadId) {
+      const linkedScopes = companionToScopes.get(companionThreadId);
+      if (linkedScopes) {
+        linkedScopes.delete(scopeKey);
+        if (linkedScopes.size === 0) companionToScopes.delete(companionThreadId);
+      }
+    }
+
+    const inFlight = flushInFlight.get(scopeKey);
+    if (inFlight) {
+      await inFlight.catch(() => undefined);
+    }
+
+    let droppedPending = 0;
+    if (!keepPendingTurns) {
+      await copilotRepo
+        .updateState(scopeKey, (latest) => {
+          if (!latest.watchPendingTurns?.length) return null;
+          droppedPending = latest.watchPendingTurns.length;
+          const { watchPendingTurns: _drop, ...rest } = latest;
+          return rest;
+        })
+        .catch(() => undefined);
+    }
+
+    let cancelledQueued = 0;
+    const receipts = await loadWatchReceipts(scopeKey);
+    const matching = companionThreadId
+      ? receipts.filter((r) => r.threadId === companionThreadId)
+      : [];
+    const queue = bb.sdk?.threads?.queuedMessages;
+
+    for (const receipt of matching) {
+      try {
+        const res = await queue?.delete?.({
+          threadId: companionThreadId,
+          queuedMessageId: receipt.queuedMessageId,
+        });
+        if (res?.ok && res.progress !== "in-progress") {
+          cancelledQueued += 1;
+        }
+      } catch {
+        // Best-effort cancellation; verified via queuedMessages.list below.
+      }
+    }
+
+    if (matching.length > 0 && typeof queue?.list === "function") {
+      const rows = await queue.list({ threadId: companionThreadId }).catch(() => null);
+      if (Array.isArray(rows)) {
+        const survivingIds = new Set(
+          rows
+            .map((row) => asRecord(row))
+            .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
+            .filter(Boolean),
+        );
+        for (const receipt of matching) {
+          if (survivingIds.has(receipt.queuedMessageId)) {
+            bb.log.warn(
+              `[copilot.watch] scope-detached-queued-survived scope=${scopeKey} companion=${companionThreadId} row=${receipt.queuedMessageId}`,
+            );
+          }
+        }
+      }
+    }
+
+    if (keepPendingTurns && companionThreadId) {
+      const remaining = receipts.filter((r) => r.threadId !== companionThreadId);
+      await saveWatchReceipts(scopeKey, remaining);
+    } else {
+      watchRelayReceipts.delete(scopeKey);
+      await bb.storage.kv.delete(watchReceiptsKey(scopeKey)).catch(() => undefined);
+    }
+
+    bb.log.info(
+      `[copilot.watch] scope-detached scope=${scopeKey} companion=${companionThreadId} keepPending=${keepPendingTurns} droppedPending=${droppedPending} cancelledQueued=${cancelledQueued}`,
+    );
   };
 
   const onDirectTellObserved: WatchObserverService["onDirectTellObserved"] = (entry) => {
@@ -1839,6 +2123,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     activeAutoRelayCompanions.clear();
     directTellEntries.clear();
     consumedTellKeys.clear();
+    watchRelayReceipts.clear();
   };
 
   return {
@@ -1848,6 +2133,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     onCompanionThreadSettled,
     onCompanionThreadClosed,
     onCompanionChanged,
+    onScopeDetached,
     onDirectTellObserved,
     restorePendingRelays,
     onLeftThreadActivity,

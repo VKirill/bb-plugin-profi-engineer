@@ -66,6 +66,12 @@ export const clientReadContract = {
     tags: (input: { scopeKey: string }) =>
       ["companion", `companion:${input.scopeKey}`, `history:${input.scopeKey}`] as const,
   },
+  getContinueOffer: {
+    input: pass<{ scopeKey: string }>(),
+    output: pass<{ offer: ContinueOffer | null }>(),
+    tags: (input: { scopeKey: string }) =>
+      ["continue-offer", `continue-offer:${input.scopeKey}`] as const,
+  },
   getCard: {
     input: pass<{ cardId: string }>(),
     output: pass<{ card: ProfiCardPayload | null }>(),

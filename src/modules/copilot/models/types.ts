@@ -1,3 +1,5 @@
+export type { LeadBlockingRunSummary } from "../../companion/models/types.ts";
+
 export type CopilotMode = "off" | "watch" | "lead";
 
 export type CopilotHintKind = "risk" | "correction" | "tip";
@@ -119,8 +121,18 @@ export interface ObserverModelTriple {
   reasoningLevel: string;
 }
 
+export interface WatchRelayReceipt {
+  scopeKey: string;
+  threadId: string;
+  queuedMessageId: string;
+  turnKeys: string[];
+  createdAt: number;
+}
+
 export const COPILOT_MODE_PREFIX = "copilot:mode:";
 export const COPILOT_STATE_PREFIX = "copilot:state:";
+export const WATCH_RECEIPTS_PREFIX = "copilot:watch-receipts:";
+export const MAX_WATCH_RELAY_RECEIPTS = 20;
 export const MAX_SEEN_HINT_FINGERPRINTS = 30;
 export const MAX_WATCH_PENDING_TURNS = 20;
 /** Keep pending queue well inside BB's 256 KB per-key KV value cap alongside proposals & metadata. */

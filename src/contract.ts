@@ -469,6 +469,19 @@ export const rpcContract = defineRpcContract({
       blockingRuns: z.array(leadBlockingRunSchema).optional(),
     }),
   },
+  getContinueOffer: {
+    input: getContinueOfferInputSchema,
+    output: getContinueOfferOutputSchema,
+    tags: (input) => ["continue-offer", `continue-offer:${input.scopeKey}`],
+  },
+  registerContinueOffer: {
+    input: registerContinueOfferInputSchema,
+    output: registerContinueOfferOutputSchema,
+  },
+  dismissContinueOffer: {
+    input: dismissContinueOfferInputSchema,
+    output: dismissContinueOfferOutputSchema,
+  },
   syncMainDraft: {
     input: z.object({
       companionThreadId: z.string().min(1),

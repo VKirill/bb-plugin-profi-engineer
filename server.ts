@@ -39,9 +39,13 @@ import {
   createAgentConfigHandler,
   createCompanionLifecycleService,
   createCompanionRepository,
+  createContinueOfferRepository,
   createMainThreadReader,
   formatMessagesForContext,
+  isArchivedThreadRow,
+  isProfiWorkerRow,
   unwrapMetadata,
+  type RebindNoticeMetadata,
 } from "./src/modules/companion/index.ts";
 import {
   buildLeadModeInstructions,
@@ -174,6 +178,7 @@ export default async function plugin(bb: BbPluginApi) {
   const promptsRepo = createPromptsRepository(bb);
   const mainThreadReader = createMainThreadReader(bb);
   const companionRepo = createCompanionRepository(bb);
+  const continueOfferRepo = createContinueOfferRepository(bb);
   const workerRunner = createBackgroundWorkerRunner(bb);
   const copilotRepo = createCopilotRepository(bb);
   const aifChatGateway = createAifChatGateway(bb);
@@ -738,11 +743,13 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const handleThreadClosed = (threadId: unknown, reason: "archived" | "deleted") => {
       if (typeof threadId !== "string" || !threadId) return;
+      bb.log.info(`[server.lifecycle] thread-closed event=thread.${reason} threadId=${threadId}`);
       void (async () => {
         if (workerRunner.hasJob(threadId)) {
           await workerRunner.handleThreadFailed(threadId, "cancelled");
         }
         await cancelWatchOnActivity(threadId);
+        await companionLifecycle.onThreadArchivedOrDeleted(threadId);
         await watchObserver.onCompanionThreadClosed(threadId);
         await leadOrchestrator.onTrackedThreadClosed(threadId, reason);
       })();
@@ -1411,6 +1418,73 @@ export default async function plugin(bb: BbPluginApi) {
     onAutoLaunchScout: (args) => {
       spawnBriefScoutWorker(args);
     },
+    onBeforeDetachScope: (scopeKey, companionThreadId, opts) =>
+      watchObserver.onScopeDetached(scopeKey, companionThreadId, opts),
+    onAfterAttachScope: async (scopeKey, companionThreadId) => {
+      void watchObserver.onCompanionChanged(scopeKey);
+      await copilotModeService
+        .syncLeadModeToAttachedCompanion(scopeKey, companionThreadId)
+        .catch((err) =>
+          bb.log.warn(
+            `[server.lifecycle] syncLeadModeToAttachedCompanion failed scope=${scopeKey} companion=${companionThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+    },
+    checkLeadConflicts: async (scopeKeys) => {
+      const all = await Promise.all(
+        scopeKeys.map((s) => leadOrchestrator.listBlockingRuns(s)),
+      );
+      return all.flat();
+    },
+    stopLeadConflicts: async (scopeKeys) => {
+      for (const s of scopeKeys) {
+        await leadOrchestrator.stopRunsForScope(s);
+      }
+    },
+  });
+
+  bb.experimental_hooks?.on?.("message.dispatch", async (ctx) => {
+    try {
+      const submission = ctx.experimental_submission;
+      if (
+        submission &&
+        submission.pluginId === bb.pluginId &&
+        submission.data &&
+        typeof submission.data === "object" &&
+        !Array.isArray(submission.data)
+      ) {
+        const data = submission.data as Record<string, unknown>;
+        const companionThreadId =
+          typeof data.companionThreadId === "string" ? data.companionThreadId.trim() : "";
+        if (data.kind === "profi-card-send" && companionThreadId && ctx.thread?.id) {
+          const scopeKey = `thread:${ctx.thread.id}`;
+          const explicitTitle =
+            typeof data.companionTitle === "string" ? data.companionTitle.trim() : "";
+          let companionTitle = explicitTitle;
+          if (!companionTitle) {
+            const summary = await mainThreadReader
+              .resolveThreadSummary(companionThreadId)
+              .catch(() => null);
+            companionTitle = summary?.title?.trim() || "🔥 Профи Инженер";
+          }
+          await continueOfferRepo.set({
+            scopeKey,
+            companionThreadId,
+            companionTitle,
+            sourceScopeKey: typeof data.sourceScopeKey === "string" ? data.sourceScopeKey : null,
+            cardId: typeof data.cardId === "string" ? data.cardId : null,
+          });
+          bb.log.debug(
+            `[server.continue-offer] captured card-send thread=${ctx.thread.id} companion=${companionThreadId}`,
+          );
+        }
+      }
+    } catch (err) {
+      bb.log.warn(
+        `[server.continue-offer] message.dispatch hook error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return { action: "proceed" };
   });
 
   // ==================== AGENT TOOLS ====================
@@ -1431,21 +1505,53 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     execute: async (params, ctx) => {
       const prefs = await readPrefs();
-      const meta = await bb.sdk.threads.getPluginMetadata({
-        pluginId: bb.pluginId,
-        threadId: ctx.threadId,
-      });
+      const [meta, owner] = await Promise.all([
+        bb.sdk.threads.getPluginMetadata({
+          pluginId: bb.pluginId,
+          threadId: ctx.threadId,
+        }),
+        companionRepo.getCompanionOwner(ctx.threadId).catch(() => null),
+      ]);
       const metaObj = unwrapMetadata(meta);
-      const mainThreadId = typeof metaObj.mainThreadId === "string" ? metaObj.mainThreadId : null;
+      const mainThreadId = owner
+        ? owner.mainThreadId
+        : typeof metaObj.mainThreadId === "string"
+          ? metaObj.mainThreadId
+          : null;
       const savedDraft = typeof metaObj.lastMainDraft === "string" ? metaObj.lastMainDraft.trim() : "";
       const draftAt =
         typeof metaObj.lastMainDraftAt === "number"
           ? new Date(metaObj.lastMainDraftAt).toISOString()
           : null;
-      const scopeKey = typeof metaObj.scopeKey === "string" ? metaObj.scopeKey : `thread:${ctx.threadId}`;
+      const scopeKey =
+        owner?.scopeKey ??
+        (typeof metaObj.scopeKey === "string" ? metaObj.scopeKey : `thread:${ctx.threadId}`);
+
+      const rebindNotice = metaObj.rebindNotice as RebindNoticeMetadata | undefined;
+      let rebindPrefix = "";
+      if (rebindNotice && typeof rebindNotice === "object" && !rebindNotice.deliveredAt) {
+        rebindPrefix = `Note: This Profi chat is now linked to ${
+          rebindNotice.toMainTitle
+            ? `"${rebindNotice.toMainTitle}" (${mainThreadId ?? "new-thread"})`
+            : (mainThreadId ?? "New Thread screen")
+        }. Do not rely on the previous left thread.\n`;
+        await bb.sdk.threads
+          .updatePluginMetadata({
+            pluginId: bb.pluginId,
+            threadId: ctx.threadId,
+            set: {
+              rebindNotice: stripUndefined({
+                ...rebindNotice,
+                deliveredAt: Date.now(),
+              }) as unknown as Record<string, never>,
+            },
+          })
+          .catch(() => undefined);
+      }
+
       const latestPersona = await readPersona(scopeKey, ctx.threadId);
       const deliveredAt = typeof metaObj.deliveredPersonaAt === "number" ? metaObj.deliveredPersonaAt : 0;
-      let personaNote = "";
+      let personaNote = rebindPrefix;
       if (latestPersona?.role && latestPersona.status === "ready" && latestPersona.updatedAt > deliveredAt) {
         const glossary = await readGlossary();
         const mastery = computeDomainMastery(glossary, latestPersona.domain || latestPersona.role);
@@ -1455,7 +1561,7 @@ export default async function plugin(bb: BbPluginApi) {
           persona: latestPersona,
         }).trim();
         if (tail) {
-          personaNote = `Updated session passport (apply from this turn onward):\n${tail}\n\n`;
+          personaNote += `Updated session passport (apply from this turn onward):\n${tail}\n\n`;
           await bb.sdk.threads
             .updatePluginMetadata({
               pluginId: bb.pluginId,
@@ -1465,7 +1571,7 @@ export default async function plugin(bb: BbPluginApi) {
             .catch(() => undefined);
         }
       } else if (latestPersona?.mode === "manual" && latestPersona.role) {
-        personaNote = `Pinned user persona: ${latestPersona.role} (${latestPersona.domain || latestPersona.role}) — ${latestPersona.vocabularyFocus || latestPersona.role}.\n`;
+        personaNote += `Pinned user persona: ${latestPersona.role} (${latestPersona.domain || latestPersona.role}) — ${latestPersona.vocabularyFocus || latestPersona.role}.\n`;
       }
       const limit = Math.min(50, Math.max(1, params.limit ?? prefs.contextMessagesLimit));
 
@@ -2053,6 +2159,7 @@ export default async function plugin(bb: BbPluginApi) {
       getCachedPersona: (scopeKey) => personaCache.get(scopeKey) ?? null,
       getCachedPrefs: () => cachedPrefs,
       getCachedGlossary: () => glossaryRepo.getCached(),
+      getCachedCompanionOwner: companionRepo.getCachedCompanionOwner,
       extraCompanionTools: ["profi_propose_launch"],
       getExtraCompanionInstructions: (scopeKey) => {
         if (!scopeKey) return null;
@@ -2160,23 +2267,105 @@ export default async function plugin(bb: BbPluginApi) {
 
     selectCompanion: async (input) => {
       const res = await companionLifecycle.selectCompanion(input);
-      void watchObserver.onCompanionChanged(input.scopeKey);
-      return res;
+      if (res.status !== "blocked_by_lead") {
+        await continueOfferRepo.dismiss(input.scopeKey).catch(() => undefined);
+      }
+      return stripUndefined(res);
     },
 
     startCompanion: async (input) => {
       const res = await companionLifecycle.startCompanion(input);
-      void watchObserver.onCompanionChanged(input.scopeKey);
-      return res;
+      await continueOfferRepo.dismiss(input.scopeKey).catch(() => undefined);
+      return stripUndefined(res);
     },
 
     resetCompanion: async (input) => {
       const res = await companionLifecycle.resetCompanion(input);
-      void watchObserver.onCompanionChanged(input.scopeKey);
-      return res;
+      return stripUndefined(res);
     },
 
-    syncMainDraft: async ({ companionThreadId, mainDraftText }) => {
+    getContinueOffer: async ({ scopeKey }) => {
+      const offer = await continueOfferRepo.get(scopeKey);
+      return { offer: offer ? stripUndefined(offer) : null };
+    },
+
+    registerContinueOffer: async ({
+      scopeKey,
+      companionThreadId,
+      companionTitle,
+      sourceScopeKey,
+      cardId,
+    }) => {
+      let threadRaw: unknown;
+      let metaRaw: unknown;
+      try {
+        [threadRaw, metaRaw] = await Promise.all([
+          bb.sdk.threads.get({ threadId: companionThreadId }),
+          bb.sdk.threads
+            .getPluginMetadata({ pluginId: bb.pluginId, threadId: companionThreadId })
+            .catch(() => ({})),
+        ]);
+      } catch {
+        return { offer: null };
+      }
+      if (!threadRaw || typeof threadRaw !== "object") {
+        return { offer: null };
+      }
+      const threadObj = threadRaw as Record<string, unknown>;
+      const metaObj = unwrapMetadata(metaRaw);
+      if (isArchivedThreadRow(threadObj) || isProfiWorkerRow(threadObj, metaObj)) {
+        return { offer: null };
+      }
+
+      const companionProjectId =
+        typeof threadObj.projectId === "string" && threadObj.projectId.trim()
+          ? threadObj.projectId.trim()
+          : typeof metaObj.projectId === "string" && metaObj.projectId.trim()
+            ? metaObj.projectId.trim()
+            : null;
+      let scopeProjectId: string | null = null;
+      if (scopeKey.startsWith("thread:")) {
+        const mainId = scopeKey.slice("thread:".length).trim();
+        if (mainId) {
+          const summary = await mainThreadReader.resolveThreadSummary(mainId).catch(() => null);
+          scopeProjectId = summary?.projectId ?? null;
+        }
+      } else if (scopeKey.startsWith("new-thread:") && scopeKey !== "new-thread:default") {
+        scopeProjectId = scopeKey.slice("new-thread:".length).trim() || null;
+      }
+      if (scopeProjectId && companionProjectId && scopeProjectId !== companionProjectId) {
+        return { offer: null };
+      }
+
+      const resolvedTitle =
+        (typeof companionTitle === "string" && companionTitle.trim()) ||
+        (typeof threadObj.title === "string" && threadObj.title.trim()) ||
+        "🔥 Профи Инженер";
+
+      const offer = await continueOfferRepo.set({
+        scopeKey,
+        companionThreadId,
+        companionTitle: resolvedTitle,
+        sourceScopeKey: sourceScopeKey ?? null,
+        cardId: cardId ?? null,
+      });
+      return { offer: stripUndefined(offer) };
+    },
+
+    dismissContinueOffer: async ({ scopeKey }) => ({
+      ok: await continueOfferRepo.dismiss(scopeKey),
+    }),
+
+    syncMainDraft: async ({ companionThreadId, mainDraftText, scopeKey }) => {
+      if (scopeKey) {
+        const owner = await companionRepo.getCompanionOwner(companionThreadId).catch(() => null);
+        if (owner && owner.scopeKey !== scopeKey) {
+          bb.log.debug(
+            `[server.draft] ignored stale syncMainDraft companion=${companionThreadId} reqScope=${scopeKey} ownerScope=${owner.scopeKey}`,
+          );
+          return { ok: false };
+        }
+      }
       try {
         await bb.sdk.threads.updatePluginMetadata({
           pluginId: bb.pluginId,

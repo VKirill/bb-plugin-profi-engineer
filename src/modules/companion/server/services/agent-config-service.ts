@@ -10,7 +10,12 @@ import {
   buildRubricInstructions,
   computeDomainMastery,
 } from "../../../session-brief/index.ts";
-import { LEAD_EXECUTOR_ROLE, type AgentConfigureContextDeps } from "../../models/types.ts";
+import {
+  LEAD_EXECUTOR_ROLE,
+  type AgentConfigureContextDeps,
+  type CompanionOwnerBinding,
+  type RebindNoticeMetadata,
+} from "../../models/types.ts";
 
 const BASE_COMPANION_TOOLS = [
   "profi_read_main_thread",
@@ -27,7 +32,9 @@ const EXTERNAL_THREAD_TOOLS = ["profi_save_prompt", "profi_list_prompts"] as con
  * built-in background workers (glossary, classifier, rubric), and extensible worker roles.
  */
 export function createAgentConfigHandler(
-  deps: AgentConfigureContextDeps,
+  deps: AgentConfigureContextDeps & {
+    getCachedCompanionOwner?: (threadId: string) => CompanionOwnerBinding | null | undefined;
+  },
 ): (ctx: PluginAgentConfigurationContext) => PluginAgentConfiguration {
   const companionTools: string[] = [...BASE_COMPANION_TOOLS];
   if (deps.extraCompanionTools) {
@@ -90,10 +97,27 @@ export function createAgentConfigHandler(
       return { tools: [...EXTERNAL_THREAD_TOOLS], skills: [] };
     }
 
-    const mainId =
+    const legacyThreadId = (ctx as unknown as { threadId?: unknown }).threadId;
+    const threadId =
+      typeof ctx.thread?.id === "string" && ctx.thread.id
+        ? ctx.thread.id
+        : typeof legacyThreadId === "string" && legacyThreadId
+          ? legacyThreadId
+          : null;
+    const cachedOwner = threadId ? deps.getCachedCompanionOwner?.(threadId) : undefined;
+    const metaMainId =
       typeof ctx.pluginMetadata?.mainThreadId === "string" ? ctx.pluginMetadata.mainThreadId : null;
-    const scopeKey =
+    const metaScopeKey =
       typeof ctx.pluginMetadata?.scopeKey === "string" ? ctx.pluginMetadata.scopeKey : null;
+    const mainId = cachedOwner ? cachedOwner.mainThreadId : metaMainId;
+    const scopeKey = cachedOwner ? cachedOwner.scopeKey : metaScopeKey;
+    const rawRebindNotice = ctx.pluginMetadata?.rebindNotice;
+    const rebindNotice: RebindNoticeMetadata | null =
+      rawRebindNotice &&
+      typeof rawRebindNotice === "object" &&
+      typeof (rawRebindNotice as Record<string, unknown>).toScopeKey === "string"
+        ? (rawRebindNotice as unknown as RebindNoticeMetadata)
+        : null;
     const rawPersona = ctx.pluginMetadata?.activePersona as unknown as PersonaLens | undefined;
     const cachedPersona = scopeKey ? deps.getCachedPersona(scopeKey) : null;
     const metaPersona =
@@ -120,6 +144,7 @@ export function createAgentConfigHandler(
     let instructions = buildCompanionInstructions(mainId, activePersona, asyncGlossaryEnabled, {
       userProfile: cachedPrefs?.userProfile,
       mastery,
+      rebindNotice,
     });
 
     const extraInstructions = deps.getExtraCompanionInstructions?.(scopeKey, mainId);

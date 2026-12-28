@@ -5,6 +5,8 @@ export {
   MAX_WATCH_PENDING_BYTES,
   MAX_WATCH_PENDING_TURNS,
   MAX_WATCH_RELAYED_TURN_KEYS,
+  MAX_WATCH_RELAY_RECEIPTS,
+  WATCH_RECEIPTS_PREFIX,
   type CopilotHint,
   type CopilotHintKind,
   type CopilotMode,
@@ -12,12 +14,14 @@ export {
   type CopilotProposalStatus,
   type CopilotRoute,
   type CopilotState,
+  type LeadBlockingRunSummary,
   type LeadCycleState,
   type LeadStage,
   type ObserverModelTriple,
   type WatchDraftCheckOutcome,
   type WatchMessageSource,
   type WatchPendingTurn,
+  type WatchRelayReceipt,
   type WatchSilentReason,
   type WatchWorkerDecision,
 } from "./models/types.ts";
@@ -88,4 +92,9 @@ export {
   type LeadSummaryPromptInput,
 } from "./models/lead-prompts.ts";
 
-export { createCopilotModeService } from "./server/services/copilot-mode-service.ts";
+export {
+  createCopilotModeService,
+  type CopilotModeService,
+} from "./server/services/copilot-mode-service.ts";
+export type { WatchObserverService } from "./server/services/watch-observer-service.ts";
+export type { LeadOrchestratorService } from "./server/services/lead-orchestrator-service.ts";

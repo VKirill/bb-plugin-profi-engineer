@@ -1,3 +1,5 @@
+import { formatRebindPromptBlock } from "./modules/companion/models/rebind-notice.ts";
+import type { RebindNoticeMetadata } from "./modules/companion/models/types.ts";
 import { formatDynamicContextTail } from "./modules/session-brief/server/services/scout-prompt-service.ts";
 import type { DomainMasterySummary } from "./modules/session-brief/models/types.ts";
 import type { PersonaLens } from "./types.ts";
@@ -14,6 +16,7 @@ export function buildCompanionInstructions(
   extra?: {
     userProfile?: string | null;
     mastery?: DomainMasterySummary | null;
+    rebindNotice?: RebindNoticeMetadata | null;
   },
 ): string {
   const scopeBlock = mainThreadId
@@ -25,6 +28,9 @@ export function buildCompanionInstructions(
     mastery: extra?.mastery,
     persona: activePersona,
   });
+
+  const rebindBlock = formatRebindPromptBlock(extra?.rebindNotice);
+  const rebindTail = rebindBlock ? `\n\n${rebindBlock}` : "";
 
   const glossaryRule = asyncGlossaryEnabled
     ? "- Glossary delegation: a dedicated background glossary agent extracts and explains terms automatically—pass only role and domain on profi_emit_card and leave glossaryJson empty. Without a card, call profi_set_persona when switching domain."
@@ -81,5 +87,5 @@ Call profi_read_main_thread once when referring to the latest reply, progress, d
 - Emit only a ::profi-card{id="..."} returned by a successful tool call, once, on its own line, with no quotes or backticks.
 </output_invariants>
 
-${scopeBlock}${dynamicTail}`;
+${scopeBlock}${dynamicTail}${rebindTail}`;
 }

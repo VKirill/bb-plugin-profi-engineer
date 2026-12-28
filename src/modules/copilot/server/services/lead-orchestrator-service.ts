@@ -31,6 +31,7 @@ import type {
   CopilotProposal,
   CopilotRoute,
   CopilotState,
+  LeadBlockingRunSummary,
   LeadStage,
 } from "../../models/types.ts";
 import type { AifChatGateway, HandoffStatusResult } from "../repositories/aif-chat-gateway.ts";
@@ -131,6 +132,8 @@ export interface LeadOrchestratorService {
   onTrackedThreadFailed(threadId: string, errorMessage?: string | null): Promise<boolean>;
   onTrackedThreadClosed(threadId: string, reason: "archived" | "deleted"): Promise<boolean>;
   cancelForScope(scopeKey: string, reason?: string): Promise<void>;
+  listBlockingRuns(scopeKey: string): Promise<LeadBlockingRunSummary[]>;
+  stopRunsForScope(scopeKey: string): Promise<number>;
   getStateWithAvailability(scopeKey: string): Promise<CopilotState>;
 }
 
@@ -363,6 +366,7 @@ export function createLeadOrchestratorService(
   // A spawn receipt is the first reliable link between an executor ID and its proposal.
   const pendingSpawns = new Set<Map<string, LeadRunEvent>>();
   const reservedTargetThreads = new Map<string, string>();
+  const suppressedProposals = new Set<string>();
   const scopeModeEpochs = new Map<string, number>();
   const activeSummaryJobsByScope = new Map<string, Set<string>>();
   const recoveredSummaries: Array<{
@@ -465,6 +469,7 @@ export function createLeadOrchestratorService(
     pauseNoticeBackoffs.clear();
     pauseNoticeInFlight.clear();
     deliveredPauseEpisodes.clear();
+    suppressedProposals.clear();
   });
 
   // Handoff may publish its final status after the last idle, with no further thread event.
@@ -1668,6 +1673,9 @@ export function createLeadOrchestratorService(
     threadId: string,
     statusRes: HandoffStatusResult,
   ): Promise<CopilotState> => {
+    if (suppressedProposals.has(run.proposalId)) {
+      return copilotRepo.getState(run.scopeKey);
+    }
     const handoffStatus = statusRes.status ?? "blocked_external";
     const prefsForReason =
       !statusRes.pauseReason && statusRes.manualReviewReason ? await getPrefs() : null;
@@ -1949,6 +1957,10 @@ export function createLeadOrchestratorService(
     originalCompanionThreadId?: string,
   ): Promise<void> => {
     if (disposed) return;
+    if (suppressedProposals.has(proposalId)) {
+      await clearPendingSummaryFlag(scopeKey, proposalId);
+      return;
+    }
     const log = `${SUMMARY_LOG} scope=${scopeKey} proposalId=${proposalId}`;
     try {
       const currentState = await copilotRepo.getState(scopeKey);
@@ -2019,6 +2031,10 @@ export function createLeadOrchestratorService(
   ): Promise<void> => {
     // Claim the first terminal event before yielding. Later turns cannot replace it during an outage.
     if (disposed || tracked.completion) return;
+    if (suppressedProposals.has(tracked.proposalId)) {
+      stopTracking(opts.threadId, tracked.proposalId);
+      return;
+    }
     tracked.completion = {};
     const { scopeKey, proposalId, route, stage } = tracked;
     const status = opts.failed ? "failed" : "completed";
@@ -2530,6 +2546,159 @@ export function createLeadOrchestratorService(
     return handleRunEvent(threadId, { closed: reason });
   };
 
+  const isBlockingProposal = (proposal: CopilotProposal): boolean =>
+    proposal.status === "launching" ||
+    proposal.status === "running" ||
+    proposal.status === "awaiting_decision" ||
+    Boolean(proposal.summaryPending);
+
+  const toBlockingRunSummary = (
+    proposal: CopilotProposal,
+    fallbackStatus?: string,
+  ): LeadBlockingRunSummary => {
+    const title = proposal.planTitle?.trim() || proposal.reason?.trim() || undefined;
+    return {
+      proposalId: proposal.id,
+      scopeKey: proposal.scopeKey,
+      ...(proposal.mainThreadId ? { mainThreadId: proposal.mainThreadId } : {}),
+      stage: proposal.stage,
+      route: proposal.route,
+      status: fallbackStatus ?? proposal.status,
+      ...(title ? { title } : {}),
+      ...(proposal.handoffTaskId ? { handoffTaskId: proposal.handoffTaskId } : {}),
+    };
+  };
+
+  const listBlockingRuns: LeadOrchestratorService["listBlockingRuns"] = async (scopeKey) => {
+    await trackingReady;
+    const state = await copilotRepo.getState(scopeKey);
+    const byProposalId = new Map<string, LeadBlockingRunSummary>();
+
+    for (const proposal of state.proposals ?? []) {
+      if (isBlockingProposal(proposal)) {
+        byProposalId.set(proposal.id, toBlockingRunSummary(proposal));
+      }
+    }
+
+    for (const runs of trackedRuns.values()) {
+      for (const run of runs.values()) {
+        if (run.scopeKey !== scopeKey || byProposalId.has(run.proposalId)) continue;
+        const matched = state.proposals?.find((p) => p.id === run.proposalId);
+        if (matched) {
+          byProposalId.set(run.proposalId, toBlockingRunSummary(matched));
+        } else {
+          const mainThreadId = resolveMainThreadId(scopeKey);
+          byProposalId.set(run.proposalId, {
+            proposalId: run.proposalId,
+            scopeKey,
+            ...(mainThreadId ? { mainThreadId } : {}),
+            stage: run.stage,
+            route: run.route,
+            status: "running",
+            ...(run.handoffTaskId ? { handoffTaskId: run.handoffTaskId } : {}),
+          });
+        }
+      }
+    }
+
+    for (const item of recoveredSummaries) {
+      if (item.scopeKey !== scopeKey || byProposalId.has(item.proposalId)) continue;
+      const matched = state.proposals?.find((p) => p.id === item.proposalId);
+      if (matched) {
+        byProposalId.set(item.proposalId, toBlockingRunSummary(matched));
+      }
+    }
+
+    return [...byProposalId.values()];
+  };
+
+  const stopRunsForScope: LeadOrchestratorService["stopRunsForScope"] = async (scopeKey) => {
+    await trackingReady;
+    bumpScopeModeEpoch(scopeKey);
+
+    const jobs = activeSummaryJobsByScope.get(scopeKey);
+    if (jobs && jobs.size > 0) {
+      for (const jobKey of [...jobs]) {
+        workerRunner.cancelByKey(jobKey, "companion-rebind");
+        untrackSummaryJob(scopeKey, jobKey);
+      }
+    }
+    for (let i = recoveredSummaries.length - 1; i >= 0; i -= 1) {
+      if (recoveredSummaries[i]?.scopeKey === scopeKey) {
+        suppressedProposals.add(recoveredSummaries[i]!.proposalId);
+        recoveredSummaries.splice(i, 1);
+      }
+    }
+
+    const stoppedIds = new Set<string>();
+    const handoffTargetsToRetire = new Set<string>();
+
+    for (const [threadId, runs] of [...trackedRuns.entries()]) {
+      for (const [proposalId, run] of [...runs.entries()]) {
+        if (run.scopeKey !== scopeKey) continue;
+        suppressedProposals.add(proposalId);
+        stoppedIds.add(proposalId);
+        stopTracking(threadId, proposalId);
+        if (run.route === "handoff") {
+          handoffTargetsToRetire.add(threadId);
+        }
+      }
+    }
+
+    for (const [targetThreadId, propId] of [...reservedTargetThreads.entries()]) {
+      if (stoppedIds.has(propId)) {
+        reservedTargetThreads.delete(targetThreadId);
+      }
+    }
+
+    await copilotRepo
+      .updateState(scopeKey, (latest) => {
+        if (!latest.proposals?.length) return null;
+        let changed = false;
+        const nextProposals = latest.proposals.map((p) => {
+          if (!isBlockingProposal(p) && !stoppedIds.has(p.id)) return p;
+          changed = true;
+          suppressedProposals.add(p.id);
+          stoppedIds.add(p.id);
+          if (p.route === "handoff" && p.targetThreadId) {
+            handoffTargetsToRetire.add(p.targetThreadId);
+          }
+          return {
+            ...omitProposalFields(p, [
+              "pauseReason",
+              "activePauseKey",
+              "lastPauseNoticeKey",
+              "summaryPending",
+              "error",
+              "leftTurn",
+              "queuedMessageId",
+            ]),
+            status: "rejected" as const,
+            updatedAt: Date.now(),
+          };
+        });
+        if (!changed) return null;
+        return { ...latest, proposals: nextProposals };
+      })
+      .catch(() => undefined);
+
+    for (const [targetThreadId, propId] of [...reservedTargetThreads.entries()]) {
+      if (stoppedIds.has(propId)) {
+        reservedTargetThreads.delete(targetThreadId);
+      }
+    }
+
+    for (const targetThreadId of handoffTargetsToRetire) {
+      await retireHandoffTarget(targetThreadId);
+    }
+
+    const stoppedCount = stoppedIds.size;
+    bb.log.info(
+      `[copilot.lead] stopped-runs-for-rebind scope=${scopeKey} count=${stoppedCount}`,
+    );
+    return stoppedCount;
+  };
+
   return {
     trackingReady,
     deliverRecoveredSummaries,
@@ -2544,6 +2713,8 @@ export function createLeadOrchestratorService(
     onTrackedThreadFailed,
     onTrackedThreadClosed,
     cancelForScope,
+    listBlockingRuns,
+    stopRunsForScope,
     getStateWithAvailability,
   };
 }
