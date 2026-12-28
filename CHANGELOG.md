@@ -2,6 +2,21 @@
 
 All notable changes to `bb-plugin-profi-engineer` are documented in this file.
 
+## [1.6.0] - 2026-12-28
+
+### Added
+- **Shared project-wide Profi companion history (`src/modules/companion/`):**
+  - Searchable 3-group «Чаты Профи» / `Profi chats` history popover (`This chat`, `This section`, `Whole project`) paginated across the entire project via `offset` (no 200-thread cap) with a 15-second invalidated cache and inline «В архив» / `Archive` confirmation (`archiveCompanion` RPC).
+  - Durable ownerless companion threads (`visibility: "hidden"` without `lifecycleOwnerThreadId`, `parentThreadId`, or `sourceThreadId`) that survive archiving/deleting their original left chat, with exclusive 1:1 rebinding (`companion-owner:<companionThreadId>` + `bindingEpoch`), transactional rollback on mid-transfer failure, silent switching (deferred `rebindNotice` delivered via `steer` on active turns, `startCompanion`, `Watch`, `profi_read_main_thread`, and `bb.agents.configure`), and Lead conflict protection (`LeadConflictBanner` with starter-draft preservation when edited).
+  - «Продолжить с этим Профи» / `Continue with this Profi` banner (`ContinueProfiBanner`, `continue-offer:*` KV + `message.dispatch` `profi-card-send` capture) when a prompt sent from Profi opens a new left chat.
+- **Watch mode owner mandates («доведи до конца», `src/modules/copilot/`):**
+  - Owner-initiated Watch mandates (`profi_manage_watch_mandate`: `start`, `pause`, `resume`, `complete`, `stop`) and dedicated signed left-chat delivery tool (`profi_send_to_left_thread` with `[Профи · по поручению владельца]` / `[Profi · on owner's behalf]`), allowing Profi to drive a multi-step left-chat task to completion with at most 1 message per left reply and crash/reload duplicate protection.
+  - Strict server-side turn provenance via `message.dispatch` (`initiator === "user" && senderThreadId === null && origin === null && originPluginId === null`), single-use turn authority bound to `(scopeKey, mainThreadId, bindingEpoch)`, mixed-queue safety (captures only owner row text, strips `allowedSensitiveActions`), and rejection of Watch relays, `bb thread tell`, system turns, other plugins, and `join-turn` steers.
+  - `WatchMandateBar` at the top of the right sidebar showing status, goal, owner request text, `sent / max` counter, and immediate «Остановить» / `Stop` button (`stopWatchMandate` RPC with fail-closed left-queue cancellation).
+  - Configurable message cap in Settings (`watchMandateMaxMessages`, 1–200, default 30).
+  - Automatic pause & stall prevention on owner left-chat intervention (`owner_intervened`), left-chat errors (`left_failed`), manual stop (`left_interrupted`), send errors (`send_failed`), companion rebind/archive, Watch-off, one-time right-chat notices for `interaction.pending` forms/approvals (without pausing), and trigger advancement on direct `bb thread tell`.
+- Expanded test suite to **276 tests** across 8 files (`src/shared-companion-history.test.ts` + `src/watch-mandate.test.ts`).
+
 ## [1.5.1] - 2026-12-28
 
 ### Added

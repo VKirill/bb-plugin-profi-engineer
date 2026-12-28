@@ -4,7 +4,7 @@
 
 ## Project Overview
 
-BB plugin («Профи Инженер», v1.5.1) providing a personal dialog, Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), specialist roles catalog, saved prompts library with fast-model auto-fill, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, relays left-chat turns in Watch mode or leads multi-step work (`explore → plan → improve → implement → verify → commit`) with `aif-chat` handoff, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
+BB plugin («Профи Инженер», v1.6.0) providing a personal dialog, Copilot "Nearby" mode (`Off` / `Watch` / `Lead`), specialist roles catalog, saved prompts library with fast-model auto-fill, learning glossary, and live-voice engineering translator in BB's right sidebar (`<ThreadChat variant="compact" />`). It translates plain-language goals, drafts, screenshots, and reference URLs into structured prompts with exact craft terminology, explains main-agent technical replies simply (with optional 1-click Gemini TTS), pre-warms reusable specialist rubrics through a two-stage Role Scout, relays left-chat turns in Watch mode or leads multi-step work (`explore → plan → improve → implement → verify → commit`) with `aif-chat` handoff, and runs Gemini Live voice + screen-share calls over a server WebSocket relay (`/live-ws`).
 
 ## Tech Stack
 
