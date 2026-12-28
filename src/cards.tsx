@@ -19,6 +19,11 @@ import {
 import { formatLineUnit } from "./modules/i18n/index";
 import { useProfiLocale } from "./modules/i18n/ui/use-locale";
 import { RouteProposalCard } from "./modules/copilot/ui/RouteProposalCard";
+import {
+  markPendingCardOfferSubmitted,
+  recordPendingCardOffer,
+  useCompanionTarget,
+} from "./modules/companion/ui/companion-target-store";
 import { BUILTIN_SVGS } from "./visuals";
 
 interface LightboxItem {
@@ -106,6 +111,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   }, [lightbox]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const initializedCardRef = useRef<string | null>(null);
+  const insertSubCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!card || initializedCardRef.current === card.id) return;
@@ -134,6 +140,8 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
   useEffect(() => {
     return () => {
+      insertSubCleanupRef.current?.();
+      insertSubCleanupRef.current = null;
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
@@ -142,9 +150,18 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
   }, []);
 
   const companionThreadId = props.message.threadId;
+  const activeTarget = useCompanionTarget(companionThreadId);
+  const effectiveMainThreadId =
+    activeTarget !== null ? activeTarget.mainThreadId : card?.mainThreadId;
+  const isRetargeted = Boolean(
+    activeTarget &&
+      card &&
+      card.mainThreadId !== undefined &&
+      activeTarget.mainThreadId !== card.mainThreadId,
+  );
   const mainComposer = useMemo(
-    () => findMainComposer(composers, companionThreadId, card?.mainThreadId),
-    [composers, companionThreadId, card?.mainThreadId],
+    () => findMainComposer(composers, companionThreadId, effectiveMainThreadId),
+    [composers, companionThreadId, effectiveMainThreadId],
   );
   const mainComposerRef = useRef<PluginComposerApi | null>(mainComposer);
   mainComposerRef.current = mainComposer;
@@ -200,10 +217,38 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
         void rpc.call("recordGlossaryUse", { terms: usedTerms }).catch(() => undefined);
       }
 
+      const isNewThreadComposer =
+        composer.scope?.kind === "new-thread" ||
+        (composer as { kind?: string }).kind === "new-thread" ||
+        effectiveMainThreadId === null;
+      const companionTitle =
+        activeTarget?.companionTitle || card?.title || "🔥 Профи Инженер";
+
       if (submitNow) {
         setSubmitting(true);
         try {
-          await submitComposerAfterReplace(() => mainComposerRef.current, finalPrompt);
+          if (isNewThreadComposer && companionThreadId) {
+            recordPendingCardOffer({
+              companionThreadId,
+              companionTitle,
+              projectId: activeTarget?.projectId ?? null,
+              sourceScopeKey: activeTarget?.scopeKey ?? null,
+              cardId: card?.id ?? null,
+              promptText: finalPrompt,
+              submitted: true,
+            });
+            await submitComposerAfterReplace(() => mainComposerRef.current, finalPrompt, {
+              experimentalData: {
+                kind: "profi-card-send",
+                companionThreadId,
+                companionTitle,
+                cardId: card?.id ?? null,
+                sourceScopeKey: activeTarget?.scopeKey ?? null,
+              },
+            });
+          } else {
+            await submitComposerAfterReplace(() => mainComposerRef.current, finalPrompt);
+          }
           setStatusMsg(tr("cardSentLeft"));
         } catch (err) {
           setStatusMsg(
@@ -213,10 +258,40 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
           setSubmitting(false);
         }
       } else {
+        if (isNewThreadComposer && companionThreadId) {
+          recordPendingCardOffer({
+            companionThreadId,
+            companionTitle,
+            projectId: activeTarget?.projectId ?? null,
+            sourceScopeKey: activeTarget?.scopeKey ?? null,
+            cardId: card?.id ?? null,
+            promptText: finalPrompt,
+            submitted: false,
+          });
+          insertSubCleanupRef.current?.();
+          insertSubCleanupRef.current = null;
+          if (typeof composer.onSubmitted === "function") {
+            insertSubCleanupRef.current = composer.onSubmitted(() => {
+              markPendingCardOfferSubmitted(companionThreadId, card?.id ?? null);
+              insertSubCleanupRef.current?.();
+              insertSubCleanupRef.current = null;
+            });
+          }
+        }
         setStatusMsg(tr("cardInsertedLeft"));
       }
     },
-    [card, finalPrompt, rpc, selectedTerms, submitting, tr],
+    [
+      activeTarget,
+      card,
+      companionThreadId,
+      effectiveMainThreadId,
+      finalPrompt,
+      rpc,
+      selectedTerms,
+      submitting,
+      tr,
+    ],
   );
 
   const undoDraft = useCallback(() => {
@@ -614,7 +689,7 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
       {/* LEAD ROUTE PROPOSAL */}
       {card.kind === "route-proposal" && card.proposal && (
-        <RouteProposalCard proposal={card.proposal} />
+        <RouteProposalCard proposal={card.proposal} companionThreadId={companionThreadId} />
       )}
 
       {/* ON-DEMAND AUDIO EXPLAINER */}
@@ -815,7 +890,11 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
             )}
 
             {hasPrompt && (
-              <div className="pe-bridge-actions">
+              <>
+                {isRetargeted && (
+                  <div className="pe-card-target-hint">{tr("cardTargetsCurrentChatHint")}</div>
+                )}
+                <div className="pe-bridge-actions">
                 <button
                   type="button"
                   className="pe-btn-secondary"
@@ -854,7 +933,8 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
                 >
                   ⭐
                 </button>
-              </div>
+                </div>
+              </>
             )}
           </div>
         );

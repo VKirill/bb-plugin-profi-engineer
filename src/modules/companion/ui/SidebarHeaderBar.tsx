@@ -1,6 +1,10 @@
-import type { ReactNode } from "react";
-import type { CompanionSummary } from "../../../client-contract";
-import type { I18nKey } from "../../i18n/index";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { CompanionHistoryGroup, CompanionSummary } from "../../../client-contract";
+import type { I18nKey, Locale } from "../../i18n/index";
+import {
+  filterGroupedCompanions,
+  partitionCompanionGroups,
+} from "../models/history-grouping";
 
 export type SidebarTabId = "chat" | "prompts" | "roles" | "glossary";
 
@@ -19,6 +23,9 @@ export interface SidebarHeaderBarProps {
   onReset: () => void;
   settingsOpen: boolean;
   onOpenSettings: () => void;
+  locale: Locale;
+  currentScopeKey: string;
+  currentMainThreadId: string | null;
   tr: (key: I18nKey, vars?: Record<string, string | number>) => string;
   /** Optional slot for Phase 2 per-left-chat mode switcher («Выкл / Слежу / Веду»). */
   modeSwitcherSlot?: ReactNode;
@@ -26,9 +33,15 @@ export interface SidebarHeaderBarProps {
   progressSlot?: ReactNode;
 }
 
-function formatShortTime(ts: number): string {
+const GROUP_TITLE_KEYS: Record<CompanionHistoryGroup, I18nKey> = {
+  "this-thread": "historyGroupThisThread",
+  "this-section": "historyGroupThisSection",
+  "whole-project": "historyGroupWholeProject",
+};
+
+function formatShortTime(ts: number, locale: Locale): string {
   try {
-    return new Date(ts).toLocaleString("ru-RU", {
+    return new Date(ts).toLocaleString(locale === "en" ? "en-US" : "ru-RU", {
       day: "2-digit",
       month: "2-digit",
       hour: "2-digit",
@@ -54,10 +67,48 @@ export function SidebarHeaderBar({
   onReset,
   settingsOpen,
   onOpenSettings,
+  locale,
+  currentScopeKey,
+  currentMainThreadId,
   tr,
   modeSwitcherSlot,
   progressSlot,
 }: SidebarHeaderBarProps) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const historyAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!historyOpen) {
+      setSearchQuery("");
+      return;
+    }
+    searchInputRef.current?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onToggleHistory();
+      }
+    };
+    const onPointerDown = (event: MouseEvent) => {
+      const anchor = historyAnchorRef.current;
+      if (anchor && !anchor.contains(event.target as Node)) {
+        onToggleHistory();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [historyOpen, onToggleHistory]);
+
+  const groups = useMemo(() => {
+    const filtered = filterGroupedCompanions(historyItems, searchQuery);
+    return partitionCompanionGroups(filtered);
+  }, [historyItems, searchQuery]);
+
   return (
     <>
       <div className="pe-topbar">
@@ -122,7 +173,7 @@ export function SidebarHeaderBar({
           >
             {isCallOpen ? tr("callEnd") : tr("callStart")}
           </button>
-          <div className="pe-history-anchor">
+          <div className="pe-history-anchor" ref={historyAnchorRef}>
             <button
               type="button"
               className={`pe-icon-btn ${historyOpen ? "active" : ""}`}
@@ -144,20 +195,94 @@ export function SidebarHeaderBar({
                     {tr("historyNew")}
                   </button>
                 </div>
+                {historyItems.length > 0 && (
+                  <div className="pe-history-search-wrap">
+                    <input
+                      ref={searchInputRef}
+                      type="search"
+                      className="pe-history-search-input"
+                      placeholder={tr("historySearchPlaceholder")}
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        className="pe-history-search-clear"
+                        aria-label={tr("historySearchClearAria")}
+                        onClick={() => {
+                          setSearchQuery("");
+                          searchInputRef.current?.focus();
+                        }}
+                      >
+                        ✕
+                      </button>
+                    )}
+                  </div>
+                )}
                 {historyItems.length === 0 ? (
                   <div className="pe-history-empty">{tr("historyEmpty")}</div>
+                ) : groups.length === 0 ? (
+                  <div className="pe-history-empty">{tr("historyNoMatches")}</div>
                 ) : (
                   <div className="pe-history-list">
-                    {historyItems.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className={`pe-history-item ${item.id === activeCompanionId ? "active" : ""}`}
-                        onClick={() => onSelectCompanion(item.id)}
-                      >
-                        <span className="pe-history-title">{item.title}</span>
-                        <span className="pe-history-time">{formatShortTime(item.createdAt)}</span>
-                      </button>
+                    {groups.map((group) => (
+                      <div key={group.group} className="pe-history-group">
+                        <div className="pe-history-group-head">
+                          <span>{tr(GROUP_TITLE_KEYS[group.group])}</span>
+                          <span>{group.items.length}</span>
+                        </div>
+                        {group.items.map((item) => {
+                          const isHere =
+                            item.id === activeCompanionId ||
+                            item.boundScopeKey === currentScopeKey;
+                          const boundLabel = isHere
+                            ? tr("historyBoundHere")
+                            : item.boundScopeKey?.startsWith("new-thread:")
+                              ? tr("historyBoundNewThread")
+                              : item.boundMainThreadId
+                                ? tr("historyBoundPrefix", {
+                                    title: item.boundMainTitle || item.boundMainThreadId,
+                                  })
+                                : tr("historyBoundDetached");
+                          const showLegacyBadge =
+                            item.legacyLifecycleOwnerId != null &&
+                            item.legacyLifecycleOwnerId !== "" &&
+                            item.legacyLifecycleOwnerId !== currentMainThreadId;
+
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              className={`pe-history-item ${item.id === activeCompanionId ? "active" : ""}`}
+                              onClick={() => onSelectCompanion(item.id)}
+                            >
+                              <div className="pe-history-item-top">
+                                <span className="pe-history-title">{item.title}</span>
+                                <span className="pe-history-time">
+                                  {formatShortTime(item.updatedAt ?? item.createdAt, locale)}
+                                </span>
+                              </div>
+                              <div className="pe-history-item-meta">
+                                <span
+                                  className={`pe-history-bound-chip ${isHere ? "is-here" : ""}`}
+                                  title={boundLabel}
+                                >
+                                  {boundLabel}
+                                </span>
+                                {showLegacyBadge && (
+                                  <span
+                                    className="pe-history-legacy-badge"
+                                    title={tr("historyLegacyOwnerHint")}
+                                  >
+                                    ⚠ {tr("historyLegacyOwnerBadge")}
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
                     ))}
                   </div>
                 )}

@@ -12,6 +12,7 @@ import {
   useBbContext,
   useComposer,
   useComposers,
+  useRealtime,
   useRpc,
   type ExperimentalThreadTabProps,
   type NewThreadRequest,
@@ -23,10 +24,19 @@ import {
   findMainComposer,
   replaceComposerText,
 } from "./src/cards";
-import { clientReadContract } from "./src/client-contract";
+import { clientReadContract, type LeadBlockingRunSummary } from "./src/client-contract";
 import type { rpcContract } from "./src/contract";
+import { COMPANION_CHANGED_EVENT, CONTINUE_OFFER_CHANGED_EVENT } from "./src/events";
 import { ProfiGlossaryTab } from "./src/glossary";
+import { ContinueProfiBanner } from "./src/modules/companion/ui/ContinueProfiBanner";
+import { LeadConflictBanner } from "./src/modules/companion/ui/LeadConflictBanner";
 import { SidebarHeaderBar, type SidebarTabId } from "./src/modules/companion/ui/SidebarHeaderBar";
+import {
+  clearCompanionTarget,
+  consumePendingCardOffer,
+  peekPendingCardOffer,
+  setCompanionTarget,
+} from "./src/modules/companion/ui/companion-target-store";
 import { CopilotModeSwitcher } from "./src/modules/copilot/ui/CopilotModeSwitcher";
 import { LeadProgressBar } from "./src/modules/copilot/ui/LeadProgressBar";
 import { PromptsLibraryTab } from "./src/modules/prompts/ui/PromptsLibraryTab";
@@ -127,7 +137,18 @@ function ProfiEngineerSidebar(props: {
   const historyQuery = experimental_useRpcQuery({
     contract: clientReadContract,
     method: "listCompanions",
-    input: { scopeKey, mainThreadId: props.mainThreadId, projectId: props.projectId },
+    input: {
+      scopeKey,
+      mainThreadId: props.mainThreadId,
+      projectId: props.projectId,
+      sectionId: props.sectionId,
+    },
+  });
+  const continueOfferQuery = experimental_useRpcQuery({
+    contract: clientReadContract,
+    method: "getContinueOffer",
+    input: { scopeKey },
+    enabled: Boolean(props.mainThreadId),
   });
   const prefsQuery = experimental_useRpcQuery({
     contract: clientReadContract,
@@ -146,8 +167,17 @@ function ProfiEngineerSidebar(props: {
   const [startError, setStartError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [pendingLeadConflict, setPendingLeadConflict] = useState<
+    | { action: "select"; targetThreadId: string; runs: LeadBlockingRunSummary[] }
+    | { action: "reset"; runs: LeadBlockingRunSummary[] }
+    | null
+  >(null);
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const [rebindBusyToast, setRebindBusyToast] = useState(false);
+  const [offerBusy, setOfferBusy] = useState(false);
 
   const historyItems = historyQuery.data?.items ?? [];
+  const continueOffer = continueOfferQuery.data?.offer ?? null;
 
   const companionId = useMemo(() => {
     if (localOverride && localOverride.scopeKey === scopeKey) {
@@ -158,6 +188,82 @@ function ProfiEngineerSidebar(props: {
     }
     return readCachedCompanion(scopeKey);
   }, [companionQuery.data, localOverride, scopeKey]);
+
+  const activeCompanionTitle = useMemo(() => {
+    if (!companionId) return null;
+    const matched = historyItems.find((item) => item.id === companionId);
+    return matched?.title ?? null;
+  }, [companionId, historyItems]);
+
+  useEffect(() => {
+    setPendingLeadConflict(null);
+    setRebindBusyToast(false);
+  }, [scopeKey]);
+
+  useEffect(() => {
+    if (!rebindBusyToast) return;
+    const timer = window.setTimeout(() => setRebindBusyToast(false), 6000);
+    return () => window.clearTimeout(timer);
+  }, [rebindBusyToast]);
+
+  // Keep live companion target synced so cards inside this companion always target the current left chat.
+  useEffect(() => {
+    if (!companionId) return;
+    setCompanionTarget(companionId, {
+      scopeKey,
+      mainThreadId: props.mainThreadId,
+      projectId: props.projectId ?? null,
+      companionTitle: activeCompanionTitle,
+    });
+    return () => {
+      clearCompanionTarget(companionId, scopeKey);
+    };
+  }, [activeCompanionTitle, companionId, props.mainThreadId, props.projectId, scopeKey]);
+
+  // Register a pending card-send / card-insert Continue offer on a fresh left chat (never auto-rebinds).
+  useEffect(() => {
+    if (!props.mainThreadId || companionId || companionQuery.data === undefined) return;
+    const pending = peekPendingCardOffer({ projectId: props.projectId ?? null });
+    if (!pending) return;
+    if (pending.sourceScopeKey === scopeKey) return;
+    const isFreshInsert = Date.now() - pending.createdAt <= 2 * 60 * 1000;
+    if (!pending.submitted && !isFreshInsert) return;
+    const consumed = consumePendingCardOffer({ projectId: props.projectId ?? null });
+    if (!consumed) return;
+    void rpc
+      .call("registerContinueOffer", {
+        scopeKey,
+        companionThreadId: consumed.companionThreadId,
+        companionTitle: consumed.companionTitle,
+        sourceScopeKey: consumed.sourceScopeKey,
+        cardId: consumed.cardId,
+      })
+      .then(() => {
+        void continueOfferQuery.refetch();
+      })
+      .catch(() => undefined);
+  }, [companionId, companionQuery.data, continueOfferQuery, props.mainThreadId, props.projectId, rpc, scopeKey]);
+
+  useRealtime(COMPANION_CHANGED_EVENT, (payload) => {
+    const rec =
+      payload && typeof payload === "object"
+        ? (payload as { scopeKey?: unknown; companionThreadId?: unknown })
+        : null;
+    if (!rec || rec.scopeKey === scopeKey || (companionId && rec.companionThreadId === companionId)) {
+      void companionQuery.refetch();
+    }
+    void historyQuery.refetch();
+  });
+
+  useRealtime(CONTINUE_OFFER_CHANGED_EVENT, (payload) => {
+    const rec =
+      payload && typeof payload === "object"
+        ? (payload as { scopeKey?: unknown })
+        : null;
+    if (!rec || rec.scopeKey === scopeKey) {
+      void continueOfferQuery.refetch();
+    }
+  });
 
   const personaQuery = experimental_useRpcQuery({
     contract: clientReadContract,
@@ -245,13 +351,17 @@ function ProfiEngineerSidebar(props: {
       lastSyncedDraftRef.current = null;
       return;
     }
-    const key = `${companionId}:${mainDraftText}`;
+    const key = `${scopeKey}:${companionId}:${mainDraftText}`;
     if (lastSyncedDraftRef.current === key) return;
     let cancelled = false;
     let retryTimer: number | null = null;
     const syncOnce = async (allowRetry: boolean) => {
       try {
-        const res = await rpc.call("syncMainDraft", { companionThreadId: companionId, mainDraftText });
+        const res = await rpc.call("syncMainDraft", {
+          companionThreadId: companionId,
+          mainDraftText,
+          scopeKey,
+        });
         if (!cancelled && res.ok) {
           lastSyncedDraftRef.current = key;
           return;
@@ -269,7 +379,7 @@ function ProfiEngineerSidebar(props: {
       window.clearTimeout(timer);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
     };
-  }, [companionId, mainComposer, mainDraftText, rpc]);
+  }, [companionId, mainComposer, mainDraftText, rpc, scopeKey]);
 
   useEffect(() => {
     return () => {
@@ -403,32 +513,111 @@ function ProfiEngineerSidebar(props: {
     }
   }, [locale, props.mainThreadId, props.projectId, props.sectionId, pulling, rpc, scopeKey, starting]);
 
-  const handleReset = useCallback(async () => {
-    setHistoryOpen(false);
-    writeCachedCompanion(scopeKey, null);
-    setLocalOverride({ scopeKey, threadId: null });
-    setLiveNotes([]);
-    setTranscript([]);
-    await rpc.call("resetCompanion", { scopeKey });
-  }, [rpc, scopeKey]);
-
-  const handleSelectCompanion = useCallback(
-    async (threadId: string) => {
+  const handleReset = useCallback(
+    async (opts?: { leadConflictAction?: "stop-tracking" }) => {
       setHistoryOpen(false);
       setStartError(null);
-      const prevId = companionId;
-      writeCachedCompanion(scopeKey, threadId);
-      setLocalOverride({ scopeKey, threadId });
       try {
-        await rpc.call("selectCompanion", { scopeKey, companionThreadId: threadId });
+        const res = await rpc.call("resetCompanion", {
+          scopeKey,
+          ...(opts?.leadConflictAction ? { leadConflictAction: opts.leadConflictAction } : {}),
+        });
+        if (res.status === "blocked_by_lead") {
+          setPendingLeadConflict({
+            action: "reset",
+            runs: res.blockingRuns ?? [],
+          });
+          return;
+        }
+        setPendingLeadConflict(null);
+        writeCachedCompanion(scopeKey, null);
+        setLocalOverride({ scopeKey, threadId: null });
+        setLiveNotes([]);
+        setTranscript([]);
+        void companionQuery.refetch();
+        void historyQuery.refetch();
       } catch (err) {
-        writeCachedCompanion(scopeKey, prevId);
-        setLocalOverride({ scopeKey, threadId: prevId });
         setStartError(err instanceof Error ? err.message : String(err));
       }
     },
-    [companionId, rpc, scopeKey],
+    [companionQuery, historyQuery, rpc, scopeKey],
   );
+
+  const handleSelectCompanion = useCallback(
+    async (threadId: string, opts?: { leadConflictAction?: "stop-tracking" }) => {
+      setHistoryOpen(false);
+      setStartError(null);
+      try {
+        const res = await rpc.call("selectCompanion", {
+          scopeKey,
+          companionThreadId: threadId,
+          projectId: props.projectId ?? null,
+          sectionId: props.sectionId ?? null,
+          ...(opts?.leadConflictAction ? { leadConflictAction: opts.leadConflictAction } : {}),
+        });
+        if (res.status === "blocked_by_lead") {
+          setPendingLeadConflict({
+            action: "select",
+            targetThreadId: threadId,
+            runs: res.blockingRuns ?? [],
+          });
+          return;
+        }
+        const selectedId = res.companionThreadId ?? threadId;
+        setPendingLeadConflict(null);
+        writeCachedCompanion(scopeKey, selectedId);
+        setLocalOverride({ scopeKey, threadId: selectedId });
+        if (res.companionBusy) {
+          setRebindBusyToast(true);
+        }
+        void companionQuery.refetch();
+        void historyQuery.refetch();
+        void continueOfferQuery.refetch();
+      } catch (err) {
+        setStartError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [companionQuery, continueOfferQuery, historyQuery, props.projectId, props.sectionId, rpc, scopeKey],
+  );
+
+  const handleAcceptContinueOffer = useCallback(async () => {
+    if (!continueOffer || offerBusy) return;
+    setOfferBusy(true);
+    try {
+      await handleSelectCompanion(continueOffer.companionThreadId);
+    } finally {
+      setOfferBusy(false);
+    }
+  }, [continueOffer, handleSelectCompanion, offerBusy]);
+
+  const handleDismissContinueOffer = useCallback(async () => {
+    if (offerBusy) return;
+    setOfferBusy(true);
+    try {
+      await rpc.call("dismissContinueOffer", { scopeKey });
+      void continueOfferQuery.refetch();
+    } catch (err) {
+      setStartError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOfferBusy(false);
+    }
+  }, [continueOfferQuery, offerBusy, rpc, scopeKey]);
+
+  const handleStopAndProceedConflict = useCallback(async () => {
+    if (!pendingLeadConflict || conflictBusy) return;
+    setConflictBusy(true);
+    try {
+      if (pendingLeadConflict.action === "reset") {
+        await handleReset({ leadConflictAction: "stop-tracking" });
+      } else {
+        await handleSelectCompanion(pendingLeadConflict.targetThreadId, {
+          leadConflictAction: "stop-tracking",
+        });
+      }
+    } finally {
+      setConflictBusy(false);
+    }
+  }, [conflictBusy, handleReset, handleSelectCompanion, pendingLeadConflict]);
 
   const toLiveComposer = useCallback((): LiveComposerLike | null => {
     const c = mainComposerRef.current;
@@ -631,6 +820,9 @@ function ProfiEngineerSidebar(props: {
         onReset={() => void handleReset()}
         settingsOpen={settingsOpen}
         onOpenSettings={() => setSettingsOpen(true)}
+        locale={locale}
+        currentScopeKey={scopeKey}
+        currentMainThreadId={props.mainThreadId}
         tr={tr}
         modeSwitcherSlot={
           props.mainThreadId ? (
@@ -647,6 +839,33 @@ function ProfiEngineerSidebar(props: {
           ) : undefined
         }
       />
+
+      {pendingLeadConflict && (
+        <LeadConflictBanner
+          action={pendingLeadConflict.action}
+          runs={pendingLeadConflict.runs}
+          busy={conflictBusy}
+          onWait={() => setPendingLeadConflict(null)}
+          onStopAndProceed={() => void handleStopAndProceedConflict()}
+          tr={tr}
+        />
+      )}
+
+      {rebindBusyToast && (
+        <div className="pe-rebind-busy-toast" role="status">
+          {tr("companionMovedWhileBusyToast")}
+        </div>
+      )}
+
+      {continueOffer && continueOffer.companionThreadId !== companionId && (
+        <ContinueProfiBanner
+          offer={continueOffer}
+          busy={offerBusy}
+          onAccept={() => void handleAcceptContinueOffer()}
+          onDismiss={() => void handleDismissContinueOffer()}
+          tr={tr}
+        />
+      )}
 
       {isCallOpen && (
         <div className="pe-live-panel">

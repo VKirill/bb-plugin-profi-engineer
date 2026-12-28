@@ -6,10 +6,12 @@ import { COPILOT_CHANGED_EVENT } from "../../../events";
 import type { ProfiCardProposal } from "../../../types";
 import type { I18nKey } from "../../i18n/index";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
+import { useCompanionTarget } from "../../companion/ui/companion-target-store";
 import type { CopilotProposalStatus, CopilotRoute, LeadStage } from "../models/types";
 
 export interface RouteProposalCardProps {
   proposal: ProfiCardProposal;
+  companionThreadId?: string;
 }
 
 const ROUTE_LABEL_KEYS: Record<CopilotRoute, I18nKey> = {
@@ -38,9 +40,16 @@ const STATUS_LABEL_KEYS: Record<CopilotProposalStatus, I18nKey> = {
   rejected: "copilot.lead.status.rejected",
 };
 
-export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
+export function RouteProposalCard({ proposal, companionThreadId }: RouteProposalCardProps) {
   const rpc = useRpc<typeof rpcContract>();
   const { locale, tr } = useProfiLocale();
+  const activeTarget = useCompanionTarget(companionThreadId);
+  const isOtherScope = Boolean(
+    activeTarget &&
+      activeTarget.scopeKey &&
+      proposal.scopeKey &&
+      activeTarget.scopeKey !== proposal.scopeKey,
+  );
 
   const statusQuery = experimental_useRpcQuery({
     contract: clientReadContract,
@@ -91,7 +100,14 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
   const displayError = errorMsg || (status === "failed" ? liveProposal?.error : undefined);
 
   const handleConfirm = useCallback(async () => {
-    if (confirmingRef.current || rejectingRef.current || status !== "pending" || handoffBlocked || leadModeInactive) {
+    if (
+      isOtherScope ||
+      confirmingRef.current ||
+      rejectingRef.current ||
+      status !== "pending" ||
+      handoffBlocked ||
+      leadModeInactive
+    ) {
       return;
     }
     confirmingRef.current = true;
@@ -123,10 +139,11 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
         confirmingRef.current = false;
       }
     }
-  }, [handoffBlocked, leadModeInactive, locale, proposal.proposalId, proposal.scopeKey, rpc, status, statusQuery, tr]);
+  }, [handoffBlocked, isOtherScope, leadModeInactive, locale, proposal.proposalId, proposal.scopeKey, rpc, status, statusQuery, tr]);
 
   const handleReject = useCallback(async () => {
     if (
+      isOtherScope ||
       rejectingRef.current ||
       submitting !== null ||
       (status !== "pending" && status !== "awaiting_decision")
@@ -161,12 +178,14 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
         rejectingRef.current = false;
       }
     }
-  }, [proposal.proposalId, proposal.scopeKey, rpc, status, statusQuery, submitting, tr]);
+  }, [isOtherScope, proposal.proposalId, proposal.scopeKey, rpc, status, statusQuery, submitting, tr]);
 
   const isPending = status === "pending";
   const isAwaitingDecision = status === "awaiting_decision";
-  const confirmDisabled = Boolean(submitting) || !isPending || handoffBlocked || leadModeInactive;
-  const cancelDisabled = Boolean(submitting) || (!isPending && !isAwaitingDecision);
+  const confirmDisabled =
+    Boolean(submitting) || !isPending || handoffBlocked || leadModeInactive || isOtherScope;
+  const cancelDisabled =
+    Boolean(submitting) || (!isPending && !isAwaitingDecision) || isOtherScope;
 
   return (
     <div className={`pe-proposal status-${status}`}>
@@ -208,6 +227,12 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
         </div>
       )}
 
+      {isOtherScope && (
+        <div className="pe-proposal-notice pe-proposal-notice-warn" role="status">
+          {tr("routeProposalOtherThreadHint")}
+        </div>
+      )}
+
       {handoffBlocked && (
         <div className="pe-proposal-notice pe-proposal-notice-warn" role="status">
           {tr("copilot.lead.handoffUnavailable")}
@@ -238,7 +263,13 @@ export function RouteProposalCard({ proposal }: RouteProposalCardProps) {
             type="button"
             className="pe-btn-primary pe-proposal-confirm-btn"
             disabled={confirmDisabled}
-            title={handoffBlocked ? tr("copilot.lead.handoffUnavailable") : undefined}
+            title={
+              isOtherScope
+                ? tr("routeProposalOtherThreadHint")
+                : handoffBlocked
+                  ? tr("copilot.lead.handoffUnavailable")
+                  : undefined
+            }
             onClick={() => void handleConfirm()}
           >
             {submitting === "confirm" ? tr("copilot.lead.confirming") : tr("copilot.lead.confirm")}

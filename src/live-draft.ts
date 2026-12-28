@@ -96,12 +96,22 @@ export async function submitComposerAfterReplace(
   opts?: {
     maxWaitMs?: number;
     waitStep?: () => Promise<void>;
+    experimentalData?: Record<string, unknown>;
   },
 ): Promise<void> {
   const target = expectedText.trim();
   const maxWaitMs = opts?.maxWaitMs ?? 500;
   const waitStep = opts?.waitStep ?? defaultWaitFrame;
   const deadline = Date.now() + maxWaitMs;
+
+  const invokeSubmit = (composer: Pick<LiveComposerLike, "text" | "submit">): Promise<void> => {
+    if (opts?.experimentalData !== undefined) {
+      return (
+        composer.submit as (options?: { experimental_data?: Record<string, unknown> }) => Promise<void>
+      )({ experimental_data: opts.experimentalData });
+    }
+    return composer.submit();
+  };
 
   let current = getComposer();
   if (!current) {
@@ -128,7 +138,7 @@ export async function submitComposerAfterReplace(
   }
 
   try {
-    await current.submit();
+    await invokeSubmit(current);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (!EMPTY_SUBMIT_RACE_RE.test(msg)) {
@@ -138,7 +148,7 @@ export async function submitComposerAfterReplace(
     await waitStep();
     const fresh = getComposer();
     if (!fresh) throw err;
-    await fresh.submit();
+    await invokeSubmit(fresh);
   }
 }
 
