@@ -6,7 +6,7 @@ Profi Engineer organizes its right sidebar into four tabs (**Chat**, **Prompts**
 
 ## 1. Companion Chat (`Chat`)
 
-The **Chat** tab embeds BB's native `<ThreadChat variant="compact" />` running inside an isolated companion thread linked to the current main thread (or New Thread scope) via `lifecycleOwnerThreadId`.
+The **Chat** tab embeds BB's native `<ThreadChat variant="compact" />` running inside a durable hidden companion thread (`visibility: "hidden"`, omitting `lifecycleOwnerThreadId`, `parentThreadId`, and `sourceThreadId`) so your Profi dialogs survive archiving or deleting the original left chat.
 
 - **Zero clutter on the left:** exploratory brainstorming, reference URLs, screenshots, and plain-language explanations stay on the right until you explicitly push a prompt left.
 - **Draft detection:** if you have an unsent draft in the left composer, Profi Engineer surfaces a draft spotlight banner and offers **🧪 Critique my draft ruthlessly**.
@@ -15,7 +15,12 @@ The **Chat** tab embeds BB's native `<ThreadChat variant="compact" />` running i
   - **✨ Pick craft terms for my next reply** — runs Reverse Glossary to surface 2–4 exact craft terms.
   - **🎨 Pick a visual style (3–4 options)** — generates a visual style gallery with sandboxed HTML/CSS previews.
   - **🧪 Critique my draft / task ruthlessly** — scores weaknesses and suggests concrete improvements.
-- **Switchable dialog history (`🕒`):** browse past companion threads for the current chat or project, or click **+ New** to start a clean dialog while preserving previous history.
+- **Shared 3-group searchable history (`🕒`) & exclusive 1:1 rebinding:**
+  - Browse and filter past Profi dialogs across **This chat**, **This section** (native BB `sectionId`; omitted when the chat is unsectioned), and **Whole project**, displaying each dialog's title, localized timestamp, and currently bound left chat. Background workers, archived threads, and dialogs from other projects are excluded.
+  - Selecting a Profi dialog binds it exclusively 1:1 to the active left chat while preserving its history entry on the previous left thread, notifies the companion via a hidden `agent-only` rebind notice, cleans up pending Watch turns / queued BB messages on detach, and live re-targets historical cards in that dialog to the new left chat.
+  - If a Lead run is active on the current or source scope, Profi asks for explicit confirmation (**Wait for result** vs **Stop tracking & move/start fresh**) before detaching. Legacy pre-update companions retain their original lifecycle owner and show a soft warning badge when moved.
+  - Click **+ New** to start a clean dialog while preserving previous history.
+- **Continue with this Profi banner:** after you send or insert a card prompt into a new left chat, Profi offers a non-automatic 1-click **Continue with this Profi** banner (24h TTL) to rebind that Profi dialog to the new left chat on demand.
 
 ## 2. Interactive Prompt Cards (`profi-card`)
 
@@ -29,7 +34,7 @@ The companion agent emits structured cards via the `profi_emit_card` tool. Every
 | `visual-card` | Explain a concept or show a draft screen | Built-in SVG, Wikimedia reference photo, or sandboxed HTML/CSS mockup iframe |
 | `prompt-bridge` | Final ready-to-send prompt with optional explanation | Plain-language summary, optional 1-click **▶ Listen to explanation** (Gemini 3.8 TTS), prompt preview & send actions |
 | `critic` | Honest critique of a draft or agent reply | Numeric score (`/ 10`), concrete weak spots, and fix-oriented prompt |
-| `route-proposal` | Lead-mode execution launch proposal (`profi_propose_launch`) | Target route (`self`, `left-thread`, `new-thread`, `handoff`), summary, and explicit **Confirm** / **Cancel** controls |
+| `route-proposal` | Lead-mode execution launch proposal (`profi_propose_launch`) | Target route (`self`, `left-thread`, `new-thread`, `handoff`), cross-scope guard against stale proposals from another left chat, summary, and explicit **Confirm** / **Cancel** controls |
 
 ## 3. Saved Prompts Library (`Prompts`)
 

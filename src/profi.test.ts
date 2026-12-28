@@ -713,14 +713,21 @@ test("server.ts integration: pagination across pages, partial 0-message window, 
   }
 });
 
-test("server.ts integration: selectCompanion enforces strict ownership and fails closed on metadata error", async () => {
+test("server.ts integration: selectCompanion allows same-project rebinding and fails closed on cross-project, worker, archived, and metadata error", async () => {
   const host = createMockBb({
     threads: {
-      thr_comp_a: { id: "thr_comp_a", parentThreadId: "thr_A", projectId: "proj_1" },
-      thr_comp_err: { id: "thr_comp_err", parentThreadId: "thr_A", projectId: "proj_1" },
+      thr_A: { id: "thr_A", projectId: "proj_1", sectionId: "sec_1", title: "Thread A" },
+      thr_B: { id: "thr_B", projectId: "proj_1", sectionId: "sec_1", title: "Thread B" },
+      thr_other: { id: "thr_other", projectId: "proj_other", sectionId: "sec_other", title: "Other Project" },
+      thr_comp_a: { id: "thr_comp_a", projectId: "proj_1", title: "🔥 Профи A" },
+      thr_comp_err: { id: "thr_comp_err", projectId: "proj_1", title: "🔥 Профи Err" },
+      thr_worker: { id: "thr_worker", projectId: "proj_1", title: "📚 Словарь · card_1" },
+      thr_archived: { id: "thr_archived", projectId: "proj_1", archivedAt: 1700000000000, title: "🔥 Профи Old" },
     },
     metadata: {
-      thr_comp_a: { role: "profi-companion", mainThreadId: "thr_A" },
+      thr_comp_a: { role: "profi-companion", mainThreadId: "thr_A", scopeKey: "thread:thr_A", projectId: "proj_1" },
+      thr_worker: { role: "profi-glossary-worker" },
+      thr_archived: { role: "profi-companion", mainThreadId: "thr_A", scopeKey: "thread:thr_A", projectId: "proj_1" },
     },
     failMetadataFor: new Set(["thr_comp_err"]),
   });
@@ -728,21 +735,47 @@ test("server.ts integration: selectCompanion enforces strict ownership and fails
   try {
     await plugin(host.bb);
     const selectCompanion = host.getRpc().selectCompanion;
+    const getCompanion = host.getRpc().getCompanion;
 
-    // 1. Thread A companion in Thread B -> reject
-    await assert.rejects(() => selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: "thr_comp_a" }));
+    // Seed active binding on Thread A
+    await selectCompanion({ scopeKey: "thread:thr_A", companionThreadId: "thr_comp_a" });
 
-    // 2. Thread A companion on New Thread screen -> reject
-    await assert.rejects(() => selectCompanion({ scopeKey: "new-thread:proj_1", companionThreadId: "thr_comp_a" }));
-
-    // 3. Metadata read failure -> fail closed (reject)
+    // 1. Metadata read failure -> fail closed (reject)
     await assert.rejects(() => selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: "thr_comp_err" }));
 
-    // 4. Valid Thread A companion in Thread A -> succeed
-    const okRes = (await selectCompanion({ scopeKey: "thread:thr_A", companionThreadId: "thr_comp_a" })) as {
+    // 2. Worker thread -> reject
+    await assert.rejects(() => selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: "thr_worker" }));
+
+    // 3. Archived thread -> reject
+    await assert.rejects(() => selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: "thr_archived" }));
+
+    // 4. Cross-project companion -> reject (both thread scope and new-thread scope)
+    await assert.rejects(() => selectCompanion({ scopeKey: "thread:thr_other", companionThreadId: "thr_comp_a" }));
+    await assert.rejects(() => selectCompanion({ scopeKey: "new-thread:proj_other", companionThreadId: "thr_comp_a" }));
+
+    // 5. Same-project cross-thread rebind -> succeeds, transfers ownership exclusively, updates metadata
+    const moved = (await selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: "thr_comp_a" })) as {
       companionThreadId: string;
+      status?: string;
+      transferredFromScopeKey?: string | null;
     };
-    assert.equal(okRes.companionThreadId, "thr_comp_a");
+    assert.equal(moved.companionThreadId, "thr_comp_a");
+    assert.equal(moved.status, "selected");
+    assert.equal(moved.transferredFromScopeKey, "thread:thr_A");
+    assert.equal(((await getCompanion({ scopeKey: "thread:thr_A" })) as { companionThreadId: string | null }).companionThreadId, null);
+    assert.equal(((await getCompanion({ scopeKey: "thread:thr_B" })) as { companionThreadId: string | null }).companionThreadId, "thr_comp_a");
+    assert.equal(host.metadata.thr_comp_a.mainThreadId, "thr_B");
+    assert.equal(host.metadata.thr_comp_a.scopeKey, "thread:thr_B");
+
+    // 6. Same-project new-thread scope -> succeeds and updates mainThreadId to null
+    const toNew = (await selectCompanion({ scopeKey: "new-thread:proj_1", companionThreadId: "thr_comp_a" })) as {
+      companionThreadId: string;
+      transferredFromScopeKey?: string | null;
+    };
+    assert.equal(toNew.companionThreadId, "thr_comp_a");
+    assert.equal(toNew.transferredFromScopeKey, "thread:thr_B");
+    assert.equal(host.metadata.thr_comp_a.mainThreadId, null);
+    assert.equal(host.metadata.thr_comp_a.scopeKey, "new-thread:proj_1");
   } finally {
     host.cleanup();
   }
@@ -824,7 +857,7 @@ test("server.ts integration: profi_emit_card returns isError on [null] arrays, r
   }
 });
 
-test("server.ts integration: startCompanion uses lifecycleOwnerThreadId (not parentThreadId) and registers live-ws relay", async () => {
+test("server.ts integration: startCompanion spawns durable ownerless hidden thread and registers live-ws relay", async () => {
   const host = createMockBb({
     threads: {
       thr_main: { id: "thr_main", projectId: "proj_1", sectionId: "sec_1", environmentId: "env_1" },
@@ -844,8 +877,9 @@ test("server.ts integration: startCompanion uses lifecycleOwnerThreadId (not par
     assert.ok(res.companionThreadId.startsWith("thr_spawned_"));
     assert.equal(host.spawnedCalls.length, 1);
     const spawnArg = host.spawnedCalls[0];
-    assert.equal(spawnArg.parentThreadId, undefined, "must NOT set parentThreadId (avoids Active child threads & AI Factory lock)");
-    assert.equal(spawnArg.lifecycleOwnerThreadId, "thr_main");
+    assert.equal(spawnArg.parentThreadId, undefined, "must NOT set parentThreadId");
+    assert.equal(spawnArg.lifecycleOwnerThreadId, undefined, "durable companion must NOT set lifecycleOwnerThreadId");
+    assert.equal(spawnArg.sourceThreadId, undefined, "durable companion must NOT set sourceThreadId");
     assert.equal(spawnArg.visibility, "hidden");
     assert.equal(spawnArg.projectId, "proj_1");
     assert.equal(spawnArg.sectionId, "sec_1");
@@ -2172,7 +2206,10 @@ test("server.ts integration: prompts library RPC, agent tools, and startCompanio
     })) as { companionThreadId: string };
     assert.notEqual(fresh.companionThreadId, first.companionThreadId, "forceFresh must spawn a brand-new companion thread");
     assert.equal(host.spawnedCalls.length, 2);
-    assert.equal(host.spawnedCalls[1].lifecycleOwnerThreadId, "thr_main");
+    assert.equal(host.spawnedCalls[1].lifecycleOwnerThreadId, undefined);
+    assert.equal(host.spawnedCalls[1].parentThreadId, undefined);
+    assert.equal(host.spawnedCalls[1].sourceThreadId, undefined);
+    assert.equal(host.spawnedCalls[1].visibility, "hidden");
     assert.equal(host.spawnedCalls[1].prompt, "Промпт строго в чистый чат");
 
     // Previous companion thread stays preserved in history
