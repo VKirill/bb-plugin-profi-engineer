@@ -1,8 +1,17 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { experimental_useRpcQuery, useRpc, type PluginComposerApi } from "@get-bb/plugin-sdk/app";
+import {
+  Markdown,
+  experimental_useRpcQuery,
+  useRpc,
+  type PluginComposerApi,
+} from "@get-bb/plugin-sdk/app";
 import { clientReadContract } from "../../../client-contract";
 import type { rpcContract } from "../../../contract";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
+import {
+  isLongPromptMarkdown,
+  preparePromptMarkdownForDisplay,
+} from "../models/markdown-display";
 import {
   DEFAULT_PROMPT_CATEGORY,
   buildPromptSavePayload,
@@ -343,6 +352,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
   const [query, setQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [formOpen, setFormOpen] = useState(false);
+  const [formPreview, setFormPreview] = useState(false);
   const [form, setForm] = useState<PromptDraftForm>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -378,6 +388,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
           ? selectedCategory
           : "",
     });
+    setFormPreview(false);
     setFormOpen(true);
   }, [defaultCategory, selectedCategory]);
 
@@ -398,6 +409,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
       initialNote,
       initialPinned: item.pinned,
     });
+    setFormPreview(false);
     setFormOpen(true);
   }, []);
 
@@ -419,6 +431,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
       try {
         const res = await rpc.call("savePrompt", buildSavePayload());
         setForm(EMPTY_FORM);
+        setFormPreview(false);
         setFormOpen(false);
         const savedTitle = res.item.title;
         showToast(
@@ -597,14 +610,49 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
 
         {formOpen && (
           <form className="pe-prompts-form" onSubmit={(e) => void handleSaveForm(e)}>
-            <textarea
-              className="pe-textarea pe-prompts-textarea"
-              rows={4}
-              placeholder={tr("promptsBodyPlaceholder")}
-              value={form.prompt}
-              onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
-              required
-            />
+            {form.prompt.trim().length > 0 && (
+              <div className="pe-prompts-form-mode">
+                <div className="pe-seg-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={!formPreview}
+                    className={`pe-seg-tab ${!formPreview ? "active" : ""}`}
+                    onClick={() => setFormPreview(false)}
+                  >
+                    {tr("promptsFormEditTab")}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={formPreview}
+                    className={`pe-seg-tab ${formPreview ? "active" : ""}`}
+                    onClick={() => setFormPreview(true)}
+                  >
+                    {tr("promptsFormPreviewTab")}
+                  </button>
+                </div>
+              </div>
+            )}
+            {formPreview && form.prompt.trim().length > 0 ? (
+              <div className="pe-prompt-preview expanded pe-prompt-form-preview">
+                <div className="pe-prompt-preview-body">
+                  <Markdown
+                    content={preparePromptMarkdownForDisplay(form.prompt)}
+                    className="pe-md pe-prompt-md"
+                  />
+                </div>
+              </div>
+            ) : (
+              <textarea
+                className="pe-textarea pe-prompts-textarea"
+                rows={4}
+                placeholder={tr("promptsBodyPlaceholder")}
+                value={form.prompt}
+                onChange={(e) => setForm((f) => ({ ...f, prompt: e.target.value }))}
+                required
+              />
+            )}
             <div className="pe-prompts-form-row">
               <input
                 type="text"
@@ -654,6 +702,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                   className="pe-btn-secondary"
                   onClick={() => {
                     setForm(EMPTY_FORM);
+                    setFormPreview(false);
                     setFormOpen(false);
                   }}
                 >
@@ -722,9 +771,13 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
         <div className="pe-glossary-list">
           {filtered.map((item) => {
             const isExpanded = Boolean(expandedIds[item.id]);
-            const isLong = item.prompt.length > 210 || item.prompt.split("\n").length > 3;
+            const isLong = isLongPromptMarkdown(item.prompt);
+            const displayMarkdown = preparePromptMarkdownForDisplay(item.prompt);
             return (
-              <div key={item.id} className={`pe-glossary-card pe-prompt-card ${item.pinned ? "pinned" : ""}`}>
+              <article
+                key={item.id}
+                className={`pe-glossary-card pe-prompt-card ${item.pinned ? "pinned" : ""}`}
+              >
                 <div className="pe-glossary-card-head">
                   <div className="pe-glossary-names">
                     <button
@@ -772,15 +825,30 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                   </div>
                 </div>
 
-                {item.note && <div className="pe-glossary-action">→ {item.note}</div>}
+                {item.note && (
+                  <div className="pe-glossary-action pe-prompt-note">
+                    <span className="pe-prompt-note-arrow" aria-hidden="true">→</span>
+                    <Markdown
+                      content={preparePromptMarkdownForDisplay(item.note)}
+                      className="pe-md pe-prompt-note-md"
+                    />
+                  </div>
+                )}
 
-                <div className={`pe-prompt-preview ${isExpanded ? "expanded" : ""}`}>
-                  {item.prompt}
+                <div
+                  className={`pe-prompt-preview ${isExpanded ? "expanded" : ""} ${
+                    isLong && !isExpanded ? "is-clipped" : ""
+                  }`}
+                >
+                  <div className="pe-prompt-preview-body">
+                    <Markdown content={displayMarkdown} className="pe-md pe-prompt-md" />
+                  </div>
                 </div>
                 {isLong && (
                   <button
                     type="button"
-                    className="pe-link-btn pe-prompt-expand-btn"
+                    className="pe-prompt-expand-btn"
+                    aria-expanded={isExpanded}
                     onClick={() =>
                       setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
                     }
@@ -817,7 +885,7 @@ export function PromptsLibraryTab(props: PromptsLibraryTabProps) {
                       </button>
                     )}
                 </div>
-              </div>
+              </article>
             );
           })}
         </div>

@@ -29,6 +29,10 @@ export {
   upsertPromptInList,
 } from "./models/normalize.ts";
 export {
+  isLongPromptMarkdown,
+  preparePromptMarkdownForDisplay,
+} from "./models/markdown-display.ts";
+export {
   PROMPT_AUTOFILL_ROLE,
   PROMPT_AUTOFILL_TITLE_PREFIX,
   buildPromptAutofillInstructions,
