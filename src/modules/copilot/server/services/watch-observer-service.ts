@@ -532,19 +532,36 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     if (candidateScopes.size === 0) return;
 
     let activeQueuedIds: Set<string> | null = null;
-    if (opts?.checkQueueList && typeof bb.sdk?.threads?.queuedMessages?.list === "function") {
+    if (opts?.checkQueueList) {
+      if (typeof bb.sdk?.threads?.queuedMessages?.list !== "function") {
+        bb.log.debug(
+          `[copilot.watch] prune-skipped-no-queue-list companion=${companionThreadId}`,
+        );
+        return;
+      }
       try {
         const rows = await bb.sdk.threads.queuedMessages.list({ threadId: companionThreadId });
-        if (Array.isArray(rows)) {
-          activeQueuedIds = new Set(
-            rows
-              .map((row) => asRecord(row))
-              .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
-              .filter(Boolean),
+        if (!Array.isArray(rows)) {
+          bb.log.warn(
+            `[copilot.watch] prune-skipped-invalid-queue-list companion=${companionThreadId}`,
           );
+          return;
         }
-      } catch {
-        activeQueuedIds = null;
+        activeQueuedIds = new Set(
+          rows
+            .map((row) => asRecord(row))
+            .map((rec) => (typeof rec?.id === "string" ? rec.id : ""))
+            .filter(Boolean),
+        );
+      } catch (err) {
+        if (isThreadClosedError(err)) {
+          activeQueuedIds = new Set();
+        } else {
+          bb.log.warn(
+            `[copilot.watch] prune-skipped-queue-list-error companion=${companionThreadId}`,
+          );
+          return;
+        }
       }
     }
 
@@ -1708,6 +1725,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     opts?: { keepPendingTurns?: boolean },
   ): Promise<void> => {
     if (!scopeKey) return;
+    if (restorePromise) await restorePromise.catch(() => undefined);
     const keepPendingTurns = Boolean(opts?.keepPendingTurns);
     if (!keepPendingTurns) {
       bumpScopeEpoch(scopeKey, "scope-detached");

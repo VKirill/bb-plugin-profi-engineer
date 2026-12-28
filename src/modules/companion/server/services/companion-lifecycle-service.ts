@@ -51,7 +51,7 @@ export interface CompanionLifecycleServiceDeps {
     raw: unknown,
     scopeKey: string,
     locale: "en" | "ru",
-  ) => string | null;
+  ) => Promise<string | null> | string | null;
 }
 
 export interface CompanionLifecycleService {
@@ -535,8 +535,10 @@ export function createCompanionLifecycleService(
           updatedAt: now,
         };
 
-        if (detachedPrevScope && onBeforeDetachScope) {
-          await onBeforeDetachScope(detachedPrevScope, companionThreadId, {
+        const detachScopeForMovedCompanion =
+          detachedPrevScope ?? (metaScope && metaScope !== scopeKey ? metaScope : "");
+        if (companionThreadId !== prevTargetCompId && onBeforeDetachScope) {
+          await onBeforeDetachScope(detachScopeForMovedCompanion, companionThreadId, {
             keepPendingTurns: false,
           });
         }
@@ -854,7 +856,7 @@ export function createCompanionLifecycleService(
                   : "";
               const leadActivationText =
                 existingMeta.pendingLeadActivation && formatPendingLeadActivation
-                  ? formatPendingLeadActivation(
+                  ? await formatPendingLeadActivation(
                       existingMeta.pendingLeadActivation,
                       scopeKey,
                       locale,
@@ -904,6 +906,8 @@ export function createCompanionLifecycleService(
                 }
                 if (leadActivationText) {
                   metaSet.deliveredCopilotMode = "lead";
+                  metaRemove.push("pendingLeadActivation");
+                } else if (existingMeta.pendingLeadActivation !== undefined) {
                   metaRemove.push("pendingLeadActivation");
                 }
                 if (Object.keys(metaSet).length > 0 || metaRemove.length > 0) {
@@ -1116,44 +1120,77 @@ export function createCompanionLifecycleService(
     scopeKey,
     leadConflictAction,
   }) => {
-    return companionRepo.withRebindLock([`scope:${scopeKey}`], async () => {
-      if (checkLeadConflicts) {
-        const blockingRuns = await checkLeadConflicts([scopeKey]);
-        if (blockingRuns.length > 0) {
-          if (leadConflictAction !== "stop-tracking") {
-            bb.log.info(
-              `[companion.lifecycle] reset blocked-by-lead scope=${scopeKey} runs=${blockingRuns.length}`,
-            );
-            return stripUndefined({
-              ok: false,
-              status: "blocked_by_lead" as const,
-              blockingRuns,
-            });
-          }
-          await stopLeadConflicts?.([scopeKey]);
-          bb.log.info(
-            `[companion.lifecycle] reset stopped-lead-conflicts scope=${scopeKey} runs=${blockingRuns.length}`,
-          );
-        }
-      }
+    let lockedCompId = await companionRepo.getCompanionId(scopeKey);
 
-      const prevCompId = await companionRepo.getCompanionId(scopeKey);
-      const prevOwner = prevCompId
-        ? await companionRepo.getCompanionOwner(prevCompId)
-        : null;
-      await companionRepo.deleteCompanionId(scopeKey, { cacheNull: true });
-      if (prevCompId) {
-        await companionRepo.deleteCompanionOwner(prevCompId, { cacheNull: true });
-        await safeBeforeDetach(scopeKey, prevCompId, { keepPendingTurns: false });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const lockKeys = [
+        `scope:${scopeKey}`,
+        ...(lockedCompId ? [`companion:${lockedCompId}`] : []),
+      ];
+
+      const outcome = await companionRepo.withRebindLock<
+        { retry: true; nextCompId: string | null } | { retry: false; result: ResetCompanionResult }
+      >(lockKeys, async () => {
+        const prevCompId = await companionRepo.getCompanionId(scopeKey);
+        if (prevCompId !== lockedCompId && attempt === 0) {
+          return { retry: true, nextCompId: prevCompId };
+        }
+
+        if (checkLeadConflicts) {
+          const blockingRuns = await checkLeadConflicts([scopeKey]);
+          if (blockingRuns.length > 0) {
+            if (leadConflictAction !== "stop-tracking") {
+              bb.log.info(
+                `[companion.lifecycle] reset blocked-by-lead scope=${scopeKey} runs=${blockingRuns.length}`,
+              );
+              return {
+                retry: false,
+                result: stripUndefined({
+                  ok: false,
+                  status: "blocked_by_lead" as const,
+                  blockingRuns,
+                }),
+              };
+            }
+            await stopLeadConflicts?.([scopeKey]);
+            bb.log.info(
+              `[companion.lifecycle] reset stopped-lead-conflicts scope=${scopeKey} runs=${blockingRuns.length}`,
+            );
+          }
+        }
+
+        const prevOwner = prevCompId
+          ? await companionRepo.getCompanionOwner(prevCompId)
+          : null;
+
+        if (prevCompId && onBeforeDetachScope) {
+          await onBeforeDetachScope(scopeKey, prevCompId, { keepPendingTurns: false });
+        }
+
+        await companionRepo.deleteCompanionId(scopeKey, { cacheNull: true });
+        if (prevCompId) {
+          await companionRepo.deleteCompanionOwner(prevCompId, { cacheNull: true });
+        }
+        companionRepo.invalidateProjectCache(
+          prevOwner?.projectId ?? parseScopeProjectId(scopeKey),
+        );
+        bb.rpc.experimental_invalidate([
+          "companion",
+          `companion:${scopeKey}`,
+          `history:${scopeKey}`,
+        ]);
+        bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: null });
+        bb.log.info(`[companion.lifecycle] Reset companion for scope=${scopeKey}`);
+        return { retry: false, result: { ok: true, status: "reset" as const } };
+      });
+
+      if (!outcome.retry) {
+        return outcome.result;
       }
-      companionRepo.invalidateProjectCache(
-        prevOwner?.projectId ?? parseScopeProjectId(scopeKey),
-      );
-      bb.rpc.experimental_invalidate(["companion", `companion:${scopeKey}`, `history:${scopeKey}`]);
-      bb.realtime.publish(COMPANION_CHANGED_EVENT, { scopeKey, companionThreadId: null });
-      bb.log.info(`[companion.lifecycle] Reset companion for scope=${scopeKey}`);
-      return { ok: true, status: "reset" as const };
-    });
+      lockedCompId = outcome.nextCompId;
+    }
+
+    throw new Error("Could not acquire consistent companion lock during reset; please retry.");
   };
 
   const archiveCompanion: CompanionLifecycleService["archiveCompanion"] = async ({
@@ -1227,8 +1264,8 @@ export function createCompanionLifecycleService(
           }
         }
 
-        if (owner?.scopeKey && onBeforeDetachScope) {
-          await onBeforeDetachScope(owner.scopeKey, companionThreadId, {
+        if (onBeforeDetachScope) {
+          await onBeforeDetachScope(owner?.scopeKey ?? "", companionThreadId, {
             keepPendingTurns: false,
           });
         }

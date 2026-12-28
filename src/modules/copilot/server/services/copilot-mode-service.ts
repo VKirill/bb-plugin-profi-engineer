@@ -25,6 +25,7 @@ export interface CopilotModeService {
     mainThreadId?: string;
   }) => Promise<CopilotState>;
   onQueueEntrySettled: (threadId: string, queuedMessageId: string) => void;
+  onScopeDetached: (scopeKey: string, companionThreadId?: string) => Promise<void>;
   syncLeadModeToAttachedCompanion: (
     scopeKey: string,
     companionThreadId: string,
@@ -52,6 +53,33 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotM
     if (!data || typeof data !== "object" || Array.isArray(data)) return null;
     const id = data.pendingLeadActivationQueuedId;
     return typeof id === "string" && id.trim() ? id : null;
+  };
+
+  const clearPendingLeadActivationMeta = async (threadId: string, scopeKey?: string) => {
+    const meta = await bb.sdk.threads
+      .getPluginMetadata({ pluginId: bb.pluginId, threadId })
+      .catch(() => null);
+    const data = meta?.metadata;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    const pendingRaw = data.pendingLeadActivation;
+    if (pendingRaw === undefined) return;
+    if (
+      scopeKey &&
+      pendingRaw &&
+      typeof pendingRaw === "object" &&
+      !Array.isArray(pendingRaw) &&
+      typeof (pendingRaw as Record<string, unknown>).scopeKey === "string" &&
+      (pendingRaw as Record<string, unknown>).scopeKey !== scopeKey
+    ) {
+      return;
+    }
+    await bb.sdk.threads
+      .updatePluginMetadata({
+        pluginId: bb.pluginId,
+        threadId,
+        remove: ["pendingLeadActivation"],
+      })
+      .catch(() => undefined);
   };
 
   const forgetActivation = async (entry: ActivationReceipt) => {
@@ -162,6 +190,10 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotM
       await restore();
       const prefs = await getPrefs();
       if (modePushEpochs.get(scopeKey) !== pushEpoch) return;
+      const currentCompanionBeforeSend = await companionRepo
+        .getCompanionId(scopeKey)
+        .catch(() => null);
+      if (currentCompanionBeforeSend !== companionThreadId) return;
       const locale: "en" | "ru" = prefs.uiLocale === "en" ? "en" : "ru";
       const cycle = nextState.leadCycle;
       const text = buildLiveLeadActivationMessage({
@@ -217,6 +249,13 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotM
         }
         if (!pending.has(receipt)) {
           await copilotRepo.removeActivation(receipt);
+          return;
+        }
+        const currentCompanionAfterSend = await companionRepo
+          .getCompanionId(scopeKey)
+          .catch(() => null);
+        if (currentCompanionAfterSend !== companionThreadId) {
+          await cancelActivation(receipt);
           return;
         }
         // A superseding mode change owns cancellation and reports any failure.
@@ -307,6 +346,10 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotM
         if (!isCurrent()) return superseded();
       }
       await cancelQueuedLeadActivation(scopeKey);
+      const attachedCompanionId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
+      if (attachedCompanionId) {
+        await clearPendingLeadActivationMeta(attachedCompanionId, scopeKey);
+      }
     }
     let watchBaseline: { baselineTurnKey?: string | null; enabledAt: number } | undefined;
     if (mode === "watch" && prevState.mode !== "watch") {
@@ -340,6 +383,64 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotM
     if (!isCurrent()) return superseded();
     bb.log.debug(`${log} finished previous=${prevState.mode} current=${nextState.mode}`);
     return nextState;
+  };
+
+  const onScopeDetached = async (
+    scopeKey: string,
+    companionThreadId?: string,
+  ): Promise<void> => {
+    const normalizedScope = scopeKey.trim();
+    const normalizedCompanion = companionThreadId?.trim() ?? "";
+
+    const scopesToAwait = new Set<string>();
+    if (normalizedScope) scopesToAwait.add(normalizedScope);
+    if (normalizedCompanion) {
+      for (const entry of pending) {
+        if (entry.threadId === normalizedCompanion && entry.scopeKey) {
+          scopesToAwait.add(entry.scopeKey);
+        }
+      }
+    }
+    for (const s of scopesToAwait) {
+      const inflight = activating.get(s);
+      if (inflight) {
+        await inflight.catch(() => undefined);
+      }
+    }
+
+    await restore();
+    const entries = [...pending].filter((entry) =>
+      normalizedCompanion
+        ? entry.threadId === normalizedCompanion
+        : Boolean(normalizedScope && entry.scopeKey === normalizedScope),
+    );
+
+    if (normalizedCompanion) {
+      const legacyQueuedId = await metadataQueueId(normalizedCompanion);
+      if (
+        legacyQueuedId &&
+        !entries.some(
+          (e) => e.threadId === normalizedCompanion && e.queuedMessageId === legacyQueuedId,
+        )
+      ) {
+        const legacy: ActivationReceipt = {
+          scopeKey: normalizedScope || "detached",
+          threadId: normalizedCompanion,
+          queuedMessageId: legacyQueuedId,
+        };
+        pending.add(legacy);
+        await copilotRepo.saveActivation(legacy);
+        entries.push(legacy);
+      }
+    }
+
+    for (const entry of entries) {
+      await cancelActivation(entry);
+    }
+
+    if (normalizedCompanion) {
+      await clearPendingLeadActivationMeta(normalizedCompanion);
+    }
   };
 
   const syncLeadModeToAttachedCompanion = async (
@@ -401,5 +502,5 @@ export function createCopilotModeService(deps: CopilotModeServiceDeps): CopilotM
     );
   };
 
-  return { setMode, onQueueEntrySettled, syncLeadModeToAttachedCompanion };
+  return { setMode, onQueueEntrySettled, onScopeDetached, syncLeadModeToAttachedCompanion };
 }

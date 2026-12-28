@@ -693,7 +693,10 @@ export function ProfiCardDirective(props: PluginMessageDirectiveProps) {
 
       {/* LEAD ROUTE PROPOSAL */}
       {card.kind === "route-proposal" && card.proposal && (
-        <RouteProposalCard proposal={card.proposal} companionThreadId={companionThreadId} />
+        <RouteProposalCard
+          proposal={card.proposal}
+          activeScopeKey={activeTarget?.scopeKey ?? null}
+        />
       )}
 
       {/* ON-DEMAND AUDIO EXPLAINER */}

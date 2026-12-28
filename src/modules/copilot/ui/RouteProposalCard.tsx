@@ -6,12 +6,11 @@ import { COPILOT_CHANGED_EVENT } from "../../../events";
 import type { ProfiCardProposal } from "../../../types";
 import type { I18nKey } from "../../i18n/index";
 import { useProfiLocale } from "../../i18n/ui/use-locale";
-import { useCompanionTarget } from "../../companion/ui/companion-target-store";
 import type { CopilotProposalStatus, CopilotRoute, LeadStage } from "../models/types";
 
 export interface RouteProposalCardProps {
   proposal: ProfiCardProposal;
-  companionThreadId?: string;
+  activeScopeKey?: string | null;
 }
 
 const ROUTE_LABEL_KEYS: Record<CopilotRoute, I18nKey> = {
@@ -40,15 +39,11 @@ const STATUS_LABEL_KEYS: Record<CopilotProposalStatus, I18nKey> = {
   rejected: "copilot.lead.status.rejected",
 };
 
-export function RouteProposalCard({ proposal, companionThreadId }: RouteProposalCardProps) {
+export function RouteProposalCard({ proposal, activeScopeKey }: RouteProposalCardProps) {
   const rpc = useRpc<typeof rpcContract>();
   const { locale, tr } = useProfiLocale();
-  const activeTarget = useCompanionTarget(companionThreadId);
   const isOtherScope = Boolean(
-    activeTarget &&
-      activeTarget.scopeKey &&
-      proposal.scopeKey &&
-      activeTarget.scopeKey !== proposal.scopeKey,
+    activeScopeKey && proposal.scopeKey && activeScopeKey !== proposal.scopeKey,
   );
 
   const statusQuery = experimental_useRpcQuery({

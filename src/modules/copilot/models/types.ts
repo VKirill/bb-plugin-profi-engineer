@@ -1,4 +1,4 @@
-export type { LeadBlockingRunSummary } from "../../companion/models/types.ts";
+export type { LeadBlockingRunSummary } from "../../companion/index.ts";
 
 export type CopilotMode = "off" | "watch" | "lead";
 

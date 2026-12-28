@@ -1420,8 +1420,10 @@ export default async function plugin(bb: BbPluginApi) {
     onAutoLaunchScout: (args) => {
       spawnBriefScoutWorker(args);
     },
-    onBeforeDetachScope: (scopeKey, companionThreadId, opts) =>
-      watchObserver.onScopeDetached(scopeKey, companionThreadId, opts),
+    onBeforeDetachScope: async (scopeKey, companionThreadId, opts) => {
+      await watchObserver.onScopeDetached(scopeKey, companionThreadId, opts);
+      await copilotModeService.onScopeDetached(scopeKey, companionThreadId);
+    },
     onAfterAttachScope: async (scopeKey, companionThreadId) => {
       void watchObserver.onCompanionChanged(scopeKey);
       await copilotModeService
@@ -1443,10 +1445,12 @@ export default async function plugin(bb: BbPluginApi) {
         await leadOrchestrator.stopRunsForScope(s);
       }
     },
-    formatPendingLeadActivation: (raw, scopeKey, locale) => {
+    formatPendingLeadActivation: async (raw, scopeKey, locale) => {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
       const rec = raw as Record<string, unknown>;
       if (rec.scopeKey !== scopeKey) return null;
+      const liveState = await copilotRepo.getState(scopeKey).catch(() => null);
+      if (!liveState || liveState.mode !== "lead") return null;
       const currentStage =
         typeof rec.currentStage === "string" && rec.currentStage.trim()
           ? (rec.currentStage.trim() as LeadStage)
@@ -1579,19 +1583,30 @@ export default async function plugin(bb: BbPluginApi) {
         !Array.isArray(pendingLeadRaw) &&
         (pendingLeadRaw as Record<string, unknown>).scopeKey === scopeKey
       ) {
-        const pendingStage =
-          typeof (pendingLeadRaw as Record<string, unknown>).currentStage === "string"
-            ? String((pendingLeadRaw as Record<string, unknown>).currentStage)
-            : "explore";
-        personaNote += `Note: Copilot Lead mode is active for this chat (stage: ${pendingStage}). Use profi_propose_launch for executable work steps.\n`;
-        await bb.sdk.threads
-          .updatePluginMetadata({
-            pluginId: bb.pluginId,
-            threadId: ctx.threadId,
-            set: { deliveredCopilotMode: "lead" },
-            remove: ["pendingLeadActivation"],
-          })
-          .catch(() => undefined);
+        const liveCopilotState = await copilotRepo.getState(scopeKey).catch(() => null);
+        if (liveCopilotState?.mode === "lead") {
+          const pendingStage =
+            typeof (pendingLeadRaw as Record<string, unknown>).currentStage === "string"
+              ? String((pendingLeadRaw as Record<string, unknown>).currentStage)
+              : "explore";
+          personaNote += `Note: Copilot Lead mode is active for this chat (stage: ${pendingStage}). Use profi_propose_launch for executable work steps.\n`;
+          await bb.sdk.threads
+            .updatePluginMetadata({
+              pluginId: bb.pluginId,
+              threadId: ctx.threadId,
+              set: { deliveredCopilotMode: "lead" },
+              remove: ["pendingLeadActivation"],
+            })
+            .catch(() => undefined);
+        } else {
+          await bb.sdk.threads
+            .updatePluginMetadata({
+              pluginId: bb.pluginId,
+              threadId: ctx.threadId,
+              remove: ["pendingLeadActivation"],
+            })
+            .catch(() => undefined);
+        }
       }
       if (latestPersona?.role && latestPersona.status === "ready" && latestPersona.updatedAt > deliveredAt) {
         const glossary = await readGlossary();
@@ -2449,28 +2464,47 @@ export default async function plugin(bb: BbPluginApi) {
     }),
 
     syncMainDraft: async ({ companionThreadId, mainDraftText, scopeKey }) => {
-      if (scopeKey) {
-        const owner = await companionRepo.getCompanionOwner(companionThreadId).catch(() => null);
-        if (owner && owner.scopeKey !== scopeKey) {
-          bb.log.debug(
-            `[server.draft] ignored stale syncMainDraft companion=${companionThreadId} reqScope=${scopeKey} ownerScope=${owner.scopeKey}`,
-          );
+      const lockKeys = [
+        `companion:${companionThreadId}`,
+        ...(scopeKey ? [`scope:${scopeKey}`] : []),
+      ];
+      return companionRepo.withRebindLock(lockKeys, async () => {
+        try {
+          if (scopeKey) {
+            const owner = await companionRepo.getCompanionOwner(companionThreadId);
+            if (owner && owner.scopeKey !== scopeKey) {
+              bb.log.debug(
+                `[server.draft] ignored stale syncMainDraft companion=${companionThreadId} reqScope=${scopeKey} ownerScope=${owner.scopeKey}`,
+              );
+              return { ok: false };
+            }
+            if (!owner) {
+              const metaRaw = await bb.sdk.threads.getPluginMetadata({
+                pluginId: bb.pluginId,
+                threadId: companionThreadId,
+              });
+              const metaObj = unwrapMetadata(metaRaw);
+              if (typeof metaObj.scopeKey === "string" && metaObj.scopeKey !== scopeKey) {
+                bb.log.debug(
+                  `[server.draft] ignored stale syncMainDraft by metadata companion=${companionThreadId} reqScope=${scopeKey} metaScope=${metaObj.scopeKey}`,
+                );
+                return { ok: false };
+              }
+            }
+          }
+          await bb.sdk.threads.updatePluginMetadata({
+            pluginId: bb.pluginId,
+            threadId: companionThreadId,
+            set: {
+              lastMainDraft: mainDraftText,
+              lastMainDraftAt: Date.now(),
+            },
+          });
+          return { ok: true };
+        } catch {
           return { ok: false };
         }
-      }
-      try {
-        await bb.sdk.threads.updatePluginMetadata({
-          pluginId: bb.pluginId,
-          threadId: companionThreadId,
-          set: {
-            lastMainDraft: mainDraftText,
-            lastMainDraftAt: Date.now(),
-          },
-        });
-        return { ok: true };
-      } catch {
-        return { ok: false };
-      }
+      });
     },
 
     getCard: async ({ cardId }) => {

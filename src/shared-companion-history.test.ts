@@ -128,6 +128,9 @@ function createSharedHistoryHost(opts?: {
   failMetadataFor?: Set<string>;
   onSend?: (args: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
   onGetThread?: (threadId: string) => Promise<void> | void;
+  onQueuedList?: (
+    threadId: string,
+  ) => Promise<Array<Record<string, unknown>> | undefined> | Array<Record<string, unknown>> | undefined;
   onQueuedDelete?: (args: {
     threadId: string;
     queuedMessageId: string;
@@ -136,7 +139,7 @@ function createSharedHistoryHost(opts?: {
     threadId: string;
     set?: Record<string, unknown>;
     remove?: string[];
-  }) => void;
+  }) => Promise<void> | void;
   onKvSet?: (key: string, value: unknown) => void;
   onKvDelete?: (key: string) => void;
 }) {
@@ -356,7 +359,7 @@ function createSharedHistoryHost(opts?: {
           set?: Record<string, unknown>;
           remove?: string[];
         }) => {
-          opts?.onUpdatePluginMetadata?.({ threadId, set, remove });
+          await opts?.onUpdatePluginMetadata?.({ threadId, set, remove });
           const next = { ...(metadata[threadId] ?? {}), ...(set ?? {}) };
           if (Array.isArray(remove)) {
             for (const key of remove) {
@@ -396,7 +399,13 @@ function createSharedHistoryHost(opts?: {
           },
         },
         queuedMessages: {
-          list: async ({ threadId }: { threadId: string }) => queuedByThread[threadId] ?? [],
+          list: async ({ threadId }: { threadId: string }) => {
+            if (opts?.onQueuedList) {
+              const custom = await opts.onQueuedList(threadId);
+              if (custom !== undefined) return custom;
+            }
+            return queuedByThread[threadId] ?? [];
+          },
           delete: async ({
             threadId,
             queuedMessageId,
@@ -2678,6 +2687,431 @@ test("Test 17: client pending offer ignores unsubmitted Insert drafts, and serve
     assert.equal(matchRes.offer.scopeKey, "thread:thr_new_match");
   } finally {
     clearPendingCardOffer();
+    await host.cleanup();
+  }
+});
+
+// ── Test 18: verify-draft-rebind-atomicity ───────────────────────────────────
+
+test("Test 18: syncMainDraft serializes with selectCompanion via withRebindLock so stale scope A draft never lands on companion after rebind to B", async () => {
+  let pauseDraftWrite = false;
+  let draftWriteStarted: () => void = () => undefined;
+  const draftWriteStartedPromise = new Promise<void>((resolve) => {
+    draftWriteStarted = resolve;
+  });
+  let releaseDraftWrite: () => void = () => undefined;
+  const draftWriteReleasePromise = new Promise<void>((resolve) => {
+    releaseDraftWrite = resolve;
+  });
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    onUpdatePluginMetadata: async ({ set }) => {
+      if (pauseDraftWrite && set?.lastMainDraft === "PRIVATE A DRAFT") {
+        pauseDraftWrite = false;
+        draftWriteStarted?.();
+        await draftWriteReleasePromise;
+      }
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Start on A",
+    })) as { companionThreadId: string };
+
+    // Interleaving 1: syncMainDraft(A) enters lock first and pauses during write while selectCompanion(B) starts concurrently.
+    // Because both serialize under withRebindLock, selectCompanion(B) waits for syncMainDraft(A) and then clears lastMainDraft.
+    pauseDraftWrite = true;
+    const draftPromise = rpc.syncMainDraft({
+      companionThreadId: compX,
+      mainDraftText: "PRIVATE A DRAFT",
+      scopeKey: "thread:thr_A",
+    }) as Promise<{ ok: boolean }>;
+    await draftWriteStartedPromise;
+
+    const selectPromise = rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    }) as Promise<SelectCompanionResult>;
+
+    await delay(20);
+    releaseDraftWrite?.();
+    const [draftRes, selectRes] = await Promise.all([draftPromise, selectPromise]);
+    assert.equal(draftRes.ok, true);
+    assert.equal(selectRes.status, "selected");
+    assert.equal(host.metadata[compX]?.mainThreadId, "thr_B");
+    assert.equal(
+      host.metadata[compX]?.lastMainDraft,
+      "",
+      "PRIVATE A DRAFT must never survive on companion after rebind to B",
+    );
+
+    // Interleaving 2: late syncMainDraft(A) after rebind MUST be rejected cleanly.
+    const lateDraft = (await rpc.syncMainDraft({
+      companionThreadId: compX,
+      mainDraftText: "LATE PRIVATE A DRAFT",
+      scopeKey: "thread:thr_A",
+    })) as { ok: boolean };
+    assert.equal(lateDraft.ok, false);
+    assert.equal(host.metadata[compX]?.lastMainDraft, "");
+  } finally {
+    releaseDraftWrite?.();
+    await host.cleanup();
+  }
+});
+
+// ── Test 19: verify-watch-receipts-on-list-error ─────────────────────────────
+
+test("Test 19: transient queuedMessages.list failure on companion settle preserves Watch receipts so subsequent rebind still cancels qA", async () => {
+  let failQueueList = false;
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "Initial A", assistant: "Ready" }], 10),
+    },
+    onSend: async (args) => {
+      const tid = String(args.threadId ?? "");
+      if (host.threads[tid]?.status === "working") {
+        const qId = `qA_${host.sentCalls.length}`;
+        host.queuedByThread[tid] = [...(host.queuedByThread[tid] ?? []), { id: qId }];
+        return { ok: true, delivery: "queued", queuedMessage: { id: qId } };
+      }
+      return { ok: true, delivery: "dispatched" };
+    },
+    onQueuedList: async () => {
+      if (failQueueList) {
+        throw new Error("Transient queue list failure");
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init A",
+    })) as { companionThreadId: string };
+
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch", mainThreadId: "thr_A" });
+
+    // Queue a Watch relay qA on busy companion X
+    host.threads[compX].status = "working";
+    host.eventsByThread.thr_A = [
+      ...makeTurnEvents([{ user: "Private A turn", assistant: "Reply A" }], 100),
+      ...host.eventsByThread.thr_A,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_A });
+    await waitFor(() => (host.queuedByThread[compX]?.length ?? 0) === 1);
+    const queuedId = String(host.queuedByThread[compX][0].id);
+
+    // Companion settles while queuedMessages.list throws -> receipts MUST NOT be wiped!
+    failQueueList = true;
+    host.threads[compX].status = "idle";
+    host.emit("thread.idle", { thread: host.threads[compX] });
+    await delay(40);
+    const savedReceipts = host.kv.get("copilot:watch-receipts:thread:thr_A") as
+      | Array<{ queuedMessageId: string }>
+      | undefined;
+    assert.ok(
+      savedReceipts && savedReceipts.some((r) => r.queuedMessageId === queuedId),
+      "Watch receipt must remain stored after queuedMessages.list error",
+    );
+
+    // Move companion X to B once queue service recovers -> qA MUST be deleted!
+    failQueueList = false;
+    const moved = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(moved.status, "selected");
+    assert.equal(
+      host.queuedByThread[compX]?.length ?? 0,
+      0,
+      "Queued Watch message qA must be cancelled on rebind to B",
+    );
+    assert.ok(
+      host.deletedQueued.some((d) => d.threadId === compX && d.queuedMessageId === queuedId),
+    );
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 20: verify-reset-detach-fail-closed ─────────────────────────────────
+
+test("Test 20: resetCompanion fails closed when queuedMessages.delete fails, keeping A->X binding and qA until cleanup succeeds", async () => {
+  let failQueueDelete = false;
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "Initial A", assistant: "Ready" }], 10),
+    },
+    onSend: async (args) => {
+      const tid = String(args.threadId ?? "");
+      if (host.threads[tid]?.status === "working") {
+        const qId = `qA_reset_${host.sentCalls.length}`;
+        host.queuedByThread[tid] = [...(host.queuedByThread[tid] ?? []), { id: qId }];
+        return { ok: true, delivery: "queued", queuedMessage: { id: qId } };
+      }
+      return { ok: true, delivery: "dispatched" };
+    },
+    onQueuedDelete: async () => {
+      if (failQueueDelete) {
+        throw new Error("Queue delete failed during reset");
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init A",
+    })) as { companionThreadId: string };
+
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch", mainThreadId: "thr_A" });
+    host.threads[compX].status = "working";
+    host.eventsByThread.thr_A = [
+      ...makeTurnEvents([{ user: "Turn A queued", assistant: "Done A" }], 100),
+      ...host.eventsByThread.thr_A,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_A });
+    await waitFor(() => (host.queuedByThread[compX]?.length ?? 0) === 1);
+
+    // While queue delete fails, resetCompanion(A) MUST fail closed and keep A->X + receipt!
+    failQueueDelete = true;
+    await assert.rejects(
+      () => rpc.resetCompanion({ scopeKey: "thread:thr_A" }),
+      /queued Watch message/i,
+    );
+    const activeA = (await rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    })) as { companionThreadId: string | null };
+    assert.equal(activeA.companionThreadId, compX);
+    assert.equal(host.queuedByThread[compX]?.length ?? 0, 1);
+
+    // Attempting to steal X into B must also still fail while queue delete fails
+    await assert.rejects(
+      () => rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX }),
+      /queued Watch message/i,
+    );
+
+    // Once queue delete recovers, resetCompanion(A) succeeds and clears qA cleanly
+    failQueueDelete = false;
+    const resetRes = (await rpc.resetCompanion({
+      scopeKey: "thread:thr_A",
+    })) as ResetCompanionResult;
+    assert.equal(resetRes.status, "reset");
+    assert.equal(host.queuedByThread[compX]?.length ?? 0, 0);
+    const movedB = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(movedB.status, "selected");
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 21: verify-deferred-lead-mode-cancel ────────────────────────────────
+
+test("Test 21: turning Lead mode off cancels pendingLeadActivation and guards both startCompanion and profi_read_main_thread", async () => {
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    eventsByThread: {
+      thr_B: makeTurnEvents([{ user: "Work on B", assistant: "Ready on B" }], 10),
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init on A",
+    })) as { companionThreadId: string };
+
+    // Enable Lead on B, then move X to B -> pendingLeadActivation queued on X
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_B", mode: "lead", mainThreadId: "thr_B" });
+    const moved = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(moved.status, "selected");
+    assert.ok(host.metadata[compX]?.pendingLeadActivation);
+
+    // Turn Lead off on B BEFORE next message -> pendingLeadActivation MUST be cleared immediately
+    const offState = (await rpc.setCopilotMode({
+      scopeKey: "thread:thr_B",
+      mode: "off",
+      mainThreadId: "thr_B",
+    })) as CopilotState;
+    assert.equal(offState.mode, "off");
+    assert.equal(host.metadata[compX]?.pendingLeadActivation, undefined);
+
+    // Next startCompanion on B must NOT inject Lead mode instructions
+    const sendsBefore = host.sentCalls.length;
+    await rpc.startCompanion({
+      scopeKey: "thread:thr_B",
+      mainThreadId: "thr_B",
+      projectId: "proj_1",
+      prompt: "Regular question on B",
+    });
+    const sentText = JSON.stringify(host.sentCalls.slice(sendsBefore));
+    assert.doesNotMatch(sentText, /Lead mode is active|режим «Веду»/i);
+
+    // Defense-in-depth: even if stale pendingLeadActivation exists in metadata while saved mode is off,
+    // neither startCompanion nor profi_read_main_thread may emit Lead instructions.
+    host.metadata[compX].pendingLeadActivation = {
+      scopeKey: "thread:thr_B",
+      currentStage: "plan",
+      completedStages: [],
+      aifChatAvailable: true,
+      updatedAt: Date.now(),
+    };
+    const readTool = host.getTool("profi_read_main_thread");
+    assert.ok(readTool, "profi_read_main_thread tool must be registered");
+    const toolOut = await readTool.execute({ limit: 4 }, { threadId: compX });
+    assert.doesNotMatch(toolOut.content[0]?.text ?? "", /Lead mode is active/i);
+    assert.equal(host.metadata[compX]?.pendingLeadActivation, undefined);
+
+    host.metadata[compX].pendingLeadActivation = {
+      scopeKey: "thread:thr_B",
+      currentStage: "plan",
+      completedStages: [],
+      aifChatAvailable: true,
+      updatedAt: Date.now(),
+    };
+    const sendsBefore2 = host.sentCalls.length;
+    await rpc.startCompanion({
+      scopeKey: "thread:thr_B",
+      mainThreadId: "thr_B",
+      projectId: "proj_1",
+      prompt: "Another question on B",
+    });
+    assert.doesNotMatch(
+      JSON.stringify(host.sentCalls.slice(sendsBefore2)),
+      /Lead mode is active|режим «Веду»/i,
+    );
+    assert.equal(host.metadata[compX]?.pendingLeadActivation, undefined);
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 22: verify-queued-lead-rebind ───────────────────────────────────────
+
+test("Test 22: queued Lead activation on companion X is cancelled on rebind to B (and fails closed if queue delete fails)", async () => {
+  let failQueueDelete = false;
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    onSend: async (args) => {
+      const tid = String(args.threadId ?? "");
+      if (host.threads[tid]?.status === "active") {
+        const qId = `qLead_${host.sentCalls.length}`;
+        host.queuedByThread[tid] = [...(host.queuedByThread[tid] ?? []), { id: qId }];
+        return { ok: true, delivery: "queued", queuedMessage: { id: qId } };
+      }
+      return { ok: true, delivery: "dispatched" };
+    },
+    onQueuedDelete: async () => {
+      if (failQueueDelete) {
+        throw new Error("Queue delete failed for qLead");
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init on A",
+    })) as { companionThreadId: string };
+
+    // Companion X is busy -> enabling Lead on A queues qLead on X
+    host.threads[compX].status = "active";
+    const leadState = (await rpc.setCopilotMode({
+      scopeKey: "thread:thr_A",
+      mode: "lead",
+      mainThreadId: "thr_A",
+    })) as CopilotState;
+    assert.equal(leadState.mode, "lead");
+    assert.equal(host.queuedByThread[compX]?.length ?? 0, 1);
+    const qLeadId = String(host.queuedByThread[compX][0].id);
+
+    // If queuedMessages.delete fails, moving X to B (where mode is off) MUST abort and keep A->X!
+    failQueueDelete = true;
+    await assert.rejects(
+      () => rpc.selectCompanion({ scopeKey: "thread:thr_B", companionThreadId: compX }),
+      /Lead|Веду/i,
+    );
+    const stillA = (await rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    })) as { companionThreadId: string | null };
+    assert.equal(stillA.companionThreadId, compX);
+    assert.equal(host.queuedByThread[compX]?.length ?? 0, 1);
+
+    // Once queuedMessages.delete succeeds, moving X to B cancels qLead and succeeds cleanly!
+    failQueueDelete = false;
+    const moved = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(moved.status, "selected");
+    assert.equal(
+      host.queuedByThread[compX]?.length ?? 0,
+      0,
+      "Queued Lead activation qLead must be removed before rebind to B",
+    );
+    assert.ok(
+      host.deletedQueued.some((d) => d.threadId === compX && d.queuedMessageId === qLeadId),
+    );
+  } finally {
     await host.cleanup();
   }
 });
