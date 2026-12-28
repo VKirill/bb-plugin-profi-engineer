@@ -15,6 +15,7 @@
 }
 
 .pe-topbar {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -177,16 +178,17 @@
   background: rgba(128, 128, 128, 0.14);
 }
 
-/* History dropdown in sidebar topbar */
+/* History dropdown in sidebar topbar — anchored to .pe-topbar so wrapped desktop rows never clip off the left edge */
 .pe-history-anchor {
-  position: relative;
+  position: static;
 }
 
 .pe-history-menu {
   position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  width: min(360px, calc(100cqi - 16px));
+  top: calc(100% + 4px);
+  right: 10px;
+  left: auto;
+  width: min(380px, calc(100% - 20px));
   max-height: min(460px, 70dvh);
   display: flex;
   flex-direction: column;
@@ -2813,19 +2815,11 @@
 }
 
 @container pe-shell (max-width: 440px) {
-  .pe-topbar-actions {
-    position: relative;
-  }
-
-  .pe-history-anchor {
-    position: static;
-  }
-
   .pe-history-menu {
-    inset-inline: 0;
+    inset-inline: 10px;
     width: auto;
-    max-inline-size: 100%;
-    top: calc(100% + 6px);
+    max-inline-size: calc(100% - 20px);
+    top: calc(100% + 4px);
   }
 
   .pe-seg-tab {
