@@ -1,5 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { MAX_GLOSSARY_IMPORT_BATCH } from "./modules/glossary/index.ts";
 
 export const PREFS_CHANGED_EVENT = "prefs-changed";
 export const COMPANION_CHANGED_EVENT = "companion-changed";
@@ -557,6 +558,24 @@ export const rpcContract = defineRpcContract({
       terms: z.array(z.string().min(1)),
     }),
     output: z.object({ ok: z.boolean() }),
+  },
+  importGlossary: {
+    input: z.object({
+      items: z.array(storedGlossaryItemSchema).max(MAX_GLOSSARY_IMPORT_BATCH),
+    }),
+    output: z.object({
+      inserted: z.number(),
+      updated: z.number(),
+      skipped: z.number(),
+      duplicates: z.array(
+        z.object({
+          droppedId: z.string(),
+          keptId: z.string(),
+          term: z.string(),
+        }),
+      ),
+      total: z.number(),
+    }),
   },
   listPrompts: {
     input: z.object({}),

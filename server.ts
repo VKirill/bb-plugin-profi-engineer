@@ -2543,6 +2543,8 @@ export default async function plugin(bb: BbPluginApi) {
       ok: await glossaryRepo.recordUse(terms),
     }),
 
+    importGlossary: async ({ items }) => glossaryRepo.importBatch(items),
+
     listPrompts: async () => ({
       items: promptAutofill.decorateList(await promptsRepo.list()),
     }),

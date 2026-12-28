@@ -7,7 +7,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin from "../server.ts";
-import { GLOSSARY_KV_KEY } from "./modules/glossary/index.ts";
+import {
+  GLOSSARY_KV_KEY,
+  MAX_GLOSSARY_IMPORT_BATCH,
+  type GlossaryImportResult,
+} from "./modules/glossary/index.ts";
 import type { StoredGlossaryItem } from "./types.ts";
 
 function assertStrictJsonValue(value: unknown, path = "$", seen = new Set<unknown>()): void {
@@ -347,4 +351,213 @@ test("glossary SQLite CRUD RPCs: toggleMastered, update, recordUse, delete, and 
   const afterDel = (await rpc.listGlossary({})) as { items: StoredGlossaryItem[] };
   assert.equal(afterDel.items.length, 4);
   assert.equal(kv.has(GLOSSARY_KV_KEY), false, "CRUD operations must stay strictly in SQLite, never writing KV glossary:v1");
+});
+
+test("importGlossary: idempotent repeat, updatedAt conflict resolution, name deduplication (both orders), >500 chunked import, atomic batch rollback, and strict JSON", async (t) => {
+  const initialFixture = makeLargeGlossaryFixture(480);
+  // Seed initial KV with 480 items (migrated to SQLite on first boot)
+  const kv = new Map<string, unknown>([[GLOSSARY_KV_KEY, initialFixture]]);
+  const host = createSqliteHost({ kv });
+  t.after(() => host.cleanup());
+
+  await plugin(host.bb);
+  const rpc = host.getRpc();
+
+  // Confirm initial migration loaded 480 items
+  const beforeList = (await rpc.listGlossary({})) as { items: StoredGlossaryItem[] };
+  assert.equal(beforeList.items.length, 480);
+
+  // 1. Stale row updated vs newer row preserved + repeat import changes nothing
+  const existing0 = beforeList.items.find((x) => x.id === "g_seed_0000")!;
+  const existing1 = beforeList.items.find((x) => x.id === "g_seed_0001")!;
+
+  const newerFor0: StoredGlossaryItem = {
+    ...existing0,
+    meaning: "Обновлённое свежее объяснение из копии",
+    mastered: true,
+    usedCount: 9,
+    updatedAt: existing0.updatedAt + 50_000,
+  };
+  const olderFor1: StoredGlossaryItem = {
+    ...existing1,
+    meaning: "Устаревшее объяснение НЕ должно перезаписать свежее",
+    mastered: true,
+    usedCount: 99,
+    updatedAt: existing1.updatedAt - 10_000,
+  };
+  const brandNew: StoredGlossaryItem = {
+    id: "g_new_alpha",
+    term: "Кэш-инвалидация",
+    en: "Cache Invalidation",
+    meaning: "Сброс устаревших сохранённых данных после изменения источника.",
+    domain: "Backend & API",
+    role: "Инженер-архитектор",
+    usedCount: 2,
+    createdAt: 1_795_000_000_000,
+    updatedAt: 1_795_000_000_000,
+  };
+
+  const r1 = (await rpc.importGlossary({ items: [newerFor0, olderFor1, brandNew] })) as GlossaryImportResult;
+  assert.equal(r1.inserted, 1);
+  assert.equal(r1.updated, 1);
+  assert.equal(r1.skipped, 1);
+  assert.deepEqual(r1.duplicates, []);
+  assert.equal(r1.total, 481);
+
+  const after1 = new Map(((await rpc.listGlossary({})) as { items: StoredGlossaryItem[] }).items.map((x) => [x.id, x]));
+  assert.equal(after1.get("g_seed_0000")?.meaning, "Обновлённое свежее объяснение из копии");
+  assert.equal(after1.get("g_seed_0000")?.usedCount, 9);
+  assert.equal(after1.get("g_seed_0001")?.meaning, existing1.meaning, "older import must NOT overwrite newer row");
+  assert.equal(after1.get("g_seed_0001")?.usedCount, existing1.usedCount);
+  assert.equal(after1.get("g_new_alpha")?.term, "Кэш-инвалидация");
+
+  // Repeat exact same import -> inserted=0, updated=0, skipped=3, zero new invalidations/events
+  const invBeforeRepeat = host.invalidatedTags.length;
+  const pubBeforeRepeat = host.publishedEvents.length;
+  const rRepeat = (await rpc.importGlossary({ items: [newerFor0, olderFor1, brandNew] })) as GlossaryImportResult;
+  assert.equal(rRepeat.inserted, 0);
+  assert.equal(rRepeat.updated, 0);
+  assert.equal(rRepeat.skipped, 3);
+  assert.equal(rRepeat.total, 481);
+  assert.equal(host.invalidatedTags.length, invBeforeRepeat, "idempotent repeat must not invalidate cache");
+  assert.equal(host.publishedEvents.length, pubBeforeRepeat, "idempotent repeat must not publish event");
+
+  // 2. Duplicate by normalized name under different IDs (BOTH directions!)
+  // 2a: DB already has newer `g_new_alpha` ("Кэш-инвалидация"); incoming has older `g_old_alpha` ("кэш инвалидация")
+  const olderDupByName: StoredGlossaryItem = {
+    id: "g_old_alpha",
+    term: "кэш инвалидация",
+    meaning: "Старое описание",
+    domain: "Backend & API",
+    role: "Инженер",
+    usedCount: 0,
+    createdAt: 1_794_000_000_000,
+    updatedAt: 1_794_000_000_000,
+  };
+  const rDupOlder = (await rpc.importGlossary({ items: [olderDupByName] })) as GlossaryImportResult;
+  assert.equal(rDupOlder.inserted, 0);
+  assert.equal(rDupOlder.updated, 0);
+  assert.equal(rDupOlder.skipped, 1);
+  assert.deepEqual(rDupOlder.duplicates, [
+    { droppedId: "g_old_alpha", keptId: "g_new_alpha", term: "кэш инвалидация" },
+  ]);
+  assert.equal(rDupOlder.total, 481);
+
+  // 2b: DB has older `g_new_alpha`; incoming has NEWER `g_newer_alpha` ("Кэш-инвалидация") -> replaces old ID with newer, zero duplicate rows!
+  const newerDupByName: StoredGlossaryItem = {
+    id: "g_newer_alpha",
+    term: "Кэш-инвалидация",
+    en: "Cache Invalidation",
+    meaning: "Новейшее описание после пересоздания термина",
+    domain: "Backend & API",
+    role: "Инженер-архитектор",
+    mastered: true,
+    usedCount: 4,
+    createdAt: 1_796_000_000_000,
+    updatedAt: 1_796_000_000_000,
+  };
+  const rDupNewer = (await rpc.importGlossary({ items: [newerDupByName] })) as GlossaryImportResult;
+  assert.equal(rDupNewer.inserted, 0);
+  assert.equal(rDupNewer.updated, 1);
+  assert.equal(rDupNewer.skipped, 0);
+  assert.deepEqual(rDupNewer.duplicates, [
+    { droppedId: "g_new_alpha", keptId: "g_newer_alpha", term: "Кэш-инвалидация" },
+  ]);
+  assert.equal(rDupNewer.total, 481, "must NOT create a duplicate row for same normalized name");
+  const afterDup = ((await rpc.listGlossary({})) as { items: StoredGlossaryItem[] }).items;
+  assert.equal(afterDup.some((x) => x.id === "g_new_alpha"), false);
+  assert.equal(afterDup.find((x) => x.id === "g_newer_alpha")?.meaning, "Новейшее описание после пересоздания термина");
+
+  // 3. Batch size limit enforced (> MAX_GLOSSARY_IMPORT_BATCH throws cleanly with zero writes)
+  const oversized = makeLargeGlossaryFixture(MAX_GLOSSARY_IMPORT_BATCH + 1).map((x, idx) => ({
+    ...x,
+    id: `g_over_${idx}`,
+    term: `Слишком большой термин ${idx}`,
+  }));
+  await assert.rejects(() => rpc.importGlossary({ items: oversized }), /batch too large/i);
+
+  // 4. Error rolls back the entire batch atomically (both validation error AND mid-transaction SQLite error)
+  const invalidBatch = [
+    {
+      id: "g_rollback_valid_1",
+      term: "Валидный термин до ошибки",
+      meaning: "Не должен сохраниться при откате порции",
+      domain: "Backend & API",
+      role: "Инженер",
+      usedCount: 0,
+      createdAt: 1_797_000_000_000,
+      updatedAt: 1_797_000_000_000,
+    },
+    {
+      id: "g_rollback_bad_2",
+      term: "   ", // invalid empty term
+      meaning: "Сломанный элемент",
+      domain: "Backend & API",
+      role: "Инженер",
+      usedCount: 0,
+      createdAt: 1_797_000_000_000,
+      updatedAt: 1_797_000_000_000,
+    },
+  ];
+  await assert.rejects(() => rpc.importGlossary({ items: invalidBatch }), /non-empty term/i);
+  const afterInvalid = ((await rpc.listGlossary({})) as { items: StoredGlossaryItem[] }).items;
+  assert.equal(afterInvalid.some((x) => x.id === "g_rollback_valid_1"), false);
+  assert.equal(afterInvalid.length, 481);
+
+  // Mid-transaction SQLite failure (via temporary trigger rejecting a specific id on the 2nd insert)
+  host.db.exec(`
+    CREATE TEMP TRIGGER fail_on_trigger_id
+    BEFORE INSERT ON glossary_terms
+    WHEN NEW.id = 'g_tx_boom'
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated mid-batch sqlite failure');
+    END;
+  `);
+  const txFailBatch: StoredGlossaryItem[] = [
+    {
+      id: "g_tx_first_ok",
+      term: "Первый термин в порции с ошибкой",
+      meaning: "Должен откатиться вместе с порцией",
+      domain: "Backend & API",
+      role: "Инженер",
+      usedCount: 0,
+      createdAt: 1_797_100_000_000,
+      updatedAt: 1_797_100_000_000,
+    },
+    {
+      id: "g_tx_boom",
+      term: "Второй термин роняющий SQLite",
+      meaning: "Роняет транзакцию",
+      domain: "Backend & API",
+      role: "Инженер",
+      usedCount: 0,
+      createdAt: 1_797_100_000_000,
+      updatedAt: 1_797_100_000_000,
+    },
+  ];
+  await assert.rejects(() => rpc.importGlossary({ items: txFailBatch }), /simulated mid-batch sqlite failure/);
+  host.db.exec(`DROP TRIGGER temp.fail_on_trigger_id;`);
+  const afterTxFail = ((await rpc.listGlossary({})) as { items: StoredGlossaryItem[] }).items;
+  assert.equal(afterTxFail.some((x) => x.id === "g_tx_first_ok"), false, "first insert must roll back when 2nd insert fails");
+  assert.equal(afterTxFail.length, 481);
+
+  // 5. Importing > 500 terms total (add 100 more across 2 batches -> 581 total, nothing deleted!)
+  const extra100: StoredGlossaryItem[] = Array.from({ length: 100 }, (_, i) => ({
+    id: `g_extra_${String(i).padStart(3, "0")}`,
+    term: `Дополнительный термин №${i}`,
+    meaning: `Описание дополнительного термина №${i}`,
+    domain: "Архитектура",
+    role: "Инженер-архитектор",
+    usedCount: 0,
+    createdAt: 1_798_000_000_000 + i,
+    updatedAt: 1_798_000_000_000 + i,
+  }));
+  const batchA = (await rpc.importGlossary({ items: extra100.slice(0, 60) })) as GlossaryImportResult;
+  const batchB = (await rpc.importGlossary({ items: extra100.slice(60) })) as GlossaryImportResult;
+  assert.equal(batchA.inserted, 60);
+  assert.equal(batchB.inserted, 40);
+  assert.equal(batchB.total, 581);
+
+  const finalList = ((await rpc.listGlossary({})) as { items: StoredGlossaryItem[] }).items;
+  assert.equal(finalList.length, 581, "SQLite glossary must hold >500 terms without truncating or deleting unrelated items");
 });

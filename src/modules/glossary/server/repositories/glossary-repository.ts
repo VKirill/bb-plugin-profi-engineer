@@ -1,8 +1,10 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { GLOSSARY_CHANGED_EVENT } from "../../../../events.ts";
+import { normalizeTermKey } from "../../../../glossary-extractor.ts";
 import type { StoredGlossaryItem } from "../../../../types.ts";
 
 export const GLOSSARY_KV_KEY = "glossary:v1";
+export const MAX_GLOSSARY_IMPORT_BATCH = 200;
 const LEGACY_KV_MAX_ITEMS = 500;
 
 /**
@@ -61,10 +63,25 @@ export interface UpdateGlossaryTermInput {
   domain?: string;
 }
 
+export interface GlossaryImportDuplicate {
+  droppedId: string;
+  keptId: string;
+  term: string;
+}
+
+export interface GlossaryImportResult {
+  inserted: number;
+  updated: number;
+  skipped: number;
+  duplicates: GlossaryImportDuplicate[];
+  total: number;
+}
+
 export interface GlossaryRepository {
   list(): Promise<StoredGlossaryItem[]>;
   getCached(): StoredGlossaryItem[] | null;
   insertMany(items: readonly StoredGlossaryItem[]): Promise<{ count: number }>;
+  importBatch(items: readonly StoredGlossaryItem[]): Promise<GlossaryImportResult>;
   toggleMastered(id: string, mastered: boolean): Promise<boolean>;
   remove(id: string): Promise<boolean>;
   update(input: UpdateGlossaryTermInput): Promise<boolean>;
@@ -84,6 +101,57 @@ function isValidStoredItem(item: unknown): item is StoredGlossaryItem {
     typeof rec.term === "string" &&
     rec.term.trim().length > 0
   );
+}
+
+function validateImportItem(raw: unknown, index: number): StoredGlossaryItem {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Invalid glossary item at index ${index}: expected object`);
+  }
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec.id === "string" ? rec.id.trim() : "";
+  if (!id) throw new Error(`Invalid glossary item at index ${index}: non-empty id is required`);
+  const term = typeof rec.term === "string" ? rec.term.trim() : "";
+  if (!term) throw new Error(`Invalid glossary item at index ${index}: non-empty term is required`);
+  const meaning = typeof rec.meaning === "string" ? rec.meaning.trim() : "";
+  if (!meaning) {
+    throw new Error(`Invalid glossary item at index ${index}: non-empty meaning is required`);
+  }
+  const domain = typeof rec.domain === "string" ? rec.domain.trim() : "";
+  if (!domain) {
+    throw new Error(`Invalid glossary item at index ${index}: non-empty domain is required`);
+  }
+  const role = typeof rec.role === "string" ? rec.role.trim() : "";
+  if (!role) throw new Error(`Invalid glossary item at index ${index}: non-empty role is required`);
+
+  if (typeof rec.usedCount !== "number" || !Number.isFinite(rec.usedCount) || rec.usedCount < 0) {
+    throw new Error(`Invalid glossary item at index ${index}: usedCount must be a non-negative finite number`);
+  }
+  if (typeof rec.createdAt !== "number" || !Number.isFinite(rec.createdAt)) {
+    throw new Error(`Invalid glossary item at index ${index}: createdAt must be a finite number`);
+  }
+  if (typeof rec.updatedAt !== "number" || !Number.isFinite(rec.updatedAt)) {
+    throw new Error(`Invalid glossary item at index ${index}: updatedAt must be a finite number`);
+  }
+  if (rec.mastered !== undefined && typeof rec.mastered !== "boolean") {
+    throw new Error(`Invalid glossary item at index ${index}: mastered must be a boolean`);
+  }
+
+  const en = typeof rec.en === "string" && rec.en.trim() ? rec.en.trim() : undefined;
+  const action = typeof rec.action === "string" && rec.action.trim() ? rec.action.trim() : undefined;
+
+  return {
+    id,
+    term,
+    ...(en ? { en } : {}),
+    meaning,
+    ...(action ? { action } : {}),
+    domain,
+    role,
+    ...(rec.mastered === true ? { mastered: true } : {}),
+    usedCount: Math.floor(rec.usedCount),
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+  };
 }
 
 function rowToItem(row: GlossaryRow): StoredGlossaryItem {
@@ -290,6 +358,233 @@ export function createGlossaryRepository(bb: BbPluginApi): GlossaryRepository {
     return { count: trimmed.length };
   };
 
+  const importBatch = async (
+    rawItems: readonly StoredGlossaryItem[],
+  ): Promise<GlossaryImportResult> => {
+    if (!Array.isArray(rawItems)) {
+      throw new Error("importGlossary requires an items array");
+    }
+    if (rawItems.length > MAX_GLOSSARY_IMPORT_BATCH) {
+      throw new Error(
+        `importGlossary batch too large (${rawItems.length} > max ${MAX_GLOSSARY_IMPORT_BATCH})`,
+      );
+    }
+
+    const validated = rawItems.map((item, idx) => validateImportItem(item, idx));
+    if (validated.length === 0) {
+      const existing = await list();
+      return { inserted: 0, updated: 0, skipped: 0, duplicates: [], total: existing.length };
+    }
+
+    const buildIndexes = (rows: readonly StoredGlossaryItem[]) => {
+      const byId = new Map<string, StoredGlossaryItem>();
+      const byName = new Map<string, StoredGlossaryItem>();
+      for (const row of rows) {
+        byId.set(row.id, row);
+        const key = normalizeTermKey(row.term);
+        if (!key) continue;
+        const prev = byName.get(key);
+        if (!prev || row.updatedAt > prev.updatedAt) {
+          byName.set(key, row);
+        }
+      }
+      return { byId, byName };
+    };
+
+    if (hasSqliteStorage(bb)) {
+      const db = await ensureSqliteReady();
+      const currentRows = readAllFromDb(db);
+      const { byId, byName } = buildIndexes(currentRows);
+
+      let inserted = 0;
+      let updated = 0;
+      let skipped = 0;
+      const duplicates: GlossaryImportDuplicate[] = [];
+
+      const insertStmt = db.prepare(
+        `INSERT INTO glossary_terms
+         (id, term, en, meaning, action, domain, role, mastered, used_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const updateByIdStmt = db.prepare(
+        `UPDATE glossary_terms
+         SET id = ?, term = ?, en = ?, meaning = ?, action = ?, domain = ?, role = ?,
+             mastered = ?, used_count = ?, created_at = ?, updated_at = ?
+         WHERE id = ?`,
+      );
+
+      runInTransaction(db, () => {
+        for (const inc of validated) {
+          const nameKey = normalizeTermKey(inc.term);
+          const existingById = byId.get(inc.id);
+
+          if (existingById) {
+            if (inc.updatedAt > existingById.updatedAt) {
+              const oldNameKey = normalizeTermKey(existingById.term);
+              const conflictingByName = nameKey ? byName.get(nameKey) : undefined;
+              if (
+                conflictingByName &&
+                conflictingByName.id !== inc.id &&
+                conflictingByName.updatedAt >= inc.updatedAt
+              ) {
+                skipped += 1;
+                duplicates.push({
+                  droppedId: inc.id,
+                  keptId: conflictingByName.id,
+                  term: inc.term,
+                });
+                continue;
+              }
+              updateByIdStmt.run(
+                inc.id,
+                inc.term,
+                inc.en ?? null,
+                inc.meaning,
+                inc.action ?? null,
+                inc.domain,
+                inc.role,
+                inc.mastered ? 1 : 0,
+                inc.usedCount,
+                inc.createdAt,
+                inc.updatedAt,
+                existingById.id,
+              );
+              byId.set(inc.id, inc);
+              if (oldNameKey && oldNameKey !== nameKey && byName.get(oldNameKey)?.id === inc.id) {
+                byName.delete(oldNameKey);
+              }
+              if (nameKey) byName.set(nameKey, inc);
+              updated += 1;
+            } else {
+              skipped += 1;
+            }
+            continue;
+          }
+
+          const existingByName = nameKey ? byName.get(nameKey) : undefined;
+          if (existingByName) {
+            if (inc.updatedAt > existingByName.updatedAt) {
+              updateByIdStmt.run(
+                inc.id,
+                inc.term,
+                inc.en ?? null,
+                inc.meaning,
+                inc.action ?? null,
+                inc.domain,
+                inc.role,
+                inc.mastered ? 1 : 0,
+                inc.usedCount,
+                inc.createdAt,
+                inc.updatedAt,
+                existingByName.id,
+              );
+              byId.delete(existingByName.id);
+              byId.set(inc.id, inc);
+              if (nameKey) byName.set(nameKey, inc);
+              updated += 1;
+              duplicates.push({
+                droppedId: existingByName.id,
+                keptId: inc.id,
+                term: inc.term,
+              });
+            } else {
+              skipped += 1;
+              duplicates.push({
+                droppedId: inc.id,
+                keptId: existingByName.id,
+                term: inc.term,
+              });
+            }
+            continue;
+          }
+
+          insertStmt.run(
+            inc.id,
+            inc.term,
+            inc.en ?? null,
+            inc.meaning,
+            inc.action ?? null,
+            inc.domain,
+            inc.role,
+            inc.mastered ? 1 : 0,
+            inc.usedCount,
+            inc.createdAt,
+            inc.updatedAt,
+          );
+          byId.set(inc.id, inc);
+          if (nameKey) byName.set(nameKey, inc);
+          inserted += 1;
+        }
+      });
+
+      const refreshed = readAllFromDb(db);
+      if (inserted > 0 || updated > 0) {
+        publishChanged(refreshed.length);
+      }
+      return {
+        inserted,
+        updated,
+        skipped,
+        duplicates,
+        total: refreshed.length,
+      };
+    }
+
+    // KV fallback (only used by legacy unit-test mocks without SQLite)
+    const nextList = [...(await readAllFromKv())];
+    const { byId, byName } = buildIndexes(nextList);
+    let inserted = 0;
+    let updated = 0;
+    let skipped = 0;
+    const duplicates: GlossaryImportDuplicate[] = [];
+
+    for (const inc of validated) {
+      const nameKey = normalizeTermKey(inc.term);
+      const existingById = byId.get(inc.id);
+      if (existingById) {
+        if (inc.updatedAt > existingById.updatedAt) {
+          const idx = nextList.findIndex((r) => r.id === existingById.id);
+          if (idx >= 0) nextList[idx] = stripUndefined(inc);
+          byId.set(inc.id, inc);
+          if (nameKey) byName.set(nameKey, inc);
+          updated += 1;
+        } else {
+          skipped += 1;
+        }
+        continue;
+      }
+      const existingByName = nameKey ? byName.get(nameKey) : undefined;
+      if (existingByName) {
+        if (inc.updatedAt > existingByName.updatedAt) {
+          const idx = nextList.findIndex((r) => r.id === existingByName.id);
+          if (idx >= 0) nextList[idx] = stripUndefined(inc);
+          byId.delete(existingByName.id);
+          byId.set(inc.id, inc);
+          if (nameKey) byName.set(nameKey, inc);
+          updated += 1;
+          duplicates.push({ droppedId: existingByName.id, keptId: inc.id, term: inc.term });
+        } else {
+          skipped += 1;
+          duplicates.push({ droppedId: inc.id, keptId: existingByName.id, term: inc.term });
+        }
+        continue;
+      }
+      nextList.unshift(stripUndefined(inc));
+      byId.set(inc.id, inc);
+      if (nameKey) byName.set(nameKey, inc);
+      inserted += 1;
+    }
+
+    if (inserted > 0 || updated > 0) {
+      const sorted = nextList.sort((a, b) => b.updatedAt - a.updatedAt);
+      cachedItems = sorted;
+      await bb.storage.kv.set(GLOSSARY_KV_KEY, sorted);
+      publishChanged(sorted.length);
+      return { inserted, updated, skipped, duplicates, total: sorted.length };
+    }
+    return { inserted, updated, skipped, duplicates, total: nextList.length };
+  };
+
   const toggleMastered = async (id: string, mastered: boolean): Promise<boolean> => {
     const now = Date.now();
     if (hasSqliteStorage(bb)) {
@@ -433,6 +728,7 @@ export function createGlossaryRepository(bb: BbPluginApi): GlossaryRepository {
     list,
     getCached,
     insertMany,
+    importBatch,
     toggleMastered,
     remove,
     update,
