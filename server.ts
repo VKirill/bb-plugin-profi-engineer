@@ -1425,7 +1425,7 @@ export default async function plugin(bb: BbPluginApi) {
       await copilotModeService.onScopeDetached(scopeKey, companionThreadId);
     },
     onAfterAttachScope: async (scopeKey, companionThreadId) => {
-      void watchObserver.onCompanionChanged(scopeKey);
+      void watchObserver.onCompanionChanged(scopeKey, { flush: false });
       await copilotModeService
         .syncLeadModeToAttachedCompanion(scopeKey, companionThreadId)
         .catch((err) =>

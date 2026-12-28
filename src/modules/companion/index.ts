@@ -42,6 +42,7 @@ export {
   type ResetCompanionResult,
   type SelectCompanionResult,
   type StartCompanionInput,
+  type StartCompanionResult,
   type StoredHistoryEntry,
 } from "./models/types.ts";
 export {

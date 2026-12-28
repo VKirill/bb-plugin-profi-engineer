@@ -158,6 +158,12 @@ export interface StartCompanionInput {
   leadConflictAction?: LeadConflictAction;
 }
 
+export interface StartCompanionResult {
+  companionThreadId: string | null;
+  status?: "started" | "blocked_by_lead";
+  blockingRuns?: LeadBlockingRunSummary[];
+}
+
 export interface CompanionScoutLaunchArgs {
   scopeKey: string;
   mainThreadId: string | null;

@@ -27,6 +27,7 @@ import {
   type ResetCompanionResult,
   type SelectCompanionResult,
   type StartCompanionInput,
+  type StartCompanionResult,
 } from "../../models/types.ts";
 import type { CompanionRepository } from "../repositories/companion-repository.ts";
 import type { MainThreadReader } from "./main-thread-reader.ts";
@@ -72,7 +73,7 @@ export interface CompanionLifecycleService {
     sectionId?: string | null;
     leadConflictAction?: LeadConflictAction;
   }): Promise<SelectCompanionResult>;
-  startCompanion(input: StartCompanionInput): Promise<{ companionThreadId: string }>;
+  startCompanion(input: StartCompanionInput): Promise<StartCompanionResult>;
   resetCompanion(input: {
     scopeKey: string;
     leadConflictAction?: LeadConflictAction;
@@ -744,6 +745,7 @@ export function createCompanionLifecycleService(
     composerRequest,
     mainDraftText,
     forceFresh,
+    leadConflictAction,
   }) => {
     const [prefs, parentCtx] = await Promise.all([
       readPrefs(),
@@ -759,7 +761,7 @@ export function createCompanionLifecycleService(
 
     let lockedExistingId = await companionRepo.getCompanionId(scopeKey);
     let scoutArgs: CompanionScoutLaunchArgs | null = null;
-    let resolvedCompanionId: string | null = null;
+    let resolvedResult: StartCompanionResult | null = null;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const lockKeys = [
@@ -769,7 +771,7 @@ export function createCompanionLifecycleService(
 
       const outcome = await companionRepo.withRebindLock<
         | { retry: true; nextExistingId: string | null }
-        | { retry: false; companionThreadId: string; scout: CompanionScoutLaunchArgs | null }
+        | { retry: false; result: StartCompanionResult; scout: CompanionScoutLaunchArgs | null }
       >(lockKeys, async () => {
         const currentActiveId = await companionRepo.getCompanionId(scopeKey);
         if (currentActiveId !== lockedExistingId && attempt === 0) {
@@ -957,12 +959,45 @@ export function createCompanionLifecycleService(
                       prefs,
                     }
                   : null;
-              return { retry: false, companionThreadId: existingId, scout: nextScout };
+              return {
+                retry: false,
+                result: { companionThreadId: existingId },
+                scout: nextScout,
+              };
             } catch {
               bb.log.debug(
                 `[companion.lifecycle] Existing companion ${existingId} unavailable; recreating for scope=${scopeKey}`,
               );
             }
+          }
+        }
+
+        if (forceFresh && currentActiveId) {
+          if (checkLeadConflicts) {
+            const blockingRuns = await checkLeadConflicts([scopeKey]);
+            if (blockingRuns.length > 0) {
+              if (leadConflictAction !== "stop-tracking") {
+                bb.log.info(
+                  `[companion.lifecycle] fresh start blocked-by-lead scope=${scopeKey} runs=${blockingRuns.length}`,
+                );
+                return {
+                  retry: false,
+                  result: stripUndefined({
+                    companionThreadId: null,
+                    status: "blocked_by_lead" as const,
+                    blockingRuns,
+                  }),
+                  scout: null,
+                };
+              }
+              await stopLeadConflicts?.([scopeKey]);
+              bb.log.info(
+                `[companion.lifecycle] fresh start stopped-lead-conflicts scope=${scopeKey} runs=${blockingRuns.length}`,
+              );
+            }
+          }
+          if (onBeforeDetachScope) {
+            await onBeforeDetachScope(scopeKey, currentActiveId, { keepPendingTurns: true });
           }
         }
 
@@ -1038,7 +1073,9 @@ export function createCompanionLifecycleService(
           if (!prevOwner || prevOwner.scopeKey === scopeKey) {
             await companionRepo.deleteCompanionOwner(currentActiveId, { cacheNull: true });
           }
-          await safeBeforeDetach(scopeKey, currentActiveId, { keepPendingTurns: true });
+          if (!forceFresh) {
+            await safeBeforeDetach(scopeKey, currentActiveId, { keepPendingTurns: true });
+          }
         }
 
         await Promise.all([
@@ -1095,25 +1132,25 @@ export function createCompanionLifecycleService(
               }
             : null;
 
-        return { retry: false, companionThreadId: newId, scout: nextScout };
+        return { retry: false, result: { companionThreadId: newId }, scout: nextScout };
       });
 
       if (outcome.retry) {
         lockedExistingId = outcome.nextExistingId;
         continue;
       }
-      resolvedCompanionId = outcome.companionThreadId;
+      resolvedResult = outcome.result;
       scoutArgs = outcome.scout;
       break;
     }
 
-    if (!resolvedCompanionId) {
+    if (!resolvedResult) {
       throw new Error(`Failed to acquire consistent start locks for scope ${scopeKey}.`);
     }
     if (scoutArgs && onAutoLaunchScout) {
       onAutoLaunchScout(scoutArgs);
     }
-    return { companionThreadId: resolvedCompanionId };
+    return resolvedResult;
   };
 
   const resetCompanion: CompanionLifecycleService["resetCompanion"] = async ({

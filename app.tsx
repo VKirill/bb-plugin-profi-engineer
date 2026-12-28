@@ -169,7 +169,7 @@ function ProfiEngineerSidebar(props: {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [pendingLeadConflict, setPendingLeadConflict] = useState<
     | { action: "select"; targetThreadId: string; runs: LeadBlockingRunSummary[] }
-    | { action: "reset"; runs: LeadBlockingRunSummary[] }
+    | { action: "reset"; runs: LeadBlockingRunSummary[]; freshPrompt?: string }
     | { action: "archive"; targetThreadId: string; runs: LeadBlockingRunSummary[] }
     | null
   >(null);
@@ -412,7 +412,10 @@ function ProfiEngineerSidebar(props: {
   }, [settingsOpen]);
 
   const launchCompanionFromChip = useCallback(
-    async (text: string, opts?: { fresh?: boolean }): Promise<boolean> => {
+    async (
+      text: string,
+      opts?: { fresh?: boolean; leadConflictAction?: "stop-tracking" },
+    ): Promise<boolean> => {
       const clean = text.trim();
       if (!clean || startingRef.current) return false;
       startingRef.current = true;
@@ -428,7 +431,18 @@ function ProfiEngineerSidebar(props: {
           prompt: clean,
           mainDraftText: draftText,
           ...(opts?.fresh ? { forceFresh: true } : {}),
+          ...(opts?.leadConflictAction ? { leadConflictAction: opts.leadConflictAction } : {}),
         });
+        if (res.status === "blocked_by_lead" || !res.companionThreadId) {
+          setPendingLeadConflict({
+            action: "reset",
+            runs: res.blockingRuns ?? [],
+            freshPrompt: clean,
+          });
+          setActiveTab("chat");
+          return false;
+        }
+        setPendingLeadConflict(null);
         writeCachedCompanion(scopeKey, res.companionThreadId);
         setLocalOverride({ scopeKey, threadId: res.companionThreadId });
         setActiveTab("chat");
@@ -486,8 +500,10 @@ function ProfiEngineerSidebar(props: {
           },
           mainDraftText: draftText,
         });
-        writeCachedCompanion(scopeKey, res.companionThreadId);
-        setLocalOverride({ scopeKey, threadId: res.companionThreadId });
+        if (res.companionThreadId) {
+          writeCachedCompanion(scopeKey, res.companionThreadId);
+          setLocalOverride({ scopeKey, threadId: res.companionThreadId });
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setStartError(msg);
@@ -518,8 +534,10 @@ function ProfiEngineerSidebar(props: {
         prompt: action.prompt,
         mainDraftText: draftText,
       });
-      writeCachedCompanion(scopeKey, res.companionThreadId);
-      setLocalOverride({ scopeKey, threadId: res.companionThreadId });
+      if (res.companionThreadId) {
+        writeCachedCompanion(scopeKey, res.companionThreadId);
+        setLocalOverride({ scopeKey, threadId: res.companionThreadId });
+      }
     } catch (err) {
       setStartError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -653,7 +671,14 @@ function ProfiEngineerSidebar(props: {
     setConflictBusy(true);
     try {
       if (pendingLeadConflict.action === "reset") {
-        await handleReset({ leadConflictAction: "stop-tracking" });
+        if (pendingLeadConflict.freshPrompt) {
+          await launchCompanionFromChip(pendingLeadConflict.freshPrompt, {
+            fresh: true,
+            leadConflictAction: "stop-tracking",
+          });
+        } else {
+          await handleReset({ leadConflictAction: "stop-tracking" });
+        }
       } else if (pendingLeadConflict.action === "archive") {
         await handleArchiveCompanion(pendingLeadConflict.targetThreadId, {
           leadConflictAction: "stop-tracking",
@@ -666,7 +691,14 @@ function ProfiEngineerSidebar(props: {
     } finally {
       setConflictBusy(false);
     }
-  }, [conflictBusy, handleArchiveCompanion, handleReset, handleSelectCompanion, pendingLeadConflict]);
+  }, [
+    conflictBusy,
+    handleArchiveCompanion,
+    handleReset,
+    handleSelectCompanion,
+    launchCompanionFromChip,
+    pendingLeadConflict,
+  ]);
 
   const toLiveComposer = useCallback((): LiveComposerLike | null => {
     const c = mainComposerRef.current;

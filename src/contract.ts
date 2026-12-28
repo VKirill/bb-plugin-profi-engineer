@@ -457,7 +457,9 @@ export const rpcContract = defineRpcContract({
       leadConflictAction: leadConflictActionSchema.optional(),
     }),
     output: z.object({
-      companionThreadId: z.string(),
+      companionThreadId: z.string().nullable(),
+      status: z.enum(["started", "blocked_by_lead"]).optional(),
+      blockingRuns: z.array(leadBlockingRunSchema).optional(),
     }),
   },
   resetCompanion: {

@@ -58,7 +58,7 @@ All new features belong in `src/modules/<module>/` (`index.ts`, `models/`, `serv
 | `companion:<scopeKey>` | `companion` | Active companion thread ID per main thread or new-thread scope |
 | `companion-owner:<companionThreadId>` | `companion` | Exclusive 1:1 reverse-binding index with `bindingEpoch`, lazily hydrated from legacy v1.5.1 `companion:*` + metadata |
 | `continue-offer:<scopeKey>` | `companion` | 24h TTL non-automatic "Continue with this Profi" offer created when a card prompt is sent/inserted into a new left chat |
-| `history:<scopeKey>` | `companion` | Bounded (`<= 200`) companion dialog history per scope |
+| `history:<scopeKey>` | `companion` | Per-scope companion history index (merged with full offset-paginated project discovery; no 200-item display cap) |
 | `card:<cardId>` | `cards` | Persisted `ProfiCardPayload` rendered by `ProfiCardDirective` |
 | `persona:<scopeKey>` | `persona` | Active `PersonaLens` (`auto` or `manual`) |
 | `data.db` (`glossary_terms`) | `glossary` | Plugin SQLite table (`bb.storage.database()`) storing unlimited cross-domain glossary items with `mastered` state (auto-migrated from legacy KV `glossary:v1`) |
@@ -85,7 +85,7 @@ Server and pure shared files use explicit `.ts` extensions on relative imports (
 
 ```sh
 npm run typecheck    # tsc --noEmit
-npm test             # node --experimental-strip-types --test src/*.test.ts (250 tests across 7 files: 30 profi + 165 copilot + 10 prompts-autofill + 1 prompts-markdown + 18 watch-relay + 4 glossary-db + 22 shared-companion-history)
+npm test             # node --experimental-strip-types --test src/*.test.ts (253 tests across 7 files: 30 profi + 165 copilot + 10 prompts-autofill + 1 prompts-markdown + 18 watch-relay + 4 glossary-db + 25 shared-companion-history)
 npm run build        # npm run typecheck && npm test && bb plugin build .
 ```
 

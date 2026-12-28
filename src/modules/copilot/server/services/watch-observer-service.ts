@@ -90,7 +90,7 @@ export interface WatchObserverService {
   ): Promise<void>;
   onCompanionThreadSettled(companionThreadId: string): Promise<void>;
   onCompanionThreadClosed(companionThreadId: string): Promise<void>;
-  onCompanionChanged(scopeKey: string): Promise<void>;
+  onCompanionChanged(scopeKey: string, opts?: { flush?: boolean }): Promise<void>;
   onScopeDetached(
     scopeKey: string,
     companionThreadId: string,
@@ -1709,12 +1709,15 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     }
   };
 
-  const onCompanionChanged = async (scopeKey: string): Promise<void> => {
+  const onCompanionChanged = async (
+    scopeKey: string,
+    opts?: { flush?: boolean },
+  ): Promise<void> => {
     if (disposed || !scopeKey) return;
     if (restorePromise) await restorePromise.catch(() => undefined);
     const currentCompanionId = await companionRepo.getCompanionId(scopeKey).catch(() => null);
     setScopeCompanionLink(scopeKey, currentCompanionId);
-    if (currentCompanionId) {
+    if (currentCompanionId && opts?.flush === true) {
       await flushPendingTurns(scopeKey);
     }
   };

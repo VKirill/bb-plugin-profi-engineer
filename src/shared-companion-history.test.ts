@@ -18,6 +18,7 @@ import {
   type ContinueOffer,
   type ResetCompanionResult,
   type SelectCompanionResult,
+  type StartCompanionResult,
 } from "./modules/companion/index.ts";
 import {
   PENDING_CARD_OFFER_TTL_MS,
@@ -3111,6 +3112,228 @@ test("Test 22: queued Lead activation on companion X is cancelled on rebind to B
     assert.ok(
       host.deletedQueued.some((d) => d.threadId === compX && d.queuedMessageId === qLeadId),
     );
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 23: verify-fresh-lead-conflict ──────────────────────────────────────
+
+test("Test 23: startCompanion with forceFresh blocks on active Lead run until stop-tracking is confirmed", async () => {
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Start on A",
+    })) as { companionThreadId: string };
+
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "lead", mainThreadId: "thr_A" });
+    const proposeTool = host.getTool("profi_propose_launch");
+    assert.ok(proposeTool);
+    const propRes = await proposeTool.execute(
+      { route: "left-thread", stage: "implement", reason: "Run active Lead step", prompt: "Implement step" },
+      { threadId: compX },
+    );
+    const cardId = extractCardId(propRes);
+    const cardData = (await rpc.getCard({ cardId })) as { card: ProfiCardPayload };
+    const proposalId = cardData.card.proposal!.proposalId;
+    await rpc.confirmCopilotProposal({ scopeKey: "thread:thr_A", proposalId });
+
+    // Attempting forceFresh without stop-tracking MUST return blocked_by_lead without spawning or unbinding!
+    const spawnsBefore = host.spawnCalls.length;
+    const blocked = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Fresh prompt while Lead is running",
+      forceFresh: true,
+    })) as StartCompanionResult;
+    assert.equal(blocked.status, "blocked_by_lead");
+    assert.equal(blocked.companionThreadId, null);
+    assert.equal(blocked.blockingRuns?.length, 1);
+    assert.equal(host.spawnCalls.length, spawnsBefore, "Must not spawn a fresh companion while blocked by Lead");
+    const stillA = (await rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    })) as { companionThreadId: string | null };
+    assert.equal(stillA.companionThreadId, compX);
+
+    // Retrying with leadConflictAction: "stop-tracking" succeeds cleanly and spawns the fresh companion!
+    const fresh = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Fresh prompt after confirmation",
+      forceFresh: true,
+      leadConflictAction: "stop-tracking",
+    })) as StartCompanionResult;
+    assert.ok(fresh.companionThreadId);
+    assert.notEqual(fresh.companionThreadId, compX);
+    assert.equal(host.spawnCalls.length, spawnsBefore + 1);
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 24: verify-fresh-detach-fail-closed ─────────────────────────────────
+
+test("Test 24: startCompanion with forceFresh fails closed when queuedMessages.delete fails, spawning zero threads and preserving A->X + qA", async () => {
+  let failQueueDelete = false;
+
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "Init A", assistant: "Ready" }], 10),
+    },
+    onSend: async (args) => {
+      const tid = String(args.threadId ?? "");
+      if (host.threads[tid]?.status === "working") {
+        const qId = `qA_fresh_${host.sentCalls.length}`;
+        host.queuedByThread[tid] = [...(host.queuedByThread[tid] ?? []), { id: qId }];
+        return { ok: true, delivery: "queued", queuedMessage: { id: qId } };
+      }
+      return { ok: true, delivery: "dispatched" };
+    },
+    onQueuedDelete: async () => {
+      if (failQueueDelete) {
+        throw new Error("Queue delete failed during forceFresh");
+      }
+      return undefined;
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init on A",
+    })) as { companionThreadId: string };
+
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch", mainThreadId: "thr_A" });
+    host.threads[compX].status = "working";
+    host.eventsByThread.thr_A = [
+      ...makeTurnEvents([{ user: "Queued turn A", assistant: "Done A" }], 100),
+      ...host.eventsByThread.thr_A,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_A });
+    await waitFor(() => (host.queuedByThread[compX]?.length ?? 0) === 1);
+
+    // While queue delete fails, forceFresh MUST fail closed without spawning a new thread or removing A->X!
+    failQueueDelete = true;
+    const spawnsBefore = host.spawnCalls.length;
+    await assert.rejects(
+      () =>
+        rpc.startCompanion({
+          scopeKey: "thread:thr_A",
+          mainThreadId: "thr_A",
+          projectId: "proj_1",
+          prompt: "Start fresh while queue delete fails",
+          forceFresh: true,
+        }),
+      /queued Watch message/i,
+    );
+    assert.equal(host.spawnCalls.length, spawnsBefore, "Must not spawn a fresh thread when detach fails");
+    const stillA = (await rpc.getCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+    })) as { companionThreadId: string | null };
+    assert.equal(stillA.companionThreadId, compX);
+    assert.ok(host.kv.get(`companion-owner:${compX}`), "Previous owner binding must stay intact");
+    assert.equal(host.queuedByThread[compX]?.length ?? 0, 1);
+
+    // Once queue delete succeeds, forceFresh cancels qA cleanly and spawns the fresh companion!
+    failQueueDelete = false;
+    const fresh = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Start fresh after recovery",
+      forceFresh: true,
+    })) as StartCompanionResult;
+    assert.ok(fresh.companionThreadId);
+    assert.notEqual(fresh.companionThreadId, compX);
+    assert.equal(host.queuedByThread[compX]?.length ?? 0, 0);
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 25: verify-watch-target-backlog-silent ──────────────────────────────
+
+test("Test 25: selectCompanion stays 100% silent (zero threads.send) even when target scope B has accumulated pending Watch turns", async () => {
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    eventsByThread: {
+      thr_B: makeTurnEvents([{ user: "Init B", assistant: "Ready B" }], 10),
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Start on A",
+    })) as { companionThreadId: string };
+
+    const { companionThreadId: compY } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_B",
+      mainThreadId: "thr_B",
+      projectId: "proj_1",
+      prompt: "Start on B",
+    })) as { companionThreadId: string };
+
+    // Enable Watch on B; compY is active (busy), so B's new turn accumulates in watchPendingTurns
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_B", mode: "watch", mainThreadId: "thr_B" });
+    host.threads[compY].status = "active";
+    host.eventsByThread.thr_B = [
+      ...makeTurnEvents([{ user: "Pending B turn", assistant: "Pending B reply" }], 100),
+      ...host.eventsByThread.thr_B,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_B });
+    await waitFor(
+      async () =>
+        (((await rpc.getCopilotState({ scopeKey: "thread:thr_B" })) as CopilotState)
+          .watchPendingCount ?? 0) === 1,
+    );
+
+    // Move idle companion X from A to B -> MUST NOT trigger any threads.send!
+    const sendsBefore = host.sentCalls.length;
+    const moved = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(moved.status, "selected");
+    await delay(40);
+    assert.equal(
+      host.sentCalls.length,
+      sendsBefore,
+      "selectCompanion must perform zero threads.send even when target scope B has pending Watch turns",
+    );
+    const bState = (await rpc.getCopilotState({ scopeKey: "thread:thr_B" })) as CopilotState;
+    assert.equal(bState.watchPendingCount, 1, "Pending Watch turn on B remains safely queued for next turn");
   } finally {
     await host.cleanup();
   }

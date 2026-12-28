@@ -562,13 +562,29 @@ test("watch relay review #2: switching to a new right chat while old is busy flu
   await plugin(host.bb);
   await host.getRpc().setCopilotMode({ scopeKey, mode: "watch" });
 
-  // Part A: old companion is busy -> Turn 1 queued -> owner switches to idle thr_comp_new -> flushes to thr_comp_new
+  // Part A: old companion is busy -> Turn 1 queued -> owner switches to idle thr_comp_new silently
+  // (zero unsolicited send on switch), old companion settling does NOT send to old companion,
+  // and next settle/activity flushes Turn 1 to thr_comp_new.
   host.eventsByThread.thr_main = makeTimedTurnEvents([{ user: "Step 1", assistant: "Result 1" }]);
   await host.emitEvent("thread.idle", { thread: host.threads.thr_main });
   await waitFor(async () => (((await host.getRpc().getCopilotState({ scopeKey })) as CopilotState).watchPendingCount ?? 0) === 1);
   assert.equal(host.sentCalls.length, 0);
 
   await host.getRpc().selectCompanion({ scopeKey, companionThreadId: "thr_comp_new" });
+  await delay(25);
+  assert.equal(host.sentCalls.length, 0, "selectCompanion must stay silent even with pending Watch turns");
+
+  // Even if old companion settles now, Turn 1 must never go to thr_comp_old — it targets thr_comp_new.
+  host.threads.thr_comp_old.status = "idle";
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_comp_old });
+  await delay(20);
+  assert.equal(
+    host.sentCalls.some((c) => c.threadId === "thr_comp_old"),
+    false,
+    "pending turns must never flush to the old detached companion",
+  );
+
+  await host.emitEvent("thread.idle", { thread: host.threads.thr_comp_new });
   await waitFor(() => host.sentCalls.length === 1);
   assert.equal(host.sentCalls[0].threadId, "thr_comp_new", "pending turns must flush to the newly selected right chat");
 
