@@ -7,9 +7,21 @@ import {
   type MainThreadReadResult,
 } from "../../models/types.ts";
 
+export interface ThreadSummaryInfo {
+  id: string;
+  title: string | null;
+  projectId: string | null;
+  sectionId: string | null;
+  archivedAt: number | null;
+  status: string | null;
+  environmentId: string | null;
+  lifecycleOwnerThreadId: string | null;
+}
+
 export interface MainThreadReader {
   readMainThreadContext(mainThreadId: string | null, limit: number): Promise<MainThreadReadResult>;
   resolveMainThreadContext(mainThreadId: string | null): Promise<MainThreadContextInfo>;
+  resolveThreadSummary(threadId: string | null): Promise<ThreadSummaryInfo | null>;
   resolveProjectName(projectId: string | null): Promise<string | undefined>;
   resolveFallbackProjectId(requested: string | null): Promise<string>;
 }
@@ -115,6 +127,41 @@ export function createMainThreadReader(bb: BbPluginApi): MainThreadReader {
     }
   };
 
+  const resolveThreadSummary = async (
+    threadId: string | null,
+  ): Promise<ThreadSummaryInfo | null> => {
+    if (!threadId) return null;
+    try {
+      const raw = await bb.sdk.threads.get({ threadId });
+      if (!raw || typeof raw !== "object") return null;
+      const t = raw as unknown as Record<string, unknown>;
+      const summary: ThreadSummaryInfo = {
+        id: typeof t.id === "string" && t.id ? t.id : threadId,
+        title: typeof t.title === "string" && t.title.trim() ? t.title.trim() : null,
+        projectId: typeof t.projectId === "string" && t.projectId ? t.projectId : null,
+        sectionId: typeof t.sectionId === "string" && t.sectionId ? t.sectionId : null,
+        archivedAt:
+          typeof t.archivedAt === "number" && Number.isFinite(t.archivedAt) ? t.archivedAt : null,
+        status: typeof t.status === "string" && t.status ? t.status : null,
+        environmentId:
+          typeof t.environmentId === "string" && t.environmentId ? t.environmentId : null,
+        lifecycleOwnerThreadId:
+          typeof t.lifecycleOwnerThreadId === "string" && t.lifecycleOwnerThreadId
+            ? t.lifecycleOwnerThreadId
+            : null,
+      };
+      bb.log.debug(
+        `[companion.main-thread-reader] resolve-thread-summary thread=${threadId} projectId=${summary.projectId ?? "none"} sectionId=${summary.sectionId ?? "none"} archived=${summary.archivedAt !== null}`,
+      );
+      return summary;
+    } catch (err) {
+      bb.log.warn(
+        `[companion.main-thread-reader] Failed to resolve thread summary (${threadId}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  };
+
   const resolveProjectName = async (projectId: string | null): Promise<string | undefined> => {
     if (!projectId) return undefined;
     try {
@@ -150,6 +197,7 @@ export function createMainThreadReader(bb: BbPluginApi): MainThreadReader {
   return {
     readMainThreadContext,
     resolveMainThreadContext,
+    resolveThreadSummary,
     resolveProjectName,
     resolveFallbackProjectId,
   };

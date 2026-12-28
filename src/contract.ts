@@ -8,6 +8,7 @@ export const GLOSSARY_CHANGED_EVENT = "glossary-changed";
 export const PERSONA_CHANGED_EVENT = "persona-changed";
 export const PROMPTS_CHANGED_EVENT = "prompts-changed";
 export const COPILOT_CHANGED_EVENT = "profi:copilot-changed";
+export const CONTINUE_OFFER_CHANGED_EVENT = "profi:continue-offer-changed";
 
 const personaLensSchema = z.object({
   mode: z.enum(["auto", "manual"]),
@@ -210,11 +211,75 @@ const composerRequestSchema = z
   })
   .passthrough();
 
+export const companionHistoryGroupSchema = z.enum([
+  "this-thread",
+  "this-section",
+  "whole-project",
+]);
+
+export const leadConflictActionSchema = z.enum(["stop-tracking"]);
+
+export const leadBlockingRunSchema = z.object({
+  proposalId: z.string(),
+  scopeKey: z.string(),
+  mainThreadId: z.string().nullable().optional(),
+  stage: z.string(),
+  route: z.string(),
+  status: z.string(),
+  title: z.string().optional(),
+  handoffTaskId: z.string().optional(),
+});
+
+export const continueOfferSchema = z.object({
+  scopeKey: z.string(),
+  companionThreadId: z.string(),
+  companionTitle: z.string(),
+  sourceScopeKey: z.string().nullable().optional(),
+  cardId: z.string().nullable().optional(),
+  createdAt: z.number(),
+  expiresAt: z.number(),
+});
+
+export const getContinueOfferInputSchema = z.object({
+  scopeKey: z.string().min(1),
+});
+
+export const getContinueOfferOutputSchema = z.object({
+  offer: continueOfferSchema.nullable(),
+});
+
+export const registerContinueOfferInputSchema = z.object({
+  scopeKey: z.string().min(1),
+  companionThreadId: z.string().min(1),
+  companionTitle: z.string().optional(),
+  sourceScopeKey: z.string().nullable().optional(),
+  cardId: z.string().nullable().optional(),
+});
+
+export const registerContinueOfferOutputSchema = z.object({
+  offer: continueOfferSchema.nullable(),
+});
+
+export const dismissContinueOfferInputSchema = z.object({
+  scopeKey: z.string().min(1),
+});
+
+export const dismissContinueOfferOutputSchema = z.object({
+  ok: z.boolean(),
+});
+
 const companionSummarySchema = z.object({
   id: z.string(),
   title: z.string(),
   createdAt: z.number(),
   isActive: z.boolean(),
+  updatedAt: z.number().optional(),
+  group: companionHistoryGroupSchema.optional(),
+  boundScopeKey: z.string().nullable().optional(),
+  boundMainThreadId: z.string().nullable().optional(),
+  boundMainTitle: z.string().nullable().optional(),
+  sectionId: z.string().nullable().optional(),
+  legacyLifecycleOwnerId: z.string().nullable().optional(),
 });
 
 const copilotModeSchema = z.enum(["off", "watch", "lead"]);
@@ -353,6 +418,7 @@ export const rpcContract = defineRpcContract({
       scopeKey: z.string(),
       mainThreadId: z.string().nullable().optional(),
       projectId: z.string().nullable().optional(),
+      sectionId: z.string().nullable().optional(),
     }),
     output: z.object({
       items: z.array(companionSummarySchema),
@@ -363,9 +429,17 @@ export const rpcContract = defineRpcContract({
     input: z.object({
       scopeKey: z.string(),
       companionThreadId: z.string().min(1),
+      projectId: z.string().nullable().optional(),
+      sectionId: z.string().nullable().optional(),
+      leadConflictAction: leadConflictActionSchema.optional(),
     }),
     output: z.object({
-      companionThreadId: z.string(),
+      companionThreadId: z.string().nullable(),
+      status: z.enum(["selected", "blocked_by_lead"]).optional(),
+      transferredFromScopeKey: z.string().nullable().optional(),
+      companionBusy: z.boolean().optional(),
+      legacyLifecycleWarning: z.boolean().optional(),
+      blockingRuns: z.array(leadBlockingRunSchema).optional(),
     }),
   },
   startCompanion: {
@@ -378,6 +452,7 @@ export const rpcContract = defineRpcContract({
       composerRequest: composerRequestSchema.optional(),
       mainDraftText: z.string().optional(),
       forceFresh: z.boolean().optional(),
+      leadConflictAction: leadConflictActionSchema.optional(),
     }),
     output: z.object({
       companionThreadId: z.string(),
@@ -386,13 +461,19 @@ export const rpcContract = defineRpcContract({
   resetCompanion: {
     input: z.object({
       scopeKey: z.string(),
+      leadConflictAction: leadConflictActionSchema.optional(),
     }),
-    output: z.object({ ok: z.boolean() }),
+    output: z.object({
+      ok: z.boolean(),
+      status: z.enum(["reset", "blocked_by_lead"]).optional(),
+      blockingRuns: z.array(leadBlockingRunSchema).optional(),
+    }),
   },
   syncMainDraft: {
     input: z.object({
       companionThreadId: z.string().min(1),
       mainDraftText: z.string(),
+      scopeKey: z.string().optional(),
     }),
     output: z.object({ ok: z.boolean() }),
   },

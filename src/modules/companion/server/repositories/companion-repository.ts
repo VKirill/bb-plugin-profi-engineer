@@ -1,13 +1,17 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { CompanionCandidate } from "../../models/history-grouping.ts";
 import {
+  COMPANION_OWNER_PREFIX,
   COMPANION_PREFIX,
   HISTORY_PREFIX,
   MAX_COMPANION_CACHE,
   MAX_HISTORY_ENTRIES,
   hasCompanionMarker,
+  isArchivedThreadRow,
   isProfiThreadRow,
   isProfiWorkerRow,
   unwrapMetadata,
+  type CompanionOwnerBinding,
   type StoredHistoryEntry,
 } from "../../models/types.ts";
 
@@ -18,13 +22,25 @@ export interface CompanionRepository {
   getCompanionId(scopeKey: string): Promise<string | null>;
   setCompanionId(scopeKey: string, companionThreadId: string): Promise<void>;
   deleteCompanionId(scopeKey: string, opts?: { cacheNull?: boolean }): Promise<void>;
+  getCachedCompanionOwner(companionThreadId: string): CompanionOwnerBinding | null | undefined;
+  getCompanionOwner(companionThreadId: string): Promise<CompanionOwnerBinding | null>;
+  setCompanionOwner(binding: CompanionOwnerBinding): Promise<void>;
+  deleteCompanionOwner(companionThreadId: string, opts?: { cacheNull?: boolean }): Promise<void>;
+  getBindingEpoch(scopeKey: string): Promise<number>;
+  getOwnerBindingEpoch(companionThreadId: string): Promise<number>;
+  withRebindLock<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T>;
   readHistoryEntries(scopeKey: string): Promise<StoredHistoryEntry[]>;
   recordHistoryEntry(scopeKey: string, entry: StoredHistoryEntry): Promise<void>;
   listSubthreadCompanions(opts: {
     mainThreadId?: string | null;
     projectId?: string | null;
   }): Promise<StoredHistoryEntry[]>;
+  listProjectCompanions(opts: { projectId: string }): Promise<CompanionCandidate[]>;
 }
+
+const DEFAULT_COMPANION_TITLE = "🔥 Профи Инженер";
+const METADATA_BATCH_SIZE = 16;
+const MAX_FALLBACK_TITLE_LOOKUPS = 20;
 
 function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   if (map.has(key)) map.delete(key);
@@ -35,8 +51,42 @@ function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number
   }
 }
 
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function asPositiveEpoch(value: unknown, fallback = 1): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
+function normalizeOwnerBinding(
+  raw: unknown,
+  fallbackCompanionId?: string,
+): CompanionOwnerBinding | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const companionThreadId =
+    asNonEmptyString(r.companionThreadId) ?? (fallbackCompanionId ? fallbackCompanionId : null);
+  const scopeKey = asNonEmptyString(r.scopeKey);
+  if (!companionThreadId || !scopeKey) return null;
+
+  return {
+    companionThreadId,
+    scopeKey,
+    mainThreadId: asNonEmptyString(r.mainThreadId),
+    projectId: asNonEmptyString(r.projectId),
+    sectionId: asNonEmptyString(r.sectionId),
+    bindingEpoch: asPositiveEpoch(r.bindingEpoch, 1),
+    updatedAt:
+      typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : Date.now(),
+  };
+}
+
 export function createCompanionRepository(bb: BbPluginApi): CompanionRepository {
   const companionCache = new Map<string, string | null>();
+  const ownerCache = new Map<string, CompanionOwnerBinding | null>();
+  const lockChains = new Map<string, Promise<void>>();
 
   const hasCachedCompanionId = (scopeKey: string): boolean => companionCache.has(scopeKey);
 
@@ -89,6 +139,166 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     }
   };
 
+  const getCachedCompanionOwner = (
+    companionThreadId: string,
+  ): CompanionOwnerBinding | null | undefined => ownerCache.get(companionThreadId);
+
+  const hydrateLegacyOwnerFromMetadata = async (
+    companionThreadId: string,
+    meta: Record<string, unknown>,
+    threadRow?: Record<string, unknown> | null,
+  ): Promise<CompanionOwnerBinding | null> => {
+    if (isProfiWorkerRow({ pluginMetadata: meta }, meta)) {
+      setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
+      return null;
+    }
+
+    const fallbackMainId = asNonEmptyString(meta.mainThreadId);
+    const scopeKey =
+      asNonEmptyString(meta.scopeKey) ?? (fallbackMainId ? `thread:${fallbackMainId}` : null);
+    if (!scopeKey) {
+      setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
+      return null;
+    }
+
+    const forwardId = await bb.storage.kv.get<string>(`${COMPANION_PREFIX}${scopeKey}`);
+    if (forwardId !== companionThreadId) {
+      setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
+      return null;
+    }
+
+    const binding: CompanionOwnerBinding = {
+      companionThreadId,
+      scopeKey,
+      mainThreadId:
+        asNonEmptyString(meta.mainThreadId) ?? asNonEmptyString(threadRow?.lifecycleOwnerThreadId),
+      projectId: asNonEmptyString(meta.projectId) ?? asNonEmptyString(threadRow?.projectId),
+      sectionId: asNonEmptyString(meta.sectionId) ?? asNonEmptyString(threadRow?.sectionId),
+      bindingEpoch: asPositiveEpoch(meta.bindingEpoch, 1),
+      updatedAt: Date.now(),
+    };
+    setBoundedEntry(ownerCache, companionThreadId, binding, MAX_COMPANION_CACHE);
+    bb.log.debug(
+      `[companion.repository] hydrated-legacy-owner companion=${companionThreadId} scope=${scopeKey}`,
+    );
+    return binding;
+  };
+
+  const getCompanionOwner = async (
+    companionThreadId: string,
+  ): Promise<CompanionOwnerBinding | null> => {
+    if (!companionThreadId) return null;
+    if (ownerCache.has(companionThreadId)) {
+      return ownerCache.get(companionThreadId) ?? null;
+    }
+
+    const saved = await bb.storage.kv.get<CompanionOwnerBinding>(
+      `${COMPANION_OWNER_PREFIX}${companionThreadId}`,
+    );
+    const normalized = normalizeOwnerBinding(saved, companionThreadId);
+    if (normalized) {
+      setBoundedEntry(ownerCache, companionThreadId, normalized, MAX_COMPANION_CACHE);
+      return normalized;
+    }
+
+    // Lazy hydration fallback for legacy v1.5.1 companions without reverse-binding KV entries.
+    try {
+      const [rawMeta, rawThread] = await Promise.all([
+        bb.sdk.threads.getPluginMetadata({ pluginId: bb.pluginId, threadId: companionThreadId }),
+        bb.sdk.threads.get({ threadId: companionThreadId }).catch(() => null),
+      ]);
+      const meta = unwrapMetadata(rawMeta);
+      const threadRow =
+        rawThread && typeof rawThread === "object"
+          ? (rawThread as unknown as Record<string, unknown>)
+          : null;
+      return await hydrateLegacyOwnerFromMetadata(companionThreadId, meta, threadRow);
+    } catch (err) {
+      bb.log.debug(
+        `[companion.repository] legacy-owner-hydration-failed companion=${companionThreadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  };
+
+  const setCompanionOwner = async (binding: CompanionOwnerBinding): Promise<void> => {
+    const normalized: CompanionOwnerBinding = {
+      companionThreadId: binding.companionThreadId,
+      scopeKey: binding.scopeKey,
+      mainThreadId: asNonEmptyString(binding.mainThreadId),
+      projectId: asNonEmptyString(binding.projectId),
+      sectionId: asNonEmptyString(binding.sectionId),
+      bindingEpoch: asPositiveEpoch(binding.bindingEpoch, 1),
+      updatedAt:
+        typeof binding.updatedAt === "number" && Number.isFinite(binding.updatedAt)
+          ? binding.updatedAt
+          : Date.now(),
+    };
+    await bb.storage.kv.set(`${COMPANION_OWNER_PREFIX}${normalized.companionThreadId}`, normalized);
+    setBoundedEntry(ownerCache, normalized.companionThreadId, normalized, MAX_COMPANION_CACHE);
+  };
+
+  const deleteCompanionOwner = async (
+    companionThreadId: string,
+    opts?: { cacheNull?: boolean },
+  ): Promise<void> => {
+    await bb.storage.kv.delete(`${COMPANION_OWNER_PREFIX}${companionThreadId}`);
+    if (opts?.cacheNull) {
+      setBoundedEntry(ownerCache, companionThreadId, null, MAX_COMPANION_CACHE);
+    } else {
+      ownerCache.delete(companionThreadId);
+    }
+  };
+
+  const getOwnerBindingEpoch = async (companionThreadId: string): Promise<number> => {
+    const owner = await getCompanionOwner(companionThreadId);
+    return owner ? owner.bindingEpoch : 0;
+  };
+
+  const getBindingEpoch = async (scopeKey: string): Promise<number> => {
+    const companionId = await getCompanionId(scopeKey);
+    if (!companionId) return 0;
+    const owner = await getCompanionOwner(companionId);
+    if (!owner || owner.scopeKey !== scopeKey) return 0;
+    return owner.bindingEpoch;
+  };
+
+  const withRebindLock = async <T>(
+    keys: readonly string[],
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    const sortedKeys = [...new Set(keys.map((k) => k.trim()).filter(Boolean))].sort();
+    if (sortedKeys.length === 0) {
+      return fn();
+    }
+
+    const releases: Array<{ key: string; release: () => void; token: Promise<void> }> = [];
+    try {
+      for (const key of sortedKeys) {
+        const prev = lockChains.get(key) ?? Promise.resolve();
+        let release!: () => void;
+        const next = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const token = prev.then(() => next);
+        lockChains.set(key, token);
+        releases.push({ key, release, token });
+        await prev;
+      }
+      bb.log.debug(`[companion.repository] lock-acquire keys=${sortedKeys.join(",")}`);
+      return await fn();
+    } finally {
+      bb.log.debug(`[companion.repository] lock-release keys=${sortedKeys.join(",")}`);
+      for (let i = releases.length - 1; i >= 0; i -= 1) {
+        const entry = releases[i]!;
+        if (lockChains.get(entry.key) === entry.token) {
+          lockChains.delete(entry.key);
+        }
+        entry.release();
+      }
+    }
+  };
+
   const readHistoryEntries = async (scopeKey: string): Promise<StoredHistoryEntry[]> => {
     const raw = await bb.storage.kv.get<StoredHistoryEntry[]>(`${HISTORY_PREFIX}${scopeKey}`);
     return Array.isArray(raw) ? raw.filter((e) => e && typeof e.id === "string") : [];
@@ -101,6 +311,55 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     const prev = await readHistoryEntries(scopeKey);
     const next = [entry, ...prev.filter((e) => e.id !== entry.id)].slice(0, MAX_HISTORY_ENTRIES);
     await bb.storage.kv.set(`${HISTORY_PREFIX}${scopeKey}`, next);
+  };
+
+  const batchLoadPluginMetadata = async (
+    threadIds: readonly string[],
+  ): Promise<{ metadataMap: Map<string, Record<string, unknown>>; loadedIds: Set<string> }> => {
+    const metadataMap = new Map<string, Record<string, unknown>>();
+    const loadedIds = new Set<string>();
+    if (threadIds.length === 0) {
+      return { metadataMap, loadedIds };
+    }
+
+    const listMetaFn = bb.sdk.threads.experimental_listPluginMetadata;
+    if (typeof listMetaFn === "function") {
+      try {
+        const res = await listMetaFn({ pluginId: bb.pluginId, threadIds });
+        const entries = Array.isArray(res?.threads) ? res.threads : [];
+        for (const item of entries) {
+          if (item && typeof item.threadId === "string") {
+            metadataMap.set(item.threadId, unwrapMetadata(item.metadata));
+            loadedIds.add(item.threadId);
+          }
+        }
+        return { metadataMap, loadedIds };
+      } catch (err) {
+        bb.log.debug(
+          `[companion.repository] experimental_listPluginMetadata failed, falling back to batched getPluginMetadata: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    for (let i = 0; i < threadIds.length; i += METADATA_BATCH_SIZE) {
+      const chunk = threadIds.slice(i, i + METADATA_BATCH_SIZE);
+      await Promise.all(
+        chunk.map(async (threadId) => {
+          try {
+            const raw = await bb.sdk.threads.getPluginMetadata({
+              pluginId: bb.pluginId,
+              threadId,
+            });
+            metadataMap.set(threadId, unwrapMetadata(raw));
+            loadedIds.add(threadId);
+          } catch {
+            // Leave absent from loadedIds so ambiguous rows fail closed.
+          }
+        }),
+      );
+    }
+
+    return { metadataMap, loadedIds };
   };
 
   const listSubthreadCompanions = async (opts: {
@@ -134,7 +393,7 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
             if (!hasCompanionMarker(r)) ambiguous.add(r.id);
             merged.set(r.id, {
               id: r.id,
-              title: typeof r.title === "string" && r.title.trim() ? r.title : "🔥 Профи Инженер",
+              title: typeof r.title === "string" && r.title.trim() ? r.title : DEFAULT_COMPANION_TITLE,
               createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
             });
           }
@@ -168,15 +427,171 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
       }
 
       const ids = [...ambiguous];
-      for (let i = 0; i < ids.length; i += 16) {
-        await Promise.all(ids.slice(i, i + 16).map(async (id) => {
-          if (!(await verifyCompanionRole(id))) merged.delete(id);
-        }));
+      for (let i = 0; i < ids.length; i += METADATA_BATCH_SIZE) {
+        await Promise.all(
+          ids.slice(i, i + METADATA_BATCH_SIZE).map(async (id) => {
+            if (!(await verifyCompanionRole(id))) merged.delete(id);
+          }),
+        );
       }
       return [...merged.values()].sort((a, b) => b.createdAt - a.createdAt);
     } catch (err) {
       bb.log.warn(
         `[companion.repository] Failed to list subthread companions: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  };
+
+  const listProjectCompanions = async (opts: {
+    projectId: string;
+  }): Promise<CompanionCandidate[]> => {
+    if (!opts.projectId) return [];
+    try {
+      const listRes = await bb.sdk.threads.list({
+        projectId: opts.projectId,
+        includeHidden: true,
+        limit: 200,
+      });
+      const rows = Array.isArray(listRes)
+        ? listRes
+        : ((listRes as unknown as { threads?: unknown[] })?.threads ?? []);
+
+      const leftThreadMap = new Map<
+        string,
+        { title: string | null; sectionId: string | null; archived: boolean }
+      >();
+      const candidateRows = new Map<string, Record<string, unknown>>();
+
+      for (const raw of rows) {
+        if (!raw || typeof raw !== "object") continue;
+        const r = raw as Record<string, unknown>;
+        if (typeof r.id !== "string" || !r.id) continue;
+
+        const isHidden = r.visibility === "hidden" || r.hidden === true;
+        if (!isHidden && !isProfiThreadRow(r) && !isProfiWorkerRow(r)) {
+          leftThreadMap.set(r.id, {
+            title: asNonEmptyString(r.title),
+            sectionId: asNonEmptyString(r.sectionId),
+            archived: isArchivedThreadRow(r),
+          });
+        }
+
+        if (isArchivedThreadRow(r) || isProfiWorkerRow(r)) continue;
+        if (!isProfiThreadRow(r)) continue;
+        if (!candidateRows.has(r.id)) {
+          candidateRows.set(r.id, r);
+        }
+      }
+
+      const candidateIds = [...candidateRows.keys()];
+      const { metadataMap, loadedIds } = await batchLoadPluginMetadata(candidateIds);
+
+      const fallbackTitleCache = new Map<string, string | null>();
+      let fallbackTitleLookups = 0;
+
+      const resolveBoundMainTitle = async (mainThreadId: string | null): Promise<string | null> => {
+        if (!mainThreadId) return null;
+        const inProject = leftThreadMap.get(mainThreadId);
+        if (inProject) return inProject.title;
+        if (fallbackTitleCache.has(mainThreadId)) {
+          return fallbackTitleCache.get(mainThreadId) ?? null;
+        }
+        if (fallbackTitleLookups >= MAX_FALLBACK_TITLE_LOOKUPS) {
+          return null;
+        }
+        fallbackTitleLookups += 1;
+        try {
+          const raw = (await bb.sdk.threads.get({
+            threadId: mainThreadId,
+          })) as unknown as Record<string, unknown> | null;
+          const title = raw && typeof raw === "object" ? asNonEmptyString(raw.title) : null;
+          fallbackTitleCache.set(mainThreadId, title);
+          return title;
+        } catch {
+          fallbackTitleCache.set(mainThreadId, null);
+          return null;
+        }
+      };
+
+      const candidates: CompanionCandidate[] = [];
+
+      for (const [id, r] of candidateRows.entries()) {
+        const meta = metadataMap.get(id);
+        const hasLoadedMeta = loadedIds.has(id);
+
+        if (hasLoadedMeta && meta && isProfiWorkerRow(r, meta)) {
+          continue;
+        }
+        if (!hasLoadedMeta && !hasCompanionMarker(r)) {
+          continue;
+        }
+
+        // Resolve authoritative binding: ownerCache / KV first, then fallback to meta only if forward pointer matches.
+        let owner: CompanionOwnerBinding | null = null;
+        if (ownerCache.has(id)) {
+          owner = ownerCache.get(id) ?? null;
+        } else {
+          const savedOwner = await bb.storage.kv.get<CompanionOwnerBinding>(
+            `${COMPANION_OWNER_PREFIX}${id}`,
+          );
+          owner = normalizeOwnerBinding(savedOwner, id);
+          if (owner) {
+            setBoundedEntry(ownerCache, id, owner, MAX_COMPANION_CACHE);
+          } else if (meta) {
+            owner = await hydrateLegacyOwnerFromMetadata(id, meta, r);
+          }
+        }
+
+        const boundScopeKey = owner?.scopeKey ?? null;
+        const boundMainThreadId = owner?.mainThreadId ?? null;
+        const boundMainTitle = await resolveBoundMainTitle(boundMainThreadId);
+
+        const boundLeftInfo = boundMainThreadId ? leftThreadMap.get(boundMainThreadId) : undefined;
+        const sectionId =
+          boundLeftInfo?.sectionId ??
+          owner?.sectionId ??
+          asNonEmptyString(r.sectionId) ??
+          asNonEmptyString(meta?.sectionId) ??
+          null;
+
+        const legacyLifecycleOwnerId = asNonEmptyString(r.lifecycleOwnerThreadId);
+        const title = asNonEmptyString(r.title) ?? DEFAULT_COMPANION_TITLE;
+        const createdAt =
+          typeof r.createdAt === "number" && Number.isFinite(r.createdAt)
+            ? r.createdAt
+            : Date.now();
+        const updatedAt =
+          typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt)
+            ? r.updatedAt
+            : undefined;
+        const projectId = asNonEmptyString(r.projectId) ?? owner?.projectId ?? opts.projectId;
+
+        const candidate: CompanionCandidate = {
+          id,
+          title,
+          createdAt,
+          projectId,
+          sectionId,
+          boundScopeKey,
+          boundMainThreadId,
+          boundMainTitle,
+          legacyLifecycleOwnerId,
+        };
+        if (updatedAt !== undefined) {
+          candidate.updatedAt = updatedAt;
+        }
+
+        candidates.push(candidate);
+      }
+
+      bb.log.debug(
+        `[companion.repository] list-project-companions projectId=${opts.projectId} totalRows=${rows.length} companions=${candidates.length}`,
+      );
+      return candidates;
+    } catch (err) {
+      bb.log.warn(
+        `[companion.repository] Failed to list project companions (projectId=${opts.projectId}): ${err instanceof Error ? err.message : String(err)}`,
       );
       return [];
     }
@@ -189,8 +604,16 @@ export function createCompanionRepository(bb: BbPluginApi): CompanionRepository 
     getCompanionId,
     setCompanionId,
     deleteCompanionId,
+    getCachedCompanionOwner,
+    getCompanionOwner,
+    setCompanionOwner,
+    deleteCompanionOwner,
+    getBindingEpoch,
+    getOwnerBindingEpoch,
+    withRebindLock,
     readHistoryEntries,
     recordHistoryEntry,
     listSubthreadCompanions,
+    listProjectCompanions,
   };
 }

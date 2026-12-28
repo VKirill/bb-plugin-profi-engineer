@@ -5,6 +5,11 @@ import type { PersonaLens, ProfiPrefs, StoredGlossaryItem } from "../../../types
 
 export const COMPANION_PREFIX = "companion:";
 export const HISTORY_PREFIX = "history:";
+export const CONTINUE_OFFER_PREFIX = "continue-offer:";
+export const COMPANION_OWNER_PREFIX = "companion-owner:";
+export const CONTINUE_OFFER_TTL_MS = 24 * 60 * 60 * 1000;
+export const COMPANION_LOG = "[companion]";
+export const COMPANION_REBIND_LOG = "[companion.rebind]";
 export const MAX_HISTORY_ENTRIES = 200;
 export const MAX_COMPANION_CACHE = 200;
 export const EVENT_PAGE_SIZE = 100;
@@ -17,10 +22,58 @@ export const WATCH_WORKER_TITLE_PREFIX = "👁️ Watch · ";
 export const LEAD_SUMMARY_WORKER_TITLE_PREFIX = "📋 Итог · ";
 export const PROMPT_AUTOFILL_WORKER_TITLE_PREFIX = "✨ Промпт · ";
 
+export type CompanionHistoryGroup = "this-thread" | "this-section" | "whole-project";
+
+export interface CompanionOwnerBinding {
+  companionThreadId: string;
+  scopeKey: string;
+  mainThreadId: string | null;
+  projectId: string | null;
+  sectionId: string | null;
+  bindingEpoch: number;
+  updatedAt: number;
+}
+
+export interface RebindNoticeMetadata {
+  fromScopeKey: string | null;
+  fromMainThreadId: string | null;
+  toScopeKey: string;
+  toMainThreadId: string | null;
+  toMainTitle?: string | null;
+  rebindAt: number;
+  deliveredAt?: number;
+}
+
+export type LeadConflictAction = "stop-tracking";
+
+export interface LeadBlockingRunSummary {
+  proposalId: string;
+  scopeKey: string;
+  mainThreadId?: string | null;
+  stage: string;
+  route: string;
+  status: string;
+  title?: string;
+  handoffTaskId?: string;
+}
+
+export interface ContinueOffer {
+  scopeKey: string;
+  companionThreadId: string;
+  companionTitle: string;
+  sourceScopeKey?: string | null;
+  cardId?: string | null;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface StoredHistoryEntry {
   id: string;
   title: string;
   createdAt: number;
+  updatedAt?: number;
+  projectId?: string | null;
+  sectionId?: string | null;
 }
 
 export interface CompanionSummary {
@@ -28,6 +81,30 @@ export interface CompanionSummary {
   title: string;
   createdAt: number;
   isActive: boolean;
+  updatedAt?: number;
+  group?: CompanionHistoryGroup;
+  boundScopeKey?: string | null;
+  boundMainThreadId?: string | null;
+  boundMainTitle?: string | null;
+  sectionId?: string | null;
+  legacyLifecycleOwnerId?: string | null;
+}
+
+export interface SelectCompanionResult {
+  companionThreadId: string | null;
+  ok?: boolean;
+  status?: "selected" | "blocked_by_lead";
+  transferredFromScopeKey?: string | null;
+  companionBusy?: boolean;
+  legacyLifecycleWarning?: boolean;
+  blockingRuns?: LeadBlockingRunSummary[];
+}
+
+export interface ResetCompanionResult {
+  ok: boolean;
+  companionThreadId?: string | null;
+  status?: "reset" | "blocked_by_lead";
+  blockingRuns?: LeadBlockingRunSummary[];
 }
 
 export interface MainThreadReadResult {
@@ -71,6 +148,7 @@ export interface StartCompanionInput {
   composerRequest?: ComposerRequestInput;
   mainDraftText?: string;
   forceFresh?: boolean;
+  leadConflictAction?: LeadConflictAction;
 }
 
 export interface CompanionScoutLaunchArgs {
@@ -140,8 +218,13 @@ export function isProfiWorkerRow(row: Record<string, unknown>, metadata?: Record
   );
 }
 
+export function isArchivedThreadRow(row: Record<string, unknown>): boolean {
+  return row.archivedAt != null || row.status === "archived" || row.deletedAt != null;
+}
+
 export function isProfiThreadRow(row: Record<string, unknown>): boolean {
   if (isProfiWorkerRow(row)) return false;
+  if (isArchivedThreadRow(row)) return false;
   return row.originPluginId === "profi-engineer" || hasCompanionMarker(row);
 }
 

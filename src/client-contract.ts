@@ -1,4 +1,10 @@
 import type { StandardSchemaV1 } from "@get-bb/plugin-sdk/app";
+import type {
+  CompanionHistoryGroup,
+  CompanionSummary,
+  ContinueOffer,
+  LeadBlockingRunSummary,
+} from "./modules/companion/models/types";
 import type { CopilotProposal, CopilotState } from "./modules/copilot/models/types";
 import type { StoredPromptItem } from "./modules/prompts/models/types";
 import type { DomainMasterySummary, StoredRoleProfile } from "./modules/session-brief/models/types";
@@ -21,12 +27,12 @@ export interface SetupOptionsData {
   geminiKeySource: string;
 }
 
-export interface CompanionSummary {
-  id: string;
-  title: string;
-  createdAt: number;
-  isActive: boolean;
-}
+export type {
+  CompanionHistoryGroup,
+  CompanionSummary,
+  ContinueOffer,
+  LeadBlockingRunSummary,
+};
 
 /**
  * Zero-dependency Standard Schema V1 read contract for frontend `experimental_useRpcQuery`.
@@ -50,7 +56,12 @@ export const clientReadContract = {
     tags: (input: { scopeKey: string }) => ["companion", `companion:${input.scopeKey}`] as const,
   },
   listCompanions: {
-    input: pass<{ scopeKey: string; mainThreadId?: string | null; projectId?: string | null }>(),
+    input: pass<{
+      scopeKey: string;
+      mainThreadId?: string | null;
+      projectId?: string | null;
+      sectionId?: string | null;
+    }>(),
     output: pass<{ items: CompanionSummary[] }>(),
     tags: (input: { scopeKey: string }) =>
       ["companion", `companion:${input.scopeKey}`, `history:${input.scopeKey}`] as const,
