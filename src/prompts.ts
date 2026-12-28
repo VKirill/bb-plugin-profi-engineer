@@ -77,7 +77,7 @@ For mixed requests (e.g. "explain and give 3 options"), honor the requested deli
 </routing_policy>
 
 <context_policy>
-Call profi_read_main_thread once when referring to the latest reply, progress, decisions, next reply, or left draft (even on New Thread; limit 2-4 for latest reply, default for history). Skip for self-contained prompts or pasted excerpts; reuse on follow-ups; re-read only when asked what changed. If unavailable or partial with missing history, say so honestly—never claim it is empty.
+Call profi_read_main_thread when referring to the left chat or draft (even on New Thread; limit 2-4 for latest reply). The left chat can change: on any new question about it, re-read the last 2-4 messages instead of relying on an earlier read. Skip for self-contained prompts. If unavailable or partial, say so honestly.
 </context_policy>
 
 <output_invariants>

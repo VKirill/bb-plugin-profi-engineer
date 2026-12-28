@@ -723,6 +723,20 @@ export default async function plugin(bb: BbPluginApi) {
       if (typeof threadId === "string" && threadId) {
         leadOrchestrator.onTrackedThreadActive(threadId);
         void cancelWatchOnActivity(threadId);
+        if (!workerRunner.hasJob(threadId) && !watchObserver.isAutoRelayActive(threadId)) {
+          void companionLifecycle
+            .deliverPendingNoticesOnActiveTurn(threadId, {
+              thread:
+                payload?.thread && typeof payload.thread === "object"
+                  ? (payload.thread as unknown as Record<string, unknown>)
+                  : null,
+            })
+            .catch((err) => {
+              bb.log.warn(
+                `[server.lifecycle] deliverPendingNoticesOnActiveTurn failed threadId=${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+        }
       }
     });
     bb.events.on("message.queued", (payload) => {
@@ -746,14 +760,31 @@ export default async function plugin(bb: BbPluginApi) {
     const handleThreadClosed = (threadId: unknown, reason: "archived" | "deleted") => {
       if (typeof threadId !== "string" || !threadId) return;
       bb.log.info(`[server.lifecycle] thread-closed event=thread.${reason} threadId=${threadId}`);
-      void (async () => {
-        if (workerRunner.hasJob(threadId)) {
-          await workerRunner.handleThreadFailed(threadId, "cancelled");
+      const runStep = async (step: string, fn: () => Promise<unknown>) => {
+        try {
+          await fn();
+        } catch (err) {
+          bb.log.warn(
+            `[server.lifecycle] thread-closed step=${step} event=thread.${reason} threadId=${threadId} failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
-        await cancelWatchOnActivity(threadId);
-        await companionLifecycle.onThreadArchivedOrDeleted(threadId);
-        await watchObserver.onCompanionThreadClosed(threadId);
-        await leadOrchestrator.onTrackedThreadClosed(threadId, reason);
+      };
+      void (async () => {
+        await runStep("worker-runner", async () => {
+          if (workerRunner.hasJob(threadId)) {
+            await workerRunner.handleThreadFailed(threadId, "cancelled");
+          }
+        });
+        await runStep("cancel-watch-activity", () => cancelWatchOnActivity(threadId));
+        await runStep("companion-lifecycle", () =>
+          companionLifecycle.onThreadArchivedOrDeleted(threadId),
+        );
+        await runStep("watch-companion-closed", () =>
+          watchObserver.onCompanionThreadClosed(threadId),
+        );
+        await runStep("lead-tracked-closed", () =>
+          leadOrchestrator.onTrackedThreadClosed(threadId, reason),
+        );
       })();
     };
     bb.events.on("thread.archived", (payload) => {

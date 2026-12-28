@@ -82,6 +82,10 @@ export interface CompanionLifecycleService {
     companionThreadId: string;
     leadConflictAction?: LeadConflictAction;
   }): Promise<ArchiveCompanionResult>;
+  deliverPendingNoticesOnActiveTurn(
+    threadId: string,
+    opts?: { thread?: Record<string, unknown> | null },
+  ): Promise<{ delivered: boolean; steered: boolean }>;
   onThreadArchivedOrDeleted(threadId: string): Promise<void>;
 }
 
@@ -1440,6 +1444,171 @@ function isThreadMissingOrClosedError(err: unknown): boolean {
     );
   };
 
+  const deliverPendingNoticesOnActiveTurn: CompanionLifecycleService["deliverPendingNoticesOnActiveTurn"] =
+    async (threadId, opts) => {
+      if (!threadId) return { delivered: false, steered: false };
+      if (opts?.thread && isProfiWorkerRow(opts.thread)) {
+        return { delivered: false, steered: false };
+      }
+
+      const cachedOwner = companionRepo.getCachedCompanionOwner(threadId);
+      const quickOwner =
+        cachedOwner !== undefined
+          ? cachedOwner
+          : await companionRepo.getCompanionOwner(threadId).catch(() => null);
+      if (!quickOwner && opts?.thread?.originPluginId !== bb.pluginId) {
+        return { delivered: false, steered: false };
+      }
+
+      return companionRepo.withRebindLock([`companion:${threadId}`], async () => {
+        const [threadRaw, metaRaw] = await Promise.all([
+          bb.sdk.threads.get({ threadId }).catch(() => null),
+          bb.sdk.threads
+            .getPluginMetadata({ pluginId: bb.pluginId, threadId })
+            .catch(() => null),
+        ]);
+        if (!threadRaw || typeof threadRaw !== "object" || !metaRaw) {
+          return { delivered: false, steered: false };
+        }
+        const threadObj = threadRaw as unknown as Record<string, unknown>;
+        const metaObj = unwrapMetadata(metaRaw);
+        if (
+          isProfiWorkerRow(threadObj, metaObj) ||
+          !isConfirmedProfiCompanion(threadObj, metaObj)
+        ) {
+          return { delivered: false, steered: false };
+        }
+
+        // Only steer an actively running turn; steering an idle thread would start an unwanted new turn.
+        if (threadObj.status !== "active") {
+          return { delivered: false, steered: false };
+        }
+
+        const liveOwner = await companionRepo.getCompanionOwner(threadId).catch(() => null);
+        const scopeKey = liveOwner?.scopeKey ?? asNonEmptyString(metaObj.scopeKey);
+        if (!scopeKey) return { delivered: false, steered: false };
+
+        const rebindNotice = metaObj.rebindNotice as RebindNoticeMetadata | undefined;
+        const rebindBlock =
+          rebindNotice && typeof rebindNotice === "object" && !rebindNotice.deliveredAt
+            ? formatRebindPromptBlock(rebindNotice)
+            : "";
+
+        const prefs = await readPrefs();
+        const locale: "en" | "ru" = prefs.uiLocale === "en" ? "en" : "ru";
+        const leadBlock =
+          metaObj.pendingLeadActivation && formatPendingLeadActivation
+            ? await formatPendingLeadActivation(metaObj.pendingLeadActivation, scopeKey, locale)
+            : null;
+
+        if (!rebindBlock && !leadBlock) {
+          if (metaObj.pendingLeadActivation !== undefined) {
+            await bb.sdk.threads
+              .updatePluginMetadata({
+                pluginId: bb.pluginId,
+                threadId,
+                remove: ["pendingLeadActivation"],
+              })
+              .catch(() => undefined);
+          }
+          return { delivered: false, steered: false };
+        }
+
+        const input: Array<{
+          type: "text";
+          text: string;
+          visibility: "agent-only";
+          mentions: [];
+        }> = [];
+        if (rebindBlock) {
+          input.push({
+            type: "text",
+            text: rebindBlock,
+            visibility: "agent-only",
+            mentions: [],
+          });
+        }
+        if (leadBlock) {
+          input.push({
+            type: "text",
+            text: leadBlock,
+            visibility: "agent-only",
+            mentions: [],
+          });
+        }
+
+        let sent: Awaited<ReturnType<typeof bb.sdk.threads.send>>;
+        try {
+          sent = await bb.sdk.threads.send({
+            threadId,
+            input: input as Parameters<typeof bb.sdk.threads.send>[0]["input"],
+            mode: "steer",
+          });
+        } catch (err) {
+          bb.log.warn(
+            `${COMPANION_REBIND_LOG} steer-active-turn-failed companion=${threadId} scope=${scopeKey}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return { delivered: false, steered: false };
+        }
+
+        if (!sent || !(sent as { ok?: boolean }).ok) {
+          bb.log.warn(
+            `${COMPANION_REBIND_LOG} steer-active-turn-rejected companion=${threadId} scope=${scopeKey}`,
+          );
+          return { delivered: false, steered: false };
+        }
+
+        if (sent.delivery === "queued") {
+          const queuedId = sent.queuedMessage?.id;
+          if (queuedId && typeof bb.sdk.threads.queuedMessages?.delete === "function") {
+            await bb.sdk.threads.queuedMessages
+              .delete({ threadId, queuedMessageId: queuedId })
+              .catch(() => undefined);
+          }
+          bb.log.warn(
+            `${COMPANION_REBIND_LOG} steer-returned-queued-cancelled companion=${threadId} scope=${scopeKey}`,
+          );
+          return { delivered: false, steered: false };
+        }
+
+        const metaSet: Record<string, unknown> = {};
+        const metaRemove: string[] = [];
+        if (rebindBlock && rebindNotice) {
+          metaSet.rebindNotice = stripUndefined({
+            ...rebindNotice,
+            deliveredAt: Date.now(),
+          });
+        }
+        if (leadBlock) {
+          metaSet.deliveredCopilotMode = "lead";
+          metaRemove.push("pendingLeadActivation");
+        } else if (metaObj.pendingLeadActivation !== undefined) {
+          metaRemove.push("pendingLeadActivation");
+        }
+        if (Object.keys(metaSet).length > 0 || metaRemove.length > 0) {
+          await bb.sdk.threads
+            .updatePluginMetadata({
+              pluginId: bb.pluginId,
+              threadId,
+              ...(Object.keys(metaSet).length > 0
+                ? { set: metaSet as unknown as Record<string, never> }
+                : {}),
+              ...(metaRemove.length > 0 ? { remove: metaRemove } : {}),
+            })
+            .catch((err) => {
+              bb.log.warn(
+                `${COMPANION_REBIND_LOG} steer-mark-delivered-failed companion=${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+        }
+
+        bb.log.info(
+          `${COMPANION_REBIND_LOG} steered-active-turn companion=${threadId} scope=${scopeKey} rebind=${Boolean(rebindBlock)} lead=${Boolean(leadBlock)}`,
+        );
+        return { delivered: true, steered: true };
+      });
+    };
+
   const onThreadArchivedOrDeleted: CompanionLifecycleService["onThreadArchivedOrDeleted"] = async (
     threadId,
   ) => {
@@ -1513,6 +1682,7 @@ function isThreadMissingOrClosedError(err: unknown): boolean {
     startCompanion,
     resetCompanion,
     archiveCompanion,
+    deliverPendingNoticesOnActiveTurn,
     onThreadArchivedOrDeleted,
   };
 }

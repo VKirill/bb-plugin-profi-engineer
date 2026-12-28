@@ -108,6 +108,7 @@ export interface WatchObserverService {
     originPluginId?: string | null;
     createdAt?: number;
   }): void;
+  isAutoRelayActive(companionThreadId: string): boolean;
   restorePendingRelays(): Promise<void>;
   onLeftThreadActivity(threadId: string): Promise<void>;
   cancelForScope(scopeKey: string, reason?: string): Promise<void>;
@@ -2267,6 +2268,9 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     watchRelayReceipts.clear();
   };
 
+  const isAutoRelayActive = (companionThreadId: string): boolean =>
+    Boolean(companionThreadId && activeAutoRelayCompanions.has(companionThreadId));
+
   return {
     captureScopeEpoch,
     prepareWatchBaseline,
@@ -2276,6 +2280,7 @@ export function createWatchObserverService(deps: WatchObserverServiceDeps): Watc
     onCompanionChanged,
     onScopeDetached,
     onDirectTellObserved,
+    isAutoRelayActive,
     restorePendingRelays,
     onLeftThreadActivity,
     cancelForScope,

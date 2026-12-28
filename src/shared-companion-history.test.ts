@@ -7,6 +7,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin from "../server.ts";
 import { submitComposerAfterReplace } from "./live-draft.ts";
+import { buildCompanionInstructions } from "./prompts.ts";
+import {
+  LeadConflictBlockedError,
+  runNativeComposerStart,
+  runPullLatestStart,
+} from "./modules/companion/ui/lead-conflict-flow.ts";
 import { createBackgroundWorkerRunner } from "./modules/background-workers/index.ts";
 import {
   buildAgentRebindNoticeMessage,
@@ -3899,6 +3905,370 @@ test("Test 31: startCompanion still blocks on active Lead run even after getComp
       await host2.cleanup();
     }
   } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 32: review #1 — steer pending rebindNotice & pendingLeadActivation on active turn + updated context_policy ─
+
+test("Test 32: direct ThreadChat active turn steers hidden rebindNotice & pendingLeadActivation once, keeps them undelivered on failure/queued, never steers idle, and updates context_policy", async () => {
+  // 1. Prompt policy explicitly instructs re-reading 2-4 messages on left-chat questions because the left chat can change
+  const sysPrompt = buildCompanionInstructions("thr_B");
+  assert.match(sysPrompt, /left chat can change/i);
+  assert.match(sysPrompt, /re-read the last 2-4 messages/i);
+
+  let sendBehavior: "throw" | "queued" | "sent" = "throw";
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_B: { id: "thr_B", title: "Left B", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+    },
+    onSend: async (args) => {
+      if (args.mode === "steer") {
+        if (sendBehavior === "throw") {
+          throw new Error("Steer transport failed");
+        }
+        if (sendBehavior === "queued") {
+          const qId = `q_steer_${host.sentCalls.length}`;
+          host.queuedByThread[String(args.threadId)] = [
+            ...(host.queuedByThread[String(args.threadId)] ?? []),
+            { id: qId },
+          ];
+          return { ok: true, delivery: "queued", queuedMessage: { id: qId } };
+        }
+        return { ok: true, delivery: "sent" };
+      }
+      return { ok: true, delivery: "dispatched" };
+    },
+  });
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init on A",
+    })) as { companionThreadId: string };
+
+    // Enable Lead on B, then silently move X from A to B -> stores both rebindNotice and pendingLeadActivation
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_B", mode: "lead", mainThreadId: "thr_B" });
+    const sendsBeforeMove = host.sentCalls.length;
+    const moved = (await rpc.selectCompanion({
+      scopeKey: "thread:thr_B",
+      companionThreadId: compX,
+    })) as SelectCompanionResult;
+    assert.equal(moved.status, "selected");
+    assert.equal(host.sentCalls.length, sendsBeforeMove, "selectCompanion stays silent");
+    assert.ok(host.metadata[compX]?.rebindNotice);
+    assert.ok(host.metadata[compX]?.pendingLeadActivation);
+
+    // (a) If thread is already idle when event fires -> MUST NOT call steer (never start a new turn!)
+    host.threads[compX].status = "idle";
+    host.emit("thread.active", { thread: host.threads[compX] });
+    await delay(30);
+    assert.equal(host.sentCalls.length, sendsBeforeMove, "Must never steer an idle thread");
+
+    // (b) Thread is active, steer throws -> notices MUST remain undelivered!
+    host.threads[compX].status = "active";
+    sendBehavior = "throw";
+    host.emit("thread.active", { thread: host.threads[compX] });
+    await waitFor(() => host.sentCalls.length === sendsBeforeMove + 1);
+    await delay(25);
+    assert.equal(
+      (host.metadata[compX]?.rebindNotice as { deliveredAt?: number })?.deliveredAt,
+      undefined,
+      "rebindNotice must remain undelivered after steer error",
+    );
+    assert.ok(
+      host.metadata[compX]?.pendingLeadActivation,
+      "pendingLeadActivation must remain undelivered after steer error",
+    );
+
+    // (c) Thread is active, steer returns delivery: "queued" -> queued row is cancelled and notices stay undelivered!
+    sendBehavior = "queued";
+    host.emit("thread.active", { thread: host.threads[compX] });
+    await waitFor(() => host.sentCalls.length === sendsBeforeMove + 2);
+    await delay(25);
+    assert.equal(
+      host.queuedByThread[compX]?.length ?? 0,
+      0,
+      "Queued fallback from steer must be cancelled so no extra turn runs",
+    );
+    assert.equal(
+      (host.metadata[compX]?.rebindNotice as { deliveredAt?: number })?.deliveredAt,
+      undefined,
+    );
+    assert.ok(host.metadata[compX]?.pendingLeadActivation);
+
+    // (d) Thread is active, steer succeeds ("sent") -> sends agent-only parts with mode:"steer" and marks both delivered!
+    sendBehavior = "sent";
+    host.emit("thread.active", { thread: host.threads[compX] });
+    await waitFor(
+      () =>
+        typeof (host.metadata[compX]?.rebindNotice as { deliveredAt?: number })?.deliveredAt ===
+          "number" && host.metadata[compX]?.pendingLeadActivation === undefined,
+    );
+    const steerCall = host.sentCalls[host.sentCalls.length - 1] as {
+      mode?: string;
+      input?: Array<{ type: string; text?: string; visibility?: string }>;
+    };
+    assert.equal(steerCall.mode, "steer");
+    assert.equal(steerCall.input?.length, 2);
+    assert.ok(steerCall.input?.every((p) => p.visibility === "agent-only"));
+    assert.match(steerCall.input?.[0]?.text ?? "", /Left B|thr_B/);
+    assert.match(steerCall.input?.[1]?.text ?? "", /Lead|Веду/i);
+
+    // (e) Subsequent thread.active MUST NOT duplicate the steer!
+    const sendsAfterSuccess = host.sentCalls.length;
+    host.emit("thread.active", { thread: host.threads[compX] });
+    await delay(30);
+    assert.equal(host.sentCalls.length, sendsAfterSuccess, "Delivered notices must never steer twice");
+  } finally {
+    await host.cleanup();
+  }
+});
+
+// ── Test 33: review #2 — native composer & pull-latest preserve full request + attachments on blocked_by_lead ─
+
+test("Test 33: runNativeComposerStart and runPullLatestStart surface LeadConflictBanner, keep draft/attachments on wait, and replay full request once on stop-tracking", async () => {
+  const fullRequest = {
+    projectId: "proj_1",
+    providerId: "pi",
+    model: "gpt-6-astra",
+    reasoningLevel: "high",
+    permissionMode: "auto",
+    environment: { type: "reuse", environmentId: "env_1" },
+    input: [
+      { type: "text", text: "Проверь этот макет и конфиг", mentions: [{ id: "m1" }] },
+      { type: "localImage", path: "/tmp/mockup.png", mimeType: "image/png" },
+      { type: "localFile", path: "/tmp/spec.md", name: "spec.md" },
+    ],
+    pluginSubmission: { pluginId: "profi-engineer", data: { tag: "keep-me" } },
+  };
+  const blockingRuns = [
+    {
+      proposalId: "prop_lead_1",
+      scopeKey: "thread:thr_A",
+      route: "handoff" as const,
+      stage: "implement" as const,
+      status: "running" as const,
+      reason: "Active handoff",
+    },
+  ];
+
+  // 1. Native composer blocked_by_lead -> calls onBlocked with full request, does NOT call onError, throws LeadConflictBlockedError so composer keeps draft + attachments
+  let blockedState = null as {
+    action: "reset";
+    runs: typeof blockingRuns;
+    retry: { kind: "native-composer"; request: typeof fullRequest; mainDraftText: string };
+  } | null;
+  let errorReported: string | null = null;
+  let succeededId: string | null = null;
+  const startCalls: Array<{ action?: string; request: typeof fullRequest }> = [];
+
+  await assert.rejects(
+    () =>
+      runNativeComposerStart({
+        request: fullRequest,
+        mainDraftText: "Left draft text",
+        callStart: async (action) => {
+          startCalls.push({ action, request: fullRequest });
+          return { companionThreadId: null, status: "blocked_by_lead", blockingRuns };
+        },
+        onSuccess: (id) => {
+          succeededId = id;
+        },
+        onBlocked: (c) => {
+          blockedState = c as typeof blockedState;
+        },
+        onError: (msg) => {
+          errorReported = msg;
+        },
+      }),
+    LeadConflictBlockedError,
+  );
+
+  assert.equal(errorReported, null, "Lead conflict must show banner, not error alert");
+  assert.equal(succeededId, null);
+  assert.ok(blockedState);
+  const capturedBlocked = blockedState as {
+    action: "reset";
+    runs: typeof blockingRuns;
+    retry: { kind: "native-composer"; request: typeof fullRequest; mainDraftText: string };
+  };
+  assert.deepEqual(capturedBlocked.retry.request, fullRequest);
+  assert.equal(capturedBlocked.retry.mainDraftText, "Left draft text");
+
+  // Confirming "stop-tracking" replays the exact full request ONCE with leadConflictAction: "stop-tracking"
+  const retry = capturedBlocked.retry;
+  const replayedCalls: Array<{ action?: string; request: typeof fullRequest }> = [];
+  const ok = await runNativeComposerStart(
+    {
+      request: retry.request,
+      mainDraftText: retry.mainDraftText,
+      callStart: async (action) => {
+        replayedCalls.push({ action, request: retry.request });
+        return { companionThreadId: "thr_comp_new" };
+      },
+      onSuccess: (id) => {
+        succeededId = id;
+      },
+      onBlocked: () => {
+        assert.fail("Should not block after stop-tracking");
+      },
+      onError: (msg) => {
+        errorReported = msg;
+      },
+    },
+    { leadConflictAction: "stop-tracking" },
+  );
+  assert.equal(ok, true);
+  assert.equal(succeededId, "thr_comp_new");
+  assert.equal(replayedCalls.length, 1);
+  assert.equal(replayedCalls[0].action, "stop-tracking");
+  assert.deepEqual(replayedCalls[0].request.input, fullRequest.input);
+
+  // 2. Pull-latest blocked_by_lead -> calls onBlocked with prompt & draft, no error, replays once on stop-tracking
+  let pullBlocked = null as { prompt: string; mainDraftText: string } | null;
+  let pullSuccess: string | null = null;
+  let pullErr: string | null = null;
+  const pullFirst = await runPullLatestStart({
+    prompt: "Pull latest left reply",
+    mainDraftText: "Draft for pull",
+    callStart: async () => ({
+      companionThreadId: null,
+      status: "blocked_by_lead",
+      blockingRuns,
+    }),
+    onSuccess: (id) => {
+      pullSuccess = id;
+    },
+    onBlocked: (c) => {
+      pullBlocked = { prompt: c.retry.prompt, mainDraftText: c.retry.mainDraftText };
+    },
+    onError: (msg) => {
+      pullErr = msg;
+    },
+  });
+  assert.equal(pullFirst, false);
+  assert.equal(pullErr, null);
+  assert.deepEqual(pullBlocked, { prompt: "Pull latest left reply", mainDraftText: "Draft for pull" });
+
+  const capturedPull = pullBlocked as { prompt: string; mainDraftText: string } | null;
+  assert.ok(capturedPull);
+  let pullRetryAction: string | undefined;
+  const pullSecond = await runPullLatestStart(
+    {
+      prompt: capturedPull.prompt,
+      mainDraftText: capturedPull.mainDraftText,
+      callStart: async (action) => {
+        pullRetryAction = action;
+        return { companionThreadId: "thr_comp_pull" };
+      },
+      onSuccess: (id) => {
+        pullSuccess = id;
+      },
+      onBlocked: () => assert.fail("Should not block after stop-tracking"),
+      onError: (msg) => {
+        pullErr = msg;
+      },
+    },
+    { leadConflictAction: "stop-tracking" },
+  );
+  assert.equal(pullSecond, true);
+  assert.equal(pullRetryAction, "stop-tracking");
+  assert.equal(pullSuccess, "thr_comp_pull");
+});
+
+// ── Test 34: review #3 — handleThreadClosed isolates step failures and logs warning ─
+
+test("Test 34: handleThreadClosed isolates failure in onThreadArchivedOrDeleted so watchObserver and leadOrchestrator still run without unhandled rejection", async () => {
+  const host = createSharedHistoryHost({
+    threads: {
+      thr_A: { id: "thr_A", title: "Left A", projectId: "proj_1", sectionId: "sec_1", status: "idle" },
+      thr_tracked_lead: {
+        id: "thr_tracked_lead",
+        title: "Lead Tracked Subthread",
+        projectId: "proj_1",
+        sectionId: "sec_1",
+        status: "active",
+      },
+    },
+    eventsByThread: {
+      thr_A: makeTurnEvents([{ user: "Init A", assistant: "Ready" }], 10),
+    },
+  });
+
+  let unhandledError: unknown = null;
+  const onUnhandled = (reason: unknown) => {
+    unhandledError = reason;
+  };
+  process.on("unhandledRejection", onUnhandled);
+
+  try {
+    await plugin(host.bb);
+    const rpc = host.getRpc();
+
+    const { companionThreadId: compX } = (await rpc.startCompanion({
+      scopeKey: "thread:thr_A",
+      mainThreadId: "thr_A",
+      projectId: "proj_1",
+      prompt: "Init A",
+    })) as { companionThreadId: string };
+
+    // Queue a pending Watch turn on busy compX so watchObserver.onCompanionThreadClosed has observable work to drop
+    await rpc.setCopilotMode({ scopeKey: "thread:thr_A", mode: "watch", mainThreadId: "thr_A" });
+    host.threads[compX].status = "active";
+    host.eventsByThread.thr_A = [
+      ...makeTurnEvents([{ user: "Turn while busy", assistant: "Reply" }], 100),
+      ...host.eventsByThread.thr_A,
+    ];
+    host.emit("thread.idle", { thread: host.threads.thr_A });
+    await waitFor(
+      async () =>
+        (((await rpc.getCopilotState({ scopeKey: "thread:thr_A" })) as CopilotState)
+          .watchPendingCount ?? 0) === 1,
+    );
+
+    // Force KV delete on companion-owner:<compX> to throw inside companionLifecycle.onThreadArchivedOrDeleted!
+    const origKvDelete = host.bb.storage.kv.delete;
+    let injectedFailure = false;
+    host.bb.storage.kv.delete = async (key: string) => {
+      if (key === `companion-owner:${compX}`) {
+        injectedFailure = true;
+        throw new Error("Simulated KV failure on companion-owner delete");
+      }
+      return origKvDelete(key);
+    };
+
+    // Archive compX -> companionLifecycle throws, but watchObserver.onCompanionThreadClosed MUST still drop pending queue!
+    host.threads[compX].archivedAt = Date.now();
+    host.threads[compX].status = "archived";
+    host.emit("thread.archived", { thread: host.threads[compX] });
+
+    await waitFor(() => injectedFailure);
+    await waitFor(
+      async () =>
+        (((await rpc.getCopilotState({ scopeKey: "thread:thr_A" })) as CopilotState)
+          .watchPendingCount ?? 0) === 0,
+    );
+    await delay(20);
+
+    assert.equal(unhandledError, null, "handleThreadClosed must never emit an unhandled rejection");
+    assert.ok(
+      host.logs.some(
+        (l) =>
+          l.level === "warn" &&
+          l.message.includes("thread-closed step=companion-lifecycle") &&
+          l.message.includes(compX),
+      ),
+      "Failed cleanup step must be logged as a warning",
+    );
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
     await host.cleanup();
   }
 });

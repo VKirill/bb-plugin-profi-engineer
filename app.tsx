@@ -30,6 +30,11 @@ import { COMPANION_CHANGED_EVENT, CONTINUE_OFFER_CHANGED_EVENT } from "./src/eve
 import { ProfiGlossaryTab } from "./src/glossary";
 import { ContinueProfiBanner } from "./src/modules/companion/ui/ContinueProfiBanner";
 import { LeadConflictBanner } from "./src/modules/companion/ui/LeadConflictBanner";
+import {
+  runNativeComposerStart,
+  runPullLatestStart,
+  type PendingLeadConflictState,
+} from "./src/modules/companion/ui/lead-conflict-flow";
 import { SidebarHeaderBar, type SidebarTabId } from "./src/modules/companion/ui/SidebarHeaderBar";
 import {
   clearCompanionTarget,
@@ -167,13 +172,10 @@ function ProfiEngineerSidebar(props: {
   const [startError, setStartError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [pendingLeadConflict, setPendingLeadConflict] = useState<
-    | { action: "select"; targetThreadId: string; runs: LeadBlockingRunSummary[] }
-    | { action: "reset"; runs: LeadBlockingRunSummary[]; freshPrompt?: string }
-    | { action: "archive"; targetThreadId: string; runs: LeadBlockingRunSummary[] }
-    | null
-  >(null);
+  const [pendingLeadConflict, setPendingLeadConflict] =
+    useState<PendingLeadConflictState<NewThreadRequest> | null>(null);
   const [conflictBusy, setConflictBusy] = useState(false);
+  const conflictBusyRef = useRef(false);
   const [rebindBusyToast, setRebindBusyToast] = useState(false);
   const [offerBusy, setOfferBusy] = useState(false);
 
@@ -320,6 +322,13 @@ function ProfiEngineerSidebar(props: {
   liveDraftStateRef.current = liveDraftState;
   const [sendingNoteId, setSendingNoteId] = useState<string | null>(null);
 
+  useEffect(() => {
+    setPendingLeadConflict(null);
+  }, [scopeKey]);
+
+  const composersRef = useRef(composers);
+  composersRef.current = composers;
+
   const mainComposer = useMemo(
     () => findMainComposer(composers, companionId, props.mainThreadId),
     [composers, companionId, props.mainThreadId],
@@ -437,7 +446,7 @@ function ProfiEngineerSidebar(props: {
           setPendingLeadConflict({
             action: "reset",
             runs: res.blockingRuns ?? [],
-            freshPrompt: clean,
+            retry: { kind: "chip", prompt: clean, fresh: Boolean(opts?.fresh) },
           });
           setActiveTab("chat");
           return false;
@@ -473,43 +482,120 @@ function ProfiEngineerSidebar(props: {
     return composerBridge.subscribeHandoff(drain);
   }, [launchCompanionFromChip, scopeKey]);
 
-  const handleNativeComposerSubmit = useCallback(
-    async (request: NewThreadRequest) => {
+  const submitNativeComposerRequest = useCallback(
+    async (
+      request: NewThreadRequest,
+      draftText: string,
+      opts?: { leadConflictAction?: "stop-tracking"; clearStarterDraftOnSuccess?: boolean },
+    ) => {
       setStarting(true);
       setStartError(null);
       try {
-        const draftText = mainComposerRef.current?.text ?? "";
-        const res = await rpc.call("startCompanion", {
-          scopeKey,
-          mainThreadId: props.mainThreadId,
-          projectId: props.projectId ?? request.projectId,
-          sectionId: props.sectionId,
-          composerRequest: request as unknown as {
-            projectId: string;
-            providerId: string;
-            model: string;
-            reasoningLevel: string;
-            permissionMode: string;
-            environment: unknown;
-            input: unknown[];
-            serviceTier?: string;
-            sessionOptions?: Record<string, unknown>;
-            executionInputSources?: Record<string, unknown>;
-            sendAt?: number;
-            pluginSubmission?: { pluginId: string; data: unknown };
+        await runNativeComposerStart(
+          {
+            request,
+            mainDraftText: draftText,
+            callStart: (leadConflictAction) =>
+              rpc.call("startCompanion", {
+                scopeKey,
+                mainThreadId: props.mainThreadId,
+                projectId: props.projectId ?? request.projectId,
+                sectionId: props.sectionId,
+                composerRequest: request as unknown as {
+                  projectId: string;
+                  providerId: string;
+                  model: string;
+                  reasoningLevel: string;
+                  permissionMode: string;
+                  environment: unknown;
+                  input: unknown[];
+                  serviceTier?: string;
+                  sessionOptions?: Record<string, unknown>;
+                  executionInputSources?: Record<string, unknown>;
+                  sendAt?: number;
+                  pluginSubmission?: { pluginId: string; data: unknown };
+                },
+                mainDraftText: draftText,
+                ...(leadConflictAction ? { leadConflictAction } : {}),
+              }),
+            onSuccess: (newCompanionId) => {
+              setPendingLeadConflict(null);
+              if (opts?.clearStarterDraftOnSuccess) {
+                const starterComposer = composersRef.current.find(
+                  (c) => c !== mainComposerRef.current && c.scope?.kind === "new-thread",
+                );
+                if (starterComposer) {
+                  replaceComposerText(starterComposer, "");
+                }
+              }
+              writeCachedCompanion(scopeKey, newCompanionId);
+              setLocalOverride({ scopeKey, threadId: newCompanionId });
+            },
+            onBlocked: (conflict) => {
+              setPendingLeadConflict(conflict);
+              setActiveTab("chat");
+            },
+            onError: (msg) => {
+              setStartError(msg);
+            },
           },
-          mainDraftText: draftText,
-        });
-        if (res.companionThreadId) {
-          writeCachedCompanion(scopeKey, res.companionThreadId);
-          setLocalOverride({ scopeKey, threadId: res.companionThreadId });
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setStartError(msg);
-        throw err;
+          opts,
+        );
       } finally {
         setStarting(false);
+      }
+    },
+    [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey],
+  );
+
+  const handleNativeComposerSubmit = useCallback(
+    async (request: NewThreadRequest) => {
+      const draftText = mainComposerRef.current?.text ?? "";
+      await submitNativeComposerRequest(request, draftText);
+    },
+    [submitNativeComposerRequest],
+  );
+
+  const submitPullLatestRequest = useCallback(
+    async (
+      prompt: string,
+      draftText: string,
+      opts?: { leadConflictAction?: "stop-tracking" },
+    ) => {
+      setPulling(true);
+      setStartError(null);
+      try {
+        await runPullLatestStart(
+          {
+            prompt,
+            mainDraftText: draftText,
+            callStart: (leadConflictAction) =>
+              rpc.call("startCompanion", {
+                scopeKey,
+                mainThreadId: props.mainThreadId,
+                projectId: props.projectId,
+                sectionId: props.sectionId,
+                prompt,
+                mainDraftText: draftText,
+                ...(leadConflictAction ? { leadConflictAction } : {}),
+              }),
+            onSuccess: (newCompanionId) => {
+              setPendingLeadConflict(null);
+              writeCachedCompanion(scopeKey, newCompanionId);
+              setLocalOverride({ scopeKey, threadId: newCompanionId });
+            },
+            onBlocked: (conflict) => {
+              setPendingLeadConflict(conflict);
+              setActiveTab("chat");
+            },
+            onError: (msg) => {
+              setStartError(msg);
+            },
+          },
+          opts,
+        );
+      } finally {
+        setPulling(false);
       }
     },
     [props.mainThreadId, props.projectId, props.sectionId, rpc, scopeKey],
@@ -523,27 +609,8 @@ function ProfiEngineerSidebar(props: {
       locale: localeRef.current,
     });
     if ((!props.mainThreadId && !action.hasDraft) || pulling || starting) return;
-    setPulling(true);
-    setStartError(null);
-    try {
-      const res = await rpc.call("startCompanion", {
-        scopeKey,
-        mainThreadId: props.mainThreadId,
-        projectId: props.projectId,
-        sectionId: props.sectionId,
-        prompt: action.prompt,
-        mainDraftText: draftText,
-      });
-      if (res.companionThreadId) {
-        writeCachedCompanion(scopeKey, res.companionThreadId);
-        setLocalOverride({ scopeKey, threadId: res.companionThreadId });
-      }
-    } catch (err) {
-      setStartError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPulling(false);
-    }
-  }, [locale, props.mainThreadId, props.projectId, props.sectionId, pulling, rpc, scopeKey, starting]);
+    await submitPullLatestRequest(action.prompt, draftText);
+  }, [props.mainThreadId, pulling, starting, submitPullLatestRequest]);
 
   const handleReset = useCallback(
     async (opts?: { leadConflictAction?: "stop-tracking" }) => {
@@ -667,13 +734,24 @@ function ProfiEngineerSidebar(props: {
   }, [continueOfferQuery, offerBusy, rpc, scopeKey]);
 
   const handleStopAndProceedConflict = useCallback(async () => {
-    if (!pendingLeadConflict || conflictBusy) return;
+    if (!pendingLeadConflict || conflictBusyRef.current) return;
+    conflictBusyRef.current = true;
     setConflictBusy(true);
     try {
       if (pendingLeadConflict.action === "reset") {
-        if (pendingLeadConflict.freshPrompt) {
-          await launchCompanionFromChip(pendingLeadConflict.freshPrompt, {
-            fresh: true,
+        const retry = pendingLeadConflict.retry;
+        if (retry?.kind === "chip") {
+          await launchCompanionFromChip(retry.prompt, {
+            fresh: retry.fresh,
+            leadConflictAction: "stop-tracking",
+          });
+        } else if (retry?.kind === "native-composer") {
+          await submitNativeComposerRequest(retry.request, retry.mainDraftText, {
+            leadConflictAction: "stop-tracking",
+            clearStarterDraftOnSuccess: true,
+          }).catch(() => undefined);
+        } else if (retry?.kind === "pull-latest") {
+          await submitPullLatestRequest(retry.prompt, retry.mainDraftText, {
             leadConflictAction: "stop-tracking",
           });
         } else {
@@ -689,15 +767,17 @@ function ProfiEngineerSidebar(props: {
         });
       }
     } finally {
+      conflictBusyRef.current = false;
       setConflictBusy(false);
     }
   }, [
-    conflictBusy,
     handleArchiveCompanion,
     handleReset,
     handleSelectCompanion,
     launchCompanionFromChip,
     pendingLeadConflict,
+    submitNativeComposerRequest,
+    submitPullLatestRequest,
   ]);
 
   const toLiveComposer = useCallback((): LiveComposerLike | null => {
